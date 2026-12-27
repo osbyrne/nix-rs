@@ -6,10 +6,13 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Byte-preserving derivation ATerm parsing and canonical serialization, including dynamic inputs, plus recursive modulo hashing in `nix-rs-core`.
+- Native `derivation show` with Nix 2.35 version 4 JSON, recursive traversal, stdin and pretty printing.
 - Native Nix32 encoding and decoding, SHA-256 and SHA-512 digests with SRI, Nix32 and hex formatting, and validated text and fixed-output store paths in `nix-rs-core`.
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- `derivation show` now reads local `.drv` files by default. See the [migration notes](docs/BREAKING_CHANGES.md) for flake, expression and store-backed workflows.
 - The `hash` and `nar` subsystems now default to Native for `hash file`, `hash path`, `nar pack` and its `dump-path` alias. Native hashing supports SHA-256 and SHA-512. See the [migration notes](docs/BREAKING_CHANGES.md) for other algorithms and options.
 
 ## [0.0.1] - 2026-12-27

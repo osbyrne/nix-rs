@@ -8,6 +8,20 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Local derivation inspection
+
+Previously `derivation show` ran through bootstrap Nix, which could evaluate
+installables and query a store. It now reads local `.drv` files directly and
+emits the version 4 JSON used by Nix 2.35. Older JSON formats, flake references,
+expressions, output-to-deriver lookup, remote stores and implicit evaluation
+of the current directory are unsupported. Recursive inspection requires
+the referenced derivations to exist locally. Errors and help text are local.
+
+Pass explicit derivation paths, or use bootstrap `nix derivation show` directly
+for evaluation or store queries. Use `NIX_RS_SHADOW=derivation` with a
+compatible Nix to compare local store files. Remove `derivation` and `drv`
+from `NIX_RS_NATIVE` first because native routing takes precedence.
+
 ### Native hash and NAR commands
 
 Previously all hash and NAR operations ran through bootstrap Nix. Now

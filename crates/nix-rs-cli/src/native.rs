@@ -1,8 +1,8 @@
-//! The native subset of the hash and nar command groups.
+//! Command identification and option parsing for local operations.
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
@@ -12,6 +12,7 @@ pub enum Command {
     HashFile,
     HashPath,
     Pack,
+    DerivationShow,
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +29,7 @@ impl Command {
         let tail = &args[group + 1..];
         let op = super::command_index(tail)?;
         match (args[group].to_str()?, tail[op].to_str()?) {
+            ("derivation", "show") => Some(Self::DerivationShow),
             ("hash", "file") => Some(Self::HashFile),
             ("hash", "path") => Some(Self::HashPath),
             ("nar", "pack" | "dump-path") => Some(Self::Pack),
@@ -35,7 +37,17 @@ impl Command {
         }
     }
 
-    pub fn run(self, args: &[OsString], out: &mut dyn Write) -> Result<(), String> {
+    pub fn run(
+        self,
+        args: &[OsString],
+        out: &mut dyn Write,
+        shadow_stdin: Option<std::process::ChildStdin>,
+    ) -> Result<(), String> {
+        let show = self == Self::DerivationShow;
+        let hash = matches!(self, Self::HashFile | Self::HashPath);
+        let mut recursive = false;
+        let mut stdin = false;
+        let mut pretty = show && shadow_stdin.is_none() && io::stdout().is_terminal();
         let mut algo = HashAlgorithm::Sha256;
         let mut format = Format::Sri;
         let mut method = if self == Self::HashFile {
@@ -70,6 +82,7 @@ impl Command {
                     let usage = match self {
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",
                         Self::HashPath => "hash path [--algo sha256|sha512] [--mode nar|flat] [--format sri|base16|nix32|base64] paths...",
+                        Self::DerivationShow => "derivation show [-r|--recursive] [--pretty|--no-pretty] [--stdin] paths...",
                         Self::Pack => "nar pack|dump-path path",
                     };
                     return writeln!(out, "Usage: nix-rs {usage}").map_err(|e| e.to_string());
@@ -77,7 +90,13 @@ impl Command {
                 "--version" => {
                     return writeln!(out, "nix-rs {}", super::VERSION).map_err(|e| e.to_string())
                 }
-                "--type" if self != Self::Pack => algo = algorithm(value()?)?,
+                "-r" | "--recursive" if show => recursive = true,
+                "--stdin" if show => stdin = true,
+                "--pretty" | "--no-pretty" if show => pretty = flag == "--pretty",
+                "--store" | "--eval-store" if show => {
+                    return Err(format!("{flag} is unsupported for local derivations"))
+                }
+                "--type" if hash => algo = algorithm(value()?)?,
                 "--algo" if self == Self::HashPath => algo = algorithm(value()?)?,
                 "--mode" if self == Self::HashPath => {
                     method = match value()? {
@@ -95,10 +114,10 @@ impl Command {
                         other => return Err(format!("unknown hash format '{other}'")),
                     }
                 }
-                "--sri" if self != Self::Pack => format = Format::Sri,
-                "--base16" if self != Self::Pack => format = Format::Base16,
-                "--base32" if self != Self::Pack => format = Format::Base32,
-                "--base64" if self != Self::Pack => format = Format::Base64,
+                "--sri" if hash => format = Format::Sri,
+                "--base16" if hash => format = Format::Base16,
+                "--base32" if hash => format = Format::Base32,
+                "--base64" if hash => format = Format::Base64,
                 _ => {
                     let count = super::global_arity(flag)
                         .ok_or_else(|| format!("unrecognised flag '{flag}'"))?;
@@ -109,6 +128,19 @@ impl Command {
             }
         }
 
+        if show {
+            let mut paths: Vec<_> = paths.into_iter().map(Path::to_owned).collect();
+            if stdin {
+                let text = io::read_to_string(io::stdin()).map_err(|e| e.to_string())?;
+                if let Some(mut pipe) = shadow_stdin {
+                    pipe.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                }
+                paths.extend(text.split_whitespace().map(std::path::PathBuf::from));
+            } else if paths.is_empty() {
+                return Err("derivation show expects a local .drv path or --stdin".into());
+            }
+            return super::derivation::show(paths, recursive, pretty, out);
+        }
         if self == Self::Pack {
             let [path] = paths.as_slice() else {
                 return Err("nar pack expects exactly one path".into());

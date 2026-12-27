@@ -43,6 +43,12 @@ pub fn verify(
 ) -> Result<(), String> {
     let mut child = Command::new(nix)
         .args(args)
+        // The native reader relays --stdin installables to the reference.
+        .stdin(if command == native::Command::DerivationShow {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to start shadow bootstrap: {e}"))?;
@@ -52,7 +58,7 @@ pub fn verify(
         offset: 0,
         mismatch: false,
     };
-    let result = command.run(args, &mut verifier);
+    let result = command.run(args, &mut verifier, child.stdin.take());
     // Check for extra reference bytes even if native execution failed. Close the
     // pipe before waiting so a mismatching producer cannot block on a full pipe.
     let eof = verifier.reference.fill_buf().map(|bytes| bytes.is_empty());

@@ -1,4 +1,5 @@
 mod derivation;
+mod metadata;
 mod native;
 mod shadow;
 
@@ -6,7 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -304,7 +305,7 @@ fn main() -> ExitCode {
         (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             let result = if mode == DispatchMode::Native {
-                cmd.run(&args, &mut out, None)
+                cmd.run(&args, &mut out, io::stdout().is_terminal(), None)
             } else {
                 resolve_bootstrap_nix().and_then(|nix| shadow::verify(cmd, &nix, &args, &mut out))
             };

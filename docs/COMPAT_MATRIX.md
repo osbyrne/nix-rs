@@ -6,6 +6,7 @@
 | `hash path` | Native | NAR by default, or file bytes via `--mode flat`. Accepts `--type` or `--algo` and `--format sri\|base16\|nix32\|base64`. |
 | `nar pack`, `nar dump-path` | Native | One path, binary NAR on stdout. The alias omits the upstream deprecation warning. |
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
+| `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
 
@@ -22,3 +23,28 @@ Dynamic input nesting is limited to 64 levels.
 
 Shadow verification compares stdout and exit status. It excludes stderr.
 See [migration notes](BREAKING_CHANGES.md) for workflows using other options.
+
+## Local flake metadata
+
+Run these commands in a locked checkout or in a flake without inputs.
+
+```sh
+NIX_RS_NATIVE=fetcher nix-rs flake metadata --json .
+NIX_RS_SHADOW=fetcher nix-rs flake metadata --json --no-update-lock-file .
+```
+
+A plain path discovers the containing Git repository. Use `path:.` for a
+literal directory, including untracked files. Local `git+file://` references,
+a `?dir=` subdirectory and `--pretty` are supported. Git must be on PATH for
+Git references. The implementation assumes a stable source tree, ordinary
+Git index entries and regular manifest and lock files. It checks declared
+root input names, literal follows and common input URLs. It trusts the lock
+for nested overrides, registry resolution and fetcher-specific options.
+Duplicate nixpkgs suggestions go to stderr and never modify the graph.
+
+The stock Nix 2.35 format computes a source store path without installing it.
+The presence of a `lazy-trees` setting in the system nix.conf or `NIX_CONFIG`
+selects Determinate Nix metadata. With lazy trees enabled, the source NAR
+and store path are omitted. Use `--lazy-trees` or `--no-lazy-trees` to
+explicitly select either Determinate mode. Other Nix configuration sources,
+custom stores and remote root flakes require passthrough.

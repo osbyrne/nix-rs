@@ -8,6 +8,19 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Opt-in local flake metadata
+
+Previously `flake metadata --json` always ran through bootstrap Nix, even
+with `fetcher` or `flake` in `NIX_RS_NATIVE` or `NIX_RS_SHADOW`. These settings
+now select a read-only local implementation or its shadow comparison. It
+requires a current version 7 lock for flakes with inputs and a literal
+manifest. It cannot update locks, resolve remote references, evaluate
+computed attributes or register the reported source path in a store.
+
+Remove `fetcher` and `flake` from both variables to retain bootstrap behavior.
+The default dispatch remains passthrough. For shadow comparisons use
+`--no-update-lock-file` to prevent bootstrap Nix from changing the fixture.
+
 ### Local derivation inspection
 
 Previously `derivation show` ran through bootstrap Nix, which could evaluate

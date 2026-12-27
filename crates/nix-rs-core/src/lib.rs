@@ -2,8 +2,13 @@
 
 pub mod hash;
 pub mod nixbase32;
+pub mod store_path;
 
 pub use hash::Hash;
+pub use store_path::{
+    make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, StorePath,
+    StorePathError,
+};
 
 /// Standard Nix store directory prefix.
 pub const DEFAULT_STORE_DIR: &str = "/nix/store";

@@ -5,6 +5,9 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 
 ## [Unreleased]
 
+### Added
+- Native Nix32 encoding and decoding, SHA-256 and SHA-512 digests with SRI, Nix32 and hex formatting, and validated text and fixed-output store paths in `nix-rs-core`.
+
 ## [0.0.1] - 2026-12-27
 ### Added
 - Initial Rust Cargo workspace (`nix-rs-core`, `nix-rs-fetcher`, `nix-rs-store`, `nix-rs-eval`, `nix-rs-build`, `nix-rs-cli`).

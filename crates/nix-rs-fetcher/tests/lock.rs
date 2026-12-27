@@ -71,6 +71,8 @@ fn invalid_structures_and_dangling_or_cyclic_edges_are_rejected() {
         ("/nodes/lib/inputs/packages", json!("lib")),
         ("/nodes/lib/inputs/packages", json!("unknown")),
         ("/nodes/pkgs/locked/rev", json!(23)),
+        ("/nodes/pkgs/locked/rev", json!("not-a-revision")),
+        ("/nodes/pkgs/locked/narHash", json!("sha256-YWJj")),
     ] {
         let mut doc = graph();
         *doc.pointer_mut(field).unwrap() = bad.clone();
@@ -89,4 +91,15 @@ fn long_alias_chains_do_not_recurse() {
         LockFile::parse(doc).unwrap().resolve(&["alias0"]),
         Some("pkgs")
     );
+}
+
+#[test]
+fn detects_nixpkgs_channel_tarballs_under_other_input_names() {
+    let mut doc = graph();
+    doc["nodes"]["r"]["inputs"]["stable"] = json!("stable");
+    let source =
+        json!({"type":"tarball","url":"https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst"});
+    doc["nodes"]["stable"] = json!({"original":source,"locked":source});
+    doc["nodes"]["stable"]["locked"]["narHash"] = doc["nodes"]["pkgs"]["locked"]["narHash"].clone();
+    assert_eq!(LockFile::parse(doc).unwrap().deduplication_hints().len(), 1);
 }

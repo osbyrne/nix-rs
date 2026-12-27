@@ -1,6 +1,7 @@
 //! Version 7 flake locks. Keep follows paths for serialization and resolve
 //! them separately so callers can traverse even cyclic flake dependencies.
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
@@ -37,9 +38,16 @@ fn validate_ref(value: &Value) -> Result<(), String> {
     for (key, attr) in attrs {
         let valid = match key.as_str() {
             "lastModified" | "revCount" => attr.is_u64(),
-            "narHash" | "rev" | "ref" | "url" | "path" | "owner" | "repo" | "id" => {
-                name(attr).is_ok()
+            "narHash" => attr
+                .as_str()
+                .and_then(|s| s.strip_prefix("sha256-"))
+                .is_some_and(|s| STANDARD.decode(s).is_ok_and(|bytes| bytes.len() == 32)),
+            "rev" if matches!(kind, "git" | "github" | "gitlab" | "sourcehut" | "hg") => {
+                attr.as_str().is_some_and(|s| {
+                    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
             }
+            "rev" | "ref" | "url" | "path" | "owner" | "repo" | "id" => name(attr).is_ok(),
             _ => attr.is_string() || attr.is_u64() || attr.is_boolean(),
         };
         if !valid {
@@ -263,6 +271,8 @@ impl LockFile {
                             u.trim_end_matches('/')
                                 .trim_end_matches(".git")
                                 .ends_with("/nixpkgs")
+                                || u.starts_with("https://channels.nixos.org/")
+                                    && u.contains("/nixexprs.tar.")
                         })
                 })
             {

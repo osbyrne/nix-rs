@@ -1,7 +1,8 @@
 # Benchmark History
 
 Reproducible benchmark results comparing `nix-rs` against pinned upstream `nix`.
-Run `python3 bench/run_bench.py --nix-rs ./target/release/nix-rs --label <version> --write-history` on `air` to append new rows.
+Values show `nix-rs` median wall time, speedup factor (`>1.0x` means faster than upstream), and peak RSS ratio (`<1.0x` means less RAM than upstream).
 
 | Timestamp (UTC) | Label | Host | Commit | hash_tree (speedup / RSS) | nar_dump (speedup / RSS) | eval_heavy (speedup / RSS) | eval_drvs (speedup / RSS) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-27T16:28:35Z | `v0.0.1` | `air` | `61bd76e` | 44.5ms (0.975x / 1.003x) | 43.17ms (0.976x / 1.003x) | 44.65ms (0.981x / 1.006x) | 43.52ms (0.976x / 0.996x) |

@@ -11,6 +11,10 @@ use std::path::{Component, Path, PathBuf};
 const MAGIC: &[u8] = b"nix-archive-1";
 const ZEROES: [u8; 8] = [0; 8];
 
+fn valid_name(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/') && !name.contains(&0)
+}
+
 fn padding(len: u64) -> usize {
     (len.wrapping_neg() & 7) as usize
 }
@@ -22,9 +26,9 @@ fn write_string(out: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(&ZEROES[..padding(len)])
 }
 
-// Nix resolves "." and ".." lexically before inspecting the final component.
-// In particular, a trailing slash must not cause lstat to follow a symlink.
-fn archive_root(path: &Path) -> io::Result<PathBuf> {
+/// Resolve "." and ".." lexically as Nix does, without following symlinks.
+/// A trailing slash must not cause lstat to follow the final component.
+pub fn archive_root(path: &Path) -> io::Result<PathBuf> {
     let mut root = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -41,6 +45,21 @@ fn archive_root(path: &Path) -> io::Result<PathBuf> {
 /// Write one canonical archive, without following the root or nested symlinks.
 /// Only the directory names along the active traversal need to be retained.
 pub fn encode(path: &Path, out: &mut dyn Write) -> io::Result<()> {
+    encode_with(path, out, |dir| {
+        fs::read_dir(dir)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect()
+    })
+}
+
+/// Encode a selection of the filesystem tree. For each directory, `read_dir`
+/// receives its absolute path and returns just the child names to include.
+/// The encoder orders them and reads file contents from the working tree.
+pub fn encode_with(
+    path: &Path,
+    out: &mut dyn Write,
+    mut read_dir: impl FnMut(&Path) -> io::Result<Vec<OsString>>,
+) -> io::Result<()> {
     let mut path = archive_root(path)?;
     let mut parents: Vec<std::vec::IntoIter<OsString>> = Vec::new();
     loop {
@@ -59,10 +78,13 @@ pub fn encode(path: &Path, out: &mut dyn Write) -> io::Result<()> {
         let mut complete = !meta.is_dir();
         if meta.is_dir() {
             write_string(out, b"directory")?;
-            let mut names = fs::read_dir(&path)?
-                .map(|entry| entry.map(|e| e.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut names = read_dir(&path)?;
             names.sort_unstable();
+            for (i, name) in names.iter().enumerate() {
+                if !valid_name(name.as_bytes()) || (i > 0 && names[i - 1] == *name) {
+                    return Err(invalid("invalid or duplicate NAR entry name"));
+                }
+            }
             parents.push(names.into_iter());
         } else if meta.is_file() {
             let file = File::open(&path)?;
@@ -248,11 +270,7 @@ pub fn decode(
                     expect(input, b"(")?;
                     expect(input, b"name")?;
                     let name = read_string(input, 4096)?;
-                    if matches!(name.as_slice(), b"" | b"." | b"..")
-                        || name.contains(&b'/')
-                        || name.contains(&0)
-                        || name <= *previous
-                    {
+                    if !valid_name(&name) || name <= *previous {
                         return Err(invalid("invalid or out-of-order NAR entry name"));
                     }
                     expect(input, b"node")?;
@@ -278,6 +296,24 @@ mod tests {
     use super::*;
     use crate::hash::HashAlgorithm;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_unsafe_or_duplicate_selected_names() {
+        for names in [
+            vec![""],
+            vec!["."],
+            vec![".."],
+            vec!["abs/path"],
+            vec!["a\0b"],
+            vec!["a", "b", "a"],
+        ] {
+            let err = encode_with(Path::new("."), &mut io::sink(), |_| {
+                Ok(names.iter().map(OsString::from).collect())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     #[test]
     fn upstream_archive_vectors_and_streamed_events() -> io::Result<()> {

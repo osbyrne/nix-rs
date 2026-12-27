@@ -70,7 +70,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "nix-rs-build"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nix-rs-core",
  "nix-rs-store",
@@ -78,8 +78,9 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
+ "libc",
  "nix-rs-build",
  "nix-rs-core",
  "nix-rs-eval",
@@ -89,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "sha2",
@@ -97,21 +98,21 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-eval"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nix-rs-core",
 ]
 
 [[package]]
 name = "nix-rs-fetcher"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nix-rs-core",
 ]
 
 [[package]]
 name = "nix-rs-store"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nix-rs-core",
 ]

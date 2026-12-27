@@ -23,10 +23,16 @@ forge build --release
 # Use as a drop-in Nix wrapper
 ./target/release/nix-rs eval --expr '1 + 2'
 
-# Enable native subsystems selectively (or shadow-verify against upstream nix)
-NIX_RS_NATIVE=hash ./target/release/nix-rs hash path ./Cargo.toml
-NIX_RS_SHADOW=hash ./target/release/nix-rs hash path ./Cargo.toml
+# Hash files and pack archives locally
+./target/release/nix-rs hash file --type sha512 ./Cargo.toml
+./target/release/nix-rs hash path ./crates
+./target/release/nix-rs nar pack ./crates > crates.nar
+
+# Compare the native byte stream and exit code with upstream Nix
+NIX_RS_SHADOW=hash,nar ./target/release/nix-rs hash path ./crates
 ```
+
+See the [CLI compatibility matrix](docs/COMPAT_MATRIX.md) for supported hash formats and dispatch modes.
 
 ## Architecture
 

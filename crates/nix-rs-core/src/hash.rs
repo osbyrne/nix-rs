@@ -4,6 +4,34 @@ use crate::nixbase32;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256, Sha512};
 use std::fmt::Write;
+use std::io;
+
+/// A streaming digest sink for flat files and serialized data such as NARs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HashAlgorithm {
+    Sha256,
+    Sha512,
+}
+
+impl HashAlgorithm {
+    pub fn hash_with(
+        self,
+        write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
+    ) -> io::Result<Hash> {
+        match self {
+            Self::Sha256 => {
+                let mut sink = Sha256::new();
+                write(&mut sink)?;
+                Ok(Hash::Sha256(sink.finalize().into()))
+            }
+            Self::Sha512 => {
+                let mut sink = Sha512::new();
+                write(&mut sink)?;
+                Ok(Hash::Sha512(sink.finalize().into()))
+            }
+        }
+    }
+}
 
 /// A digest with its algorithm and byte length tied together.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -36,7 +64,11 @@ impl Hash {
     }
 
     pub fn to_sri(&self) -> String {
-        format!("{}-{}", self.algorithm(), STANDARD.encode(self.as_bytes()))
+        format!("{}-{}", self.algorithm(), self.to_base64())
+    }
+
+    pub fn to_base64(&self) -> String {
+        STANDARD.encode(self.as_bytes())
     }
 
     pub fn to_base32(&self) -> String {

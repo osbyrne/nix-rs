@@ -1,7 +1,11 @@
+mod native;
+mod shadow;
+
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -20,7 +24,11 @@ impl RouterConfig {
     fn from_env() -> Self {
         let mut modes = HashMap::new();
         for sub in Subsystem::ALL {
-            modes.insert(sub, DispatchMode::Passthrough);
+            let default = match sub {
+                Subsystem::Hash | Subsystem::Nar => DispatchMode::Native,
+                _ => DispatchMode::Passthrough,
+            };
+            modes.insert(sub, default);
         }
 
         if let Ok(raw) = env::var("NIX_RS_SHADOW") {
@@ -60,40 +68,43 @@ impl RouterConfig {
     }
 }
 
-fn first_subcommand(args: &[String]) -> Option<&str> {
+// These global Nix options do not affect local file or archive bytes.
+fn global_arity(arg: &str) -> Option<usize> {
+    match arg {
+        "--option" => Some(2),
+        "--extra-experimental-features"
+        | "--experimental-features"
+        | "--store"
+        | "--eval-store"
+        | "--log-format"
+        | "-I"
+        | "--include" => Some(1),
+        "--offline" | "--refresh" | "--quiet" | "--verbose" | "-v" | "--debug" | "-L"
+        | "--print-build-logs" => Some(0),
+        _ => None,
+    }
+}
+
+fn command_index(args: &[OsString]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
-        let arg = args[i].as_str();
+        let arg = args[i].to_str()?;
         if arg == "--" {
             return None;
         }
-        if arg == "--option" {
-            i += 3;
-            continue;
+        if !arg.starts_with('-') {
+            return Some(i);
         }
-        if matches!(
-            arg,
-            "--extra-experimental-features"
-                | "--experimental-features"
-                | "--store"
-                | "--eval-store"
-                | "--log-format"
-                | "-I"
-                | "--include"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return Some(arg);
+        i += 1 + global_arity(arg).unwrap_or(0);
     }
     None
 }
 
-fn classify_subcommand(args: &[String]) -> Option<Subsystem> {
+fn first_subcommand(args: &[OsString]) -> Option<&str> {
+    args[command_index(args)?].to_str()
+}
+
+fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
     let first_cmd = first_subcommand(args)?;
     match first_cmd {
         "hash" => Some(Subsystem::Hash),
@@ -119,9 +130,7 @@ fn resolve_bootstrap_nix() -> Result<PathBuf, String> {
         ));
     }
 
-    let self_canon = env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
+    let self_canon = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
 
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
@@ -163,8 +172,8 @@ fn bootstrap_nix_version(nix_path: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn handle_internal(args: &[String], cfg: &RouterConfig) -> ExitCode {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
+fn handle_internal(args: &[OsString], cfg: &RouterConfig) -> ExitCode {
+    let sub = args.first().and_then(|s| s.to_str()).unwrap_or("status");
     let as_json = args.iter().any(|a| a == "--json");
 
     match sub {
@@ -239,8 +248,13 @@ fn emit_telemetry(
     if !cfg.telemetry {
         return;
     }
+    let resources = if mode == DispatchMode::ShadowVerify {
+        shadow::resource_fields().unwrap_or_default()
+    } else {
+        String::new()
+    };
     let line = format!(
-        "{{\"tool\":\"nix-rs\",\"version\":\"{}\",\"subcommand\":\"{}\",\"subsystem\":\"{}\",\"mode\":\"{}\",\"duration_ms\":{},\"exit_code\":{}}}\n",
+        "{{\"tool\":\"nix-rs\",\"version\":\"{}\",\"subcommand\":\"{}\",\"subsystem\":\"{}\",\"mode\":\"{}\",\"duration_ms\":{},\"exit_code\":{}{resources}}}\n",
         json_escape(VERSION),
         json_escape(subcommand),
         subsystem.map(Subsystem::as_str).unwrap_or("other"),
@@ -258,40 +272,48 @@ fn emit_telemetry(
     eprint!("{line}");
 }
 
-fn run_passthrough(nix_path: &Path, args: &[String]) -> Result<i32, String> {
-    let status = Command::new(nix_path)
-        .args(args)
-        .status()
-        .map_err(|e| format!("failed to execute bootstrap nix ({}): {e}", nix_path.display()))?;
+fn run_passthrough(nix_path: &Path, args: &[OsString]) -> Result<i32, String> {
+    let status = Command::new(nix_path).args(args).status().map_err(|e| {
+        format!(
+            "failed to execute bootstrap nix ({}): {e}",
+            nix_path.display()
+        )
+    })?;
     Ok(status.code().unwrap_or(1))
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     let cfg = RouterConfig::from_env();
 
-    if args.first().map(String::as_str) == Some("internal") {
+    if args.first().and_then(|s| s.to_str()) == Some("internal") {
         return handle_internal(&args[1..], &cfg);
     }
 
     let subsystem = classify_subcommand(&args);
-    let mode = subsystem
-        .map(|s| cfg.mode_for(s))
-        .unwrap_or(DispatchMode::Passthrough);
-
-    let nix_path = match resolve_bootstrap_nix() {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("nix-rs error: {err}");
-            return ExitCode::from(1);
-        }
+    let native = native::Command::identify(&args);
+    // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
+    let mode = match (native, subsystem) {
+        (Some(_), Some(sub)) => cfg.mode_for(sub),
+        _ => DispatchMode::Passthrough,
     };
-
     let start = Instant::now();
     let subcommand = first_subcommand(&args).unwrap_or("none");
-
-    // In v0.0.1, all subsystems route via Passthrough until native crates implement them.
-    let exit_code = match run_passthrough(&nix_path, &args) {
+    let result = match (native, mode) {
+        (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
+            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+            let result = if mode == DispatchMode::Native {
+                cmd.run(&args, &mut out)
+            } else {
+                resolve_bootstrap_nix().and_then(|nix| shadow::verify(cmd, &nix, &args, &mut out))
+            };
+            result
+                .and(out.flush().map_err(|e| e.to_string()))
+                .map(|_| 0)
+        }
+        _ => resolve_bootstrap_nix().and_then(|nix| run_passthrough(&nix, &args)),
+    };
+    let exit_code = match result {
         Ok(code) => code,
         Err(err) => {
             eprintln!("nix-rs error: {err}");
@@ -318,7 +340,11 @@ mod tests {
     #[test]
     fn classifies_known_subcommands() {
         assert_eq!(
-            classify_subcommand(&["--extra-experimental-features".into(), "flakes".into(), "eval".into()]),
+            classify_subcommand(&[
+                "--extra-experimental-features".into(),
+                "flakes".into(),
+                "eval".into()
+            ]),
             Some(Subsystem::Eval)
         );
         assert_eq!(

@@ -7,3 +7,4 @@ description = "Fast source ingestion, Git tree walking, and Lazy Trees for nix-r
 
 [dependencies]
 nix-rs-core = { workspace = true }
+ignore = "0.4"

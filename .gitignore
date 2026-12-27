@@ -1,0 +1,10 @@
+/target
+/result
+/result-*
+/.direnv
+/.forge
+*.swp
+*.swo
+.DS_Store
+bench/tmp/
+oracle/tmp/

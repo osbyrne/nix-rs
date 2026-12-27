@@ -1,0 +1,315 @@
+{
+  "project": "nix-rs",
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "P0-02",
+      "phase": 0,
+      "title": "Implement nixbase32 codec, SHA-256/512 hashing, and StorePath in nix-rs-core",
+      "role": "implementer",
+      "depends_on": [],
+      "target_crates": ["nix-rs-core"],
+      "description": "Implement exact Nix base32 encoding/decoding (alphabet 0123456789abcdfghijklmnpqrsvwxyz, reversed byte order), SRI hash formatting (sha256-..., sha512-...), StorePath parsing/validation, and makeStorePath/makeFixedOutputPath hash computation in nix-rs-core with comprehensive unit tests matching upstream Nix test vectors.",
+      "acceptance_criteria": [
+        "nixbase32 encode/decode matches upstream Nix test vectors byte-for-byte",
+        "SRI and base32 formatting for sha256 and sha512 match upstream Nix",
+        "StorePath validates length, allowed characters, and store dir prefix",
+        "make_store_path produces identical hashes to upstream Nix for text and fixed-output paths",
+        "forge test (or cargo test) and oracle/differential.py pass with zero regressions"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P0-03",
+      "phase": 0,
+      "title": "Implement streaming NAR encoder/decoder and native nix-rs hash/nar subcommands",
+      "role": "implementer",
+      "depends_on": ["P0-02"],
+      "target_crates": ["nix-rs-core", "nix-rs-cli"],
+      "description": "Implement a zero-copy/streaming NAR (Nix Archive) encoder and decoder in nix-rs-core supporting regular files, executable flags, symlinks, and lexically sorted directory entries. Wire native `hash file`, `hash path`, and `nar dump-path` in nix-rs-cli supporting both ShadowVerify (`NIX_RS_SHADOW=hash,nar`) and Native (`NIX_RS_NATIVE=hash,nar`) modes, and flip `hash` and `nar` default dispatch mode to Native once differential oracle passes 100%.",
+      "acceptance_criteria": [
+        "Streaming NAR encoder handles files, executable bit, symlinks, and sorted directories without loading large files into RAM",
+        "nix-rs hash file, nix-rs hash path, and nix-rs nar dump-path run natively without shelling out to upstream nix",
+        "NIX_RS_SHADOW=hash,nar passes all oracle differential cases byte-for-byte",
+        "Default mode for hash and nar subsystems flipped to Native with documented CHANGELOG entry",
+        "Measurable speedup on hash_fixture_tree and nar_dump_tree benchmarks"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_SHADOW=hash,nar python3 oracle/differential.py --nix-rs ./target/debug/nix-rs",
+        "NIX_RS_NATIVE=hash,nar python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P0-04",
+      "phase": 0,
+      "title": "Implement .drv ATerm parser, canonical serializer, and native derivation show",
+      "role": "implementer",
+      "depends_on": ["P0-02"],
+      "target_crates": ["nix-rs-core", "nix-rs-cli"],
+      "description": "Implement a complete Nix ATerm `.drv` parser and canonical serializer (`Derive([...])`) in nix-rs-core, including inputDrvs, inputSrcs, outputs, platform, builder, args, and env maps. Implement `.drv` modulo-hash calculation and native `nix-rs derivation show` in nix-rs-cli, verifying bit-for-bit roundtrip equivalence against real `.drv` files produced by upstream Nix.",
+      "acceptance_criteria": [
+        "Roundtrip parse -> serialize of upstream `.drv` files is byte-for-byte identical",
+        "Structured output of `nix-rs derivation show` matches upstream `nix derivation show`",
+        "Unit tests cover escaped strings, multiple outputs, fixed-output derivations, and sorted env keys"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P1-01",
+      "phase": 1,
+      "title": "Implement parallel .gitignore-aware source tree walker in nix-rs-fetcher",
+      "role": "implementer",
+      "depends_on": ["P0-03"],
+      "target_crates": ["nix-rs-fetcher"],
+      "description": "Build a fast, multi-threaded directory and Git-index-aware source walker in nix-rs-fetcher that computes exact NAR hashes directly from working trees without copying files to /nix/store first.",
+      "acceptance_criteria": [
+        "Respects git tracked files and .gitignore rules matching Nix flake tree filtering",
+        "Computes exact NAR hash matching `nix hash path` on git repos and plain directories",
+        "Uses parallel directory traversal while emitting deterministic lexicographical NAR order"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P1-02",
+      "phase": 1,
+      "title": "Implement LazyTree virtual filesystem and on-demand store ingestion",
+      "role": "architect",
+      "depends_on": ["P1-01"],
+      "target_crates": ["nix-rs-fetcher"],
+      "description": "Design and implement a LazyTree abstraction in nix-rs-fetcher that tracks exact paths accessed during evaluation and only hashes/ingests referenced subtrees rather than copying an entire repository into /nix/store.",
+      "acceptance_criteria": [
+        "LazyTree supports read_file, read_dir, path_exists, and subpath slicing without eagerly copying untouched sibling directories",
+        "Includes ADR documenting LazyTree semantics and cache key layout",
+        "Unit tests prove untouched large sibling directories are never read or hashed"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P1-03",
+      "phase": 1,
+      "title": "Implement native flake.lock parser, validator, and flake metadata fast-path",
+      "role": "implementer",
+      "depends_on": ["P1-01"],
+      "target_crates": ["nix-rs-fetcher", "nix-rs-cli"],
+      "description": "Implement full `flake.lock` v7 parsing, input graph resolution (`follows` collapsing), and native `nix-rs flake metadata --json` fast-path with ShadowVerify validation against upstream Nix.",
+      "acceptance_criteria": [
+        "Parses real flake.lock files (including nixpkgs and multi-input repos)",
+        "Detects duplicate nixpkgs instances and reports deduplication hints",
+        "Native `nix-rs flake metadata --json` matches upstream Nix fields on test flakes"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P2-01",
+      "phase": 2,
+      "title": "Implement lock-contention-free local store DB reader and native path-info",
+      "role": "implementer",
+      "depends_on": ["P0-02", "P0-03"],
+      "target_crates": ["nix-rs-store", "nix-rs-cli"],
+      "description": "Implement read-only WAL-friendly reader for `/nix/var/nix/db/db.sqlite` (with busy timeout and retry backoff to prevent SQLITE_BUSY) and wire native `nix-rs path-info` (including `--json`, `--closure-size`, `--recursive`).",
+      "acceptance_criteria": [
+        "Native `nix-rs path-info --json` matches upstream `nix path-info --json` on live store paths",
+        "Zero SQLITE_BUSY errors under 8x concurrent reader stress test",
+        "ShadowVerify passes and path-info flips to Native by default"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P2-02",
+      "phase": 2,
+      "title": "Implement pipelined parallel binary cache .narinfo fetcher and signature verifier",
+      "role": "implementer",
+      "depends_on": ["P2-01"],
+      "target_crates": ["nix-rs-store"],
+      "description": "Implement an async HTTP/2 pipelined `.narinfo` client with ed25519 signature verification, multi-substituter failover, positive/negative local caching, and configurable timeouts.",
+      "acceptance_criteria": [
+        "Parses and verifies real cache.nixos.org `.narinfo` signatures using ed25519",
+        "Batches concurrent `.narinfo` lookups across a closure without head-of-line blocking",
+        "Unit tests cover unreachable substituter fallback and negative cache TTLs"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P2-03",
+      "phase": 2,
+      "title": "Implement parallel streaming NAR decompressor and fast unpacker with reflink support",
+      "role": "implementer",
+      "depends_on": ["P0-03", "P2-02"],
+      "target_crates": ["nix-rs-store"],
+      "description": "Implement streaming zstd/xz NAR decompression feeding directly into a concurrent disk unpacker that supports hardlink/reflink deduplication and verifies NAR hash on the fly without intermediate temp files.",
+      "acceptance_criteria": [
+        "Streams compressed NAR directly to disk while computing exact SHA-256 NAR hash",
+        "Rejects corrupted streams before committing store path",
+        "Benchmarks show faster unpacking and lower peak RSS than buffered unpacking"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P3-01",
+      "phase": 3,
+      "title": "Implement Nix language lexer and arena-allocated Pratt parser in nix-rs-eval",
+      "role": "architect",
+      "depends_on": ["P0-02"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Design and implement a fast, zero-copy Nix lexer and Pratt/recursive-descent parser in nix-rs-eval using an arena allocator for AST nodes, supporting full Nix expression syntax (indented strings, antiquotations, attrpaths, let/in, rec, with, inherit, lambdas with patterns, pipe operators).",
+      "acceptance_criteria": [
+        "Parses full Nix language grammar including indented strings, interpolations, and pattern lambdas",
+        "Rich span-based syntax error messages",
+        "Passes corpus of 100+ tricky Nix syntax unit tests"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P3-02",
+      "phase": 3,
+      "title": "Implement bytecode compiler for Nix expressions in nix-rs-eval",
+      "role": "architect",
+      "depends_on": ["P3-01"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Compile nix-rs-eval's arena AST into compact bytecode instructions with lexical upvalue capture, thunk compilation, dynamic `with` scope chains, attribute set construction, and string-context tracking.",
+      "acceptance_criteria": [
+        "Compiles all core AST forms to flat bytecode chunks with line/span tables",
+        "Handles lexical scoping, recursion (`let`, `rec`), and `with` shadowing accurately",
+        "Includes bytecode disassembler for debugging and snapshot tests"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P3-03",
+      "phase": 3,
+      "title": "Implement stack-based VM with non-Boehm memory model and lazy thunks",
+      "role": "implementer",
+      "depends_on": ["P3-02"],
+      "target_crates": ["nix-rs-eval", "nix-rs-cli"],
+      "description": "Build the heap-backed stack VM executing nix-rs-eval bytecode (eliminating C++ call-stack overflow), with compact Value representation, lazy thunk memoization, blackholing (infinite recursion detection), and deterministic memory management without Boehm GC. Wire `nix-rs eval --expr` in ShadowVerify mode.",
+      "acceptance_criteria": [
+        "Evaluates arithmetic, attrsets, lists, lambdas, let/rec, with, and string interpolation natively",
+        "Deep recursion (10,000+ frames) does not stack-overflow the native OS stack",
+        "Passes oracle eval_arithmetic, eval_attrset_merge, eval_let_rec_fold, eval_builtins_list, and eval_string_interp under NIX_RS_SHADOW=eval"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_SHADOW=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P3-04",
+      "phase": 3,
+      "title": "Implement core Nix builtins, string contexts, and native derivation instantiation",
+      "role": "implementer",
+      "depends_on": ["P0-04", "P3-03"],
+      "target_crates": ["nix-rs-eval", "nix-rs-core", "nix-rs-cli"],
+      "description": "Implement the essential Nix `builtins` set (attrNames, listToAttrs, map, genList, foldl', filter, toJSON, fromJSON, hashString, hashFile, readFile, readDir, pathExists, placeholder, derivationStrict) with exact string-context propagation so `.drv` paths and `.outPath` match upstream Nix bit-for-bit.",
+      "acceptance_criteria": [
+        "eval_derivation_drv_path and eval_derivation_out_path match upstream Nix byte-for-byte under NIX_RS_NATIVE=eval",
+        "String contexts propagate accurately across string concatenation and interpolation",
+        "Flip `eval` default dispatch mode to Native for pure `--expr` evaluations once oracle is 100% green"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_NATIVE=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P3-05",
+      "phase": 3,
+      "title": "Add parallel thunk evaluation using atomic states and builtins.parallel",
+      "role": "architect",
+      "depends_on": ["P3-04"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Upgrade VM thunks to lock-free atomic state transitions (Unevaluated -> Pending -> Awaited -> Evaluated/Failed) and add a work-stealing thread pool enabling parallel attribute evaluation and `builtins.parallel` without global GC lock contention.",
+      "acceptance_criteria": [
+        "Thread-safe thunk evaluation passes stress tests under concurrent access without data races or deadlocks",
+        "Parallel evaluation achieves measurable multi-core speedup on large attrset / derivation list evaluations",
+        "Bit-for-bit deterministic results identical to single-threaded evaluation"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_NATIVE=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P4-01",
+      "phase": 4,
+      "title": "Design and implement content-addressed chunk store (FastCDC + merkle trees)",
+      "role": "architect",
+      "depends_on": ["P2-03"],
+      "target_crates": ["nix-rs-store"],
+      "description": "Implement a content-addressed chunk store using FastCDC chunking and BLAKE3 merkle directory nodes in nix-rs-store to deduplicate local store artifacts and enable delta binary cache transfers.",
+      "acceptance_criteria": [
+        "Chunking + reconstruction reproduces exact NAR byte streams",
+        "Demonstrates >30% disk savings across slightly modified synthetic store trees",
+        "Includes ADR documenting chunk format and compatibility bridge with /nix/store"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P5-01",
+      "phase": 5,
+      "title": "Implement derivation DAG build scheduler and Linux namespace sandbox",
+      "role": "architect",
+      "depends_on": ["P0-04", "P2-03", "P3-05"],
+      "target_crates": ["nix-rs-build", "nix-rs-cli"],
+      "description": "Build the parallel derivation DAG scheduler and Linux mount/pid/net/user namespace sandbox in nix-rs-build, capable of building pure derivations locally and verifying outputs.",
+      "acceptance_criteria": [
+        "Executes pure `.drv` builds inside isolated Linux namespaces on NixOS",
+        "Produces bit-for-bit identical output store paths to upstream Nix",
+        "Handles build failures, timeouts, and clean temp-dir teardown"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    }
+  ]
+}

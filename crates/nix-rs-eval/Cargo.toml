@@ -1,0 +1,9 @@
+[package]
+name = "nix-rs-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parallel bytecode VM Nix evaluator without Boehm GC"
+
+[dependencies]
+nix-rs-core = { workspace = true }

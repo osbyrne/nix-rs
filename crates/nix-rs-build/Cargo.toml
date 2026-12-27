@@ -1,0 +1,10 @@
+[package]
+name = "nix-rs-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Derivation build scheduler, sandbox, and CA derivations"
+
+[dependencies]
+nix-rs-core = { workspace = true }
+nix-rs-store = { workspace = true }

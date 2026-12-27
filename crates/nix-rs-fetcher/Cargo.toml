@@ -1,0 +1,9 @@
+[package]
+name = "nix-rs-fetcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast source ingestion, Git tree walking, and Lazy Trees for nix-rs"
+
+[dependencies]
+nix-rs-core = { workspace = true }

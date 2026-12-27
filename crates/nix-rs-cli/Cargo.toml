@@ -1,0 +1,17 @@
+[package]
+name = "nix-rs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Day-1 drop-in Nix CLI wrapper and Strangler Fig dispatcher"
+
+[[bin]]
+name = "nix-rs"
+path = "src/main.rs"
+
+[dependencies]
+nix-rs-core = { workspace = true }
+nix-rs-fetcher = { workspace = true }
+nix-rs-store = { workspace = true }
+nix-rs-eval = { workspace = true }
+nix-rs-build = { workspace = true }

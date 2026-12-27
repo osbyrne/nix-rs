@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- `LazyTree` in `nix-rs-fetcher` tracks evaluation requests and streams selected files or subtrees into a local Nix binary cache on demand.
 - Parallel source discovery and streaming SHA-256 NAR hashing in `nix-rs-fetcher` for literal paths, Git working trees and directories with nested `.gitignore` rules.
 - Byte-preserving derivation ATerm parsing and canonical serialization, including dynamic inputs, plus recursive modulo hashing in `nix-rs-core`.
 - Native `derivation show` with Nix 2.35 version 4 JSON, recursive traversal, stdin and pretty printing.

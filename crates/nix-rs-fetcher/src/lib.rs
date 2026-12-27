@@ -5,6 +5,9 @@
 //! encoder, keep the input stable between discovery and the last file read.
 
 mod git;
+mod lazy_tree;
+
+pub use lazy_tree::{Access, LazyTree};
 
 use ignore::{WalkBuilder, WalkState};
 use nix_rs_core::{hash::HashAlgorithm, nar, Hash};

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const MAGIC: &[u8] = b"nix-archive-1";
 const ZEROES: [u8; 8] = [0; 8];
@@ -22,14 +22,38 @@ fn write_string(out: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(&ZEROES[..padding(len)])
 }
 
+// Nix resolves "." and ".." lexically before inspecting the final component.
+// In particular, a trailing slash must not cause lstat to follow a symlink.
+fn archive_root(path: &Path) -> io::Result<PathBuf> {
+    let mut root = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                root.pop();
+            }
+            other => root.push(other),
+        }
+    }
+    Ok(root)
+}
+
 /// Write one canonical archive, without following the root or nested symlinks.
 /// Only the directory names along the active traversal need to be retained.
 pub fn encode(path: &Path, out: &mut dyn Write) -> io::Result<()> {
-    let mut path = path.to_owned();
+    let mut path = archive_root(path)?;
     let mut parents: Vec<std::vec::IntoIter<OsString>> = Vec::new();
-    let mut meta = path.symlink_metadata()?;
-    write_string(out, MAGIC)?;
     loop {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() && !meta.is_file() && !meta.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported file type at {}", path.display()),
+            ));
+        }
+        if parents.is_empty() {
+            write_string(out, MAGIC)?;
+        }
         write_string(out, b"(")?;
         write_string(out, b"type")?;
         let mut complete = !meta.is_dir();
@@ -57,15 +81,10 @@ pub fn encode(path: &Path, out: &mut dyn Write) -> io::Result<()> {
                 ));
             }
             out.write_all(&ZEROES[..padding(size)])?;
-        } else if meta.is_symlink() {
+        } else {
             write_string(out, b"symlink")?;
             write_string(out, b"target")?;
             write_string(out, fs::read_link(&path)?.as_os_str().as_bytes())?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported file type at {}", path.display()),
-            ));
         }
 
         // Every completed non-root node also closes its containing entry.
@@ -86,7 +105,6 @@ pub fn encode(path: &Path, out: &mut dyn Write) -> io::Result<()> {
                 write_string(out, name.as_bytes())?;
                 write_string(out, b"node")?;
                 path.push(name);
-                meta = path.symlink_metadata()?;
                 break;
             }
             parents.pop();
@@ -277,6 +295,10 @@ mod tests {
         );
         symlink("a", root.join("link"))?;
         symlink("nowhere", root.join("broken"))?;
+        assert_eq!(
+            digest(&root.join("missing/../link/."))?,
+            "b2d471a08d30662f14c0ae1e718b16f9fc1f38de425f47cca0437e9e93bc1f24"
+        );
         let file = root.join("a");
         fs::write(&file, b"abc")?;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o641))?;

@@ -143,3 +143,71 @@ fn shadow_checks_contents_length_and_exit_status() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("shadow exit mismatch"));
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn show_matches_upstream_graph_without_bootstrap() {
+    // nix derivation show --pretty -r "$(nix-instantiate ../nix-rs-core/tests/drvs/graph.nix)"
+    let expected = include_str!("derivations.json");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nix-rs-core/tests/drvs");
+    let paths = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "drv"))
+        .collect::<Vec<_>>();
+    let output = cli()
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "derivation",
+            "show",
+            "--pretty",
+        ])
+        .args(&paths)
+        .arg(&paths[0])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+
+    let mut child = cli()
+        .args(["derivation", "show", "--stdin", "--no-pretty"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        for path in &paths {
+            writeln!(stdin, "{}^out", path.display()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_str(expected).unwrap();
+    assert_eq!(output.stdout, format!("{json}\n").as_bytes());
+}
+
+#[test]
+fn show_rejects_bad_inputs_without_bootstrap() {
+    for args in [
+        &[][..],
+        &["--expr", "1"],
+        &["--type", "sha256"],
+        &["missing.drv"],
+        &["Cargo.toml"],
+    ] {
+        let output = cli()
+            .args(["derivation", "show"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("BOOTSTRAP"));
+    }
+}

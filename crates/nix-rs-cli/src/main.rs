@@ -1,3 +1,4 @@
+mod derivation;
 mod native;
 mod shadow;
 
@@ -25,7 +26,7 @@ impl RouterConfig {
         let mut modes = HashMap::new();
         for sub in Subsystem::ALL {
             let default = match sub {
-                Subsystem::Hash | Subsystem::Nar => DispatchMode::Native,
+                Subsystem::Hash | Subsystem::Nar | Subsystem::Derivation => DispatchMode::Native,
                 _ => DispatchMode::Passthrough,
             };
             modes.insert(sub, default);
@@ -303,7 +304,7 @@ fn main() -> ExitCode {
         (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             let result = if mode == DispatchMode::Native {
-                cmd.run(&args, &mut out)
+                cmd.run(&args, &mut out, None)
             } else {
                 resolve_bootstrap_nix().and_then(|nix| shadow::verify(cmd, &nix, &args, &mut out))
             };

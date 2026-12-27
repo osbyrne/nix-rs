@@ -30,6 +30,10 @@ forge build --release
 
 # Compare the native byte stream and exit code with upstream Nix
 NIX_RS_SHADOW=hash,nar ./target/release/nix-rs hash path ./crates
+
+# Inspect a local derivation and its inputs
+drv=$(nix-instantiate crates/nix-rs-core/tests/drvs/graph.nix)
+./target/release/nix-rs derivation show --recursive --pretty "$drv"
 ```
 
 See the [CLI compatibility matrix](docs/COMPAT_MATRIX.md) for supported hash formats and dispatch modes.

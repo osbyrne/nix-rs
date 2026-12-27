@@ -1,0 +1,1 @@
+Derive([("out","/nix/store/77zcfm0p69j7i95w97h3xkd7bm72098x-p0-structured","","")],[],[],"x86_64-linux","/bin/sh",[],[("__json","{\"builder\":\"/bin/sh\",\"example\":{\"x\":[\"foo\",2,null],\"z\":true},\"name\":\"p0-structured\",\"system\":\"x86_64-linux\"}"),("out","/nix/store/77zcfm0p69j7i95w97h3xkd7bm72098x-p0-structured")])

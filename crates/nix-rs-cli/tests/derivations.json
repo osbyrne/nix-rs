@@ -1,0 +1,144 @@
+{
+  "derivations": {
+    "419zysfmivrmjsb5g2xjir12kfzga90j-p0-fixed.drv": {
+      "args": [],
+      "builder": "/bin/sh",
+      "env": {
+        "builder": "/bin/sh",
+        "name": "p0-fixed",
+        "out": "/nix/store/dscha2z3mjqnnbwjm9ny71b5vd7kf4mn-p0-fixed",
+        "outputHash": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "outputHashAlgo": "sha256",
+        "outputHashMode": "recursive",
+        "system": "x86_64-linux"
+      },
+      "inputs": {
+        "drvs": {},
+        "srcs": []
+      },
+      "name": "p0-fixed",
+      "outputs": {
+        "out": {
+          "hash": "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
+          "method": "nar"
+        }
+      },
+      "system": "x86_64-linux",
+      "version": 4
+    },
+    "kfzc339rkwhq3h3s3prb6mv53z36ya5v-p0-root.drv": {
+      "args": [],
+      "builder": "/bin/sh",
+      "env": {
+        "builder": "/bin/sh",
+        "fixed": "/nix/store/dscha2z3mjqnnbwjm9ny71b5vd7kf4mn-p0-fixed",
+        "libs": "/nix/store/pkp38sm7ff352kdv58pas07q2wy71wbj-p0-multi /nix/store/lwqd71gzmifxsf6isb8ha0h5z6x5hkb3-p0-multi-dev",
+        "name": "p0-root",
+        "out": "/nix/store/2qj88wp0k5izwds7zymdyx9i228kfiqn-p0-root",
+        "src": "/nix/store/f9hn90l51x8z13cis7w3d4z3933pqkh4-src",
+        "structured": "/nix/store/77zcfm0p69j7i95w97h3xkd7bm72098x-p0-structured",
+        "system": "x86_64-linux"
+      },
+      "inputs": {
+        "drvs": {
+          "419zysfmivrmjsb5g2xjir12kfzga90j-p0-fixed.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "out"
+            ]
+          },
+          "vns6jk28kgaadr864h8bl78drkmjk6xn-p0-structured.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "out"
+            ]
+          },
+          "w6yc8f0i8q4gclklwz3xdzyrdncy931l-p0-multi.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "dev",
+              "out"
+            ]
+          }
+        },
+        "srcs": [
+          "f9hn90l51x8z13cis7w3d4z3933pqkh4-src"
+        ]
+      },
+      "name": "p0-root",
+      "outputs": {
+        "out": {
+          "path": "2qj88wp0k5izwds7zymdyx9i228kfiqn-p0-root"
+        }
+      },
+      "system": "x86_64-linux",
+      "version": 4
+    },
+    "vns6jk28kgaadr864h8bl78drkmjk6xn-p0-structured.drv": {
+      "args": [],
+      "builder": "/bin/sh",
+      "env": {
+        "out": "/nix/store/77zcfm0p69j7i95w97h3xkd7bm72098x-p0-structured"
+      },
+      "inputs": {
+        "drvs": {},
+        "srcs": []
+      },
+      "name": "p0-structured",
+      "outputs": {
+        "out": {
+          "path": "77zcfm0p69j7i95w97h3xkd7bm72098x-p0-structured"
+        }
+      },
+      "structuredAttrs": {
+        "builder": "/bin/sh",
+        "example": {
+          "x": [
+            "foo",
+            2,
+            null
+          ],
+          "z": true
+        },
+        "name": "p0-structured",
+        "system": "x86_64-linux"
+      },
+      "system": "x86_64-linux",
+      "version": 4
+    },
+    "w6yc8f0i8q4gclklwz3xdzyrdncy931l-p0-multi.drv": {
+      "args": [
+        "hello\nworld",
+        "a\tb\r",
+        "a\"\\b"
+      ],
+      "builder": "/bin/sh",
+      "env": {
+        "aaa": "bar",
+        "builder": "/bin/sh",
+        "dev": "/nix/store/lwqd71gzmifxsf6isb8ha0h5z6x5hkb3-p0-multi-dev",
+        "name": "p0-multi",
+        "out": "/nix/store/pkp38sm7ff352kdv58pas07q2wy71wbj-p0-multi",
+        "outputs": "out dev",
+        "system": "x86_64-linux",
+        "zzz": "foo"
+      },
+      "inputs": {
+        "drvs": {},
+        "srcs": []
+      },
+      "name": "p0-multi",
+      "outputs": {
+        "dev": {
+          "path": "lwqd71gzmifxsf6isb8ha0h5z6x5hkb3-p0-multi-dev"
+        },
+        "out": {
+          "path": "pkp38sm7ff352kdv58pas07q2wy71wbj-p0-multi"
+        }
+      },
+      "system": "x86_64-linux",
+      "version": 4
+    }
+  },
+  "version": 4
+}

@@ -6,3 +6,5 @@ license.workspace = true
 description = "Core Nix primitives: store paths, nixbase32, NAR codec, and .drv ATerm"
 
 [dependencies]
+base64 = "0.22"
+sha2 = "0.10"

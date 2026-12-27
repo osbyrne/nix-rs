@@ -51,50 +51,28 @@ def build_synthetic_tree(root: Path, file_count: int = 200) -> Path:
 
 
 def measure_once(binary: str, args: list[str], env: dict[str, str]) -> dict[str, float]:
-    """Run command once and collect wall_ms, cpu_ms, peak_rss_kb."""
+    """Run command once and collect wall_ms, cpu_ms, peak_rss_kb via os.wait4 rusage."""
     sys_name = platform.system()
-    time_bin = "/usr/bin/time" if Path("/usr/bin/time").is_file() else None
-
     t0 = time.perf_counter()
-    if time_bin and sys_name == "Linux":
-        proc = subprocess.run(
-            [time_bin, "-v", binary, *args],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        wall_ms = (time.perf_counter() - t0) * 1000.0
-        err = proc.stderr.decode(errors="replace")
-        if proc.returncode != 0:
-            raise RuntimeError(f"benchmark failed ({binary} {args}): rc={proc.returncode} {err[:300]}")
-        user_s = _extract_float(err, r"User time \(seconds\):\s*([0-9.]+)")
-        sys_s = _extract_float(err, r"System time \(seconds\):\s*([0-9.]+)")
-        rss_kb = _extract_float(err, r"Maximum resident set size \(kbytes\):\s*([0-9.]+)")
-        return {"wall_ms": wall_ms, "cpu_ms": (user_s + sys_s) * 1000.0, "peak_rss_kb": rss_kb}
-
-    if time_bin and sys_name == "Darwin":
-        proc = subprocess.run(
-            [time_bin, "-l", binary, *args],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        wall_ms = (time.perf_counter() - t0) * 1000.0
-        err = proc.stderr.decode(errors="replace")
-        if proc.returncode != 0:
-            raise RuntimeError(f"benchmark failed ({binary} {args}): rc={proc.returncode} {err[:300]}")
-        user_s = _extract_float(err, r"([0-9.]+)\s+user")
-        sys_s = _extract_float(err, r"([0-9.]+)\s+sys")
-        rss_bytes = _extract_float(err, r"([0-9]+)\s+maximum resident set size")
-        return {"wall_ms": wall_ms, "cpu_ms": (user_s + sys_s) * 1000.0, "peak_rss_kb": rss_bytes / 1024.0}
-
-    proc = subprocess.run([binary, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False)
+    proc = subprocess.Popen(
+        [binary, *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    _, status, rusage = os.wait4(proc.pid, 0)
     wall_ms = (time.perf_counter() - t0) * 1000.0
-    if proc.returncode != 0:
-        raise RuntimeError(f"benchmark failed ({binary} {args}): rc={proc.returncode}")
-    return {"wall_ms": wall_ms, "cpu_ms": 0.0, "peak_rss_kb": 0.0}
+    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+    if proc.stderr:
+        proc.stderr.close()
+    rc = os.waitstatus_to_exitcode(status)
+    if rc != 0:
+        raise RuntimeError(f"benchmark failed ({binary} {args}): rc={rc} {err[:300]}")
+
+    cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
+    # Linux reports ru_maxrss in KiB; Darwin reports bytes.
+    peak_rss_kb = float(rusage.ru_maxrss) / 1024.0 if sys_name == "Darwin" else float(rusage.ru_maxrss)
+    return {"wall_ms": wall_ms, "cpu_ms": cpu_ms, "peak_rss_kb": peak_rss_kb}
 
 
 def _extract_float(text: str, pattern: str) -> float:

@@ -10,6 +10,7 @@ name = "nix-rs"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 nix-rs-core = { workspace = true }
 nix-rs-fetcher = { workspace = true }
 nix-rs-store = { workspace = true }

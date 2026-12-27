@@ -6,6 +6,24 @@ Every breaking change must be recorded here before merge.
 
 ---
 
+## Unreleased
+
+### Native hash and NAR commands
+
+Previously all hash and NAR operations ran through bootstrap Nix. Now
+`hash file`, `hash path`, `nar pack` and `nar dump-path` run locally by default.
+They no longer consult `NIX_RS_BOOTSTRAP_NIX` in native mode. Help, version
+and error text can differ. The native CLI accepts SHA-256 and SHA-512 and
+supports flat and NAR ingestion. It rejects other algorithms, Git ingestion
+and unsupported flags. Local operations do not require the nix-command
+feature or read the bootstrap store configuration.
+
+For other algorithms, ingestion modes or upstream-specific options, invoke
+bootstrap `nix` directly. To compare supported operations with bootstrap, set
+`NIX_RS_SHADOW=hash,nar` and remove those names from `NIX_RS_NATIVE`, which
+takes precedence. Check the exit status before accepting streamed output.
+See the [compatibility matrix](COMPAT_MATRIX.md) for details.
+
 ## v0.0.1 (Initial Baseline)
 
 - **Added reserved subcommand `nix-rs internal ...`:** Introspection commands (`internal status`, `internal version`) are handled directly by `nix-rs` rather than forwarded to upstream `nix`.

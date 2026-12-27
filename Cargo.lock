@@ -80,6 +80,7 @@ dependencies = [
 name = "nix-rs-cli"
 version = "0.0.2"
 dependencies = [
+ "libc",
  "nix-rs-build",
  "nix-rs-core",
  "nix-rs-eval",

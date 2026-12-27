@@ -6,6 +6,7 @@
 
 mod git;
 mod lazy_tree;
+pub mod lock;
 
 pub use lazy_tree::{Access, LazyTree};
 

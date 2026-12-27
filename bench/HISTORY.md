@@ -6,3 +6,4 @@ Values show `nix-rs` median wall time, speedup factor (`>1.0x` means faster than
 | Timestamp (UTC) | Label | Host | Commit | hash_tree (speedup / RSS) | nar_dump (speedup / RSS) | eval_heavy (speedup / RSS) | eval_drvs (speedup / RSS) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-27T16:28:35Z | `v0.0.1` | `air` | `61bd76e` | 44.5ms (0.975x / 1.003x) | 43.17ms (0.976x / 1.003x) | 44.65ms (0.981x / 1.006x) | 43.52ms (0.976x / 0.996x) |
+| 2026-12-27T22:40:21Z | `v0.0.2` | `air` | `614c804` | 44.65ms (0.965x / 0.997x) | 43.86ms (0.97x / 1.002x) | 45.23ms (0.972x / 1.0x) | 44.17ms (0.96x / 1.002x) |

@@ -58,7 +58,7 @@ pub fn verify(
         offset: 0,
         mismatch: false,
     };
-    let result = command.run(args, &mut verifier, child.stdin.take());
+    let result = command.run(args, &mut verifier, false, child.stdin.take());
     // Check for extra reference bytes even if native execution failed. Close the
     // pipe before waiting so a mismatching producer cannot block on a full pipe.
     let eof = verifier.reference.fill_buf().map(|bytes| bytes.is_empty());

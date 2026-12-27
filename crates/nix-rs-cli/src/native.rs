@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
@@ -13,6 +13,7 @@ pub enum Command {
     HashPath,
     Pack,
     DerivationShow,
+    FlakeMetadata,
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,9 @@ impl Command {
         let tail = &args[group + 1..];
         let op = super::command_index(tail)?;
         match (args[group].to_str()?, tail[op].to_str()?) {
+            ("flake", "metadata") if args.iter().any(|a| a == "--json") => {
+                Some(Self::FlakeMetadata)
+            }
             ("derivation", "show") => Some(Self::DerivationShow),
             ("hash", "file") => Some(Self::HashFile),
             ("hash", "path") => Some(Self::HashPath),
@@ -41,13 +45,17 @@ impl Command {
         self,
         args: &[OsString],
         out: &mut dyn Write,
+        terminal: bool,
         shadow_stdin: Option<std::process::ChildStdin>,
     ) -> Result<(), String> {
+        if self == Self::FlakeMetadata {
+            return super::metadata::run(args, out, terminal);
+        }
         let show = self == Self::DerivationShow;
         let hash = matches!(self, Self::HashFile | Self::HashPath);
         let mut recursive = false;
         let mut stdin = false;
-        let mut pretty = show && shadow_stdin.is_none() && io::stdout().is_terminal();
+        let mut pretty = show && terminal;
         let mut algo = HashAlgorithm::Sha256;
         let mut format = Format::Sri;
         let mut method = if self == Self::HashFile {
@@ -80,6 +88,7 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
+                        Self::FlakeMetadata => unreachable!(),
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",
                         Self::HashPath => "hash path [--algo sha256|sha512] [--mode nar|flat] [--format sri|base16|nix32|base64] paths...",
                         Self::DerivationShow => "derivation show [-r|--recursive] [--pretty|--no-pretty] [--stdin] paths...",

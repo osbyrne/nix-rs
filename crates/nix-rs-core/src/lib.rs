@@ -1,6 +1,7 @@
 //! Core Nix data types and codecs (store paths, nixbase32, NAR, `.drv` ATerm).
 
 pub mod hash;
+pub mod nar;
 pub mod nixbase32;
 pub mod store_path;
 

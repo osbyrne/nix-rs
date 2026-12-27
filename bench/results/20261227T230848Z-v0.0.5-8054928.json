@@ -1,0 +1,74 @@
+{
+  "timestamp_utc": "2026-12-27T23:08:48Z",
+  "label": "v0.0.5",
+  "git_sha": "8054928",
+  "host": "air",
+  "platform": "Linux-x86_64",
+  "bootstrap_nix": "/run/current-system/sw/bin/nix",
+  "benchmarks": [
+    {
+      "name": "hash_fixture_tree",
+      "runs": 5,
+      "upstream_nix": {
+        "wall_ms_median": 43.42,
+        "cpu_ms_median": 38.06,
+        "peak_rss_kb_median": 37928.0
+      },
+      "nix_rs": {
+        "wall_ms_median": 5.31,
+        "cpu_ms_median": 4.9,
+        "peak_rss_kb_median": 20976.0
+      },
+      "speedup_vs_upstream": 8.177,
+      "rss_ratio_vs_upstream": 0.553
+    },
+    {
+      "name": "nar_dump_tree",
+      "runs": 5,
+      "upstream_nix": {
+        "wall_ms_median": 42.08,
+        "cpu_ms_median": 36.73,
+        "peak_rss_kb_median": 37884.0
+      },
+      "nix_rs": {
+        "wall_ms_median": 2.6,
+        "cpu_ms_median": 2.31,
+        "peak_rss_kb_median": 21104.0
+      },
+      "speedup_vs_upstream": 16.185,
+      "rss_ratio_vs_upstream": 0.557
+    },
+    {
+      "name": "eval_heavy_attrset",
+      "runs": 5,
+      "upstream_nix": {
+        "wall_ms_median": 44.1,
+        "cpu_ms_median": 39.14,
+        "peak_rss_kb_median": 40552.0
+      },
+      "nix_rs": {
+        "wall_ms_median": 45.07,
+        "cpu_ms_median": 40.07,
+        "peak_rss_kb_median": 40556.0
+      },
+      "speedup_vs_upstream": 0.978,
+      "rss_ratio_vs_upstream": 1.0
+    },
+    {
+      "name": "eval_pure_derivations",
+      "runs": 5,
+      "upstream_nix": {
+        "wall_ms_median": 42.18,
+        "cpu_ms_median": 37.43,
+        "peak_rss_kb_median": 40016.0
+      },
+      "nix_rs": {
+        "wall_ms_median": 44.0,
+        "cpu_ms_median": 39.27,
+        "peak_rss_kb_median": 40104.0
+      },
+      "speedup_vs_upstream": 0.959,
+      "rss_ratio_vs_upstream": 1.002
+    }
+  ]
+}

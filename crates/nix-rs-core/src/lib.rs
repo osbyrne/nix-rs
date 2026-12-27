@@ -1,5 +1,10 @@
 //! Core Nix data types and codecs (store paths, nixbase32, NAR, `.drv` ATerm).
 
+pub mod hash;
+pub mod nixbase32;
+
+pub use hash::Hash;
+
 /// Standard Nix store directory prefix.
 pub const DEFAULT_STORE_DIR: &str = "/nix/store";
 

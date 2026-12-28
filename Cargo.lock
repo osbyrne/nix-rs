@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-build"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "libc",
  "nix-rs-core",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-cli"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "nix-rs-build",
  "nix-rs-core",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-core"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "base64",
  "sha2",
@@ -587,15 +587,16 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-eval"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "nix-rs-core",
+ "regex-automata",
  "serde_json",
 ]
 
 [[package]]
 name = "nix-rs-fetcher"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "base64",
  "ignore",
@@ -606,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-store"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "base64",
  "futures-util",

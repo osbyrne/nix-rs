@@ -52,7 +52,7 @@ impl WorkerVm<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn join_path(&mut self, count: usize) -> Result<()> {
+    pub(super) fn join_path(&mut self, count: usize, program_id: u32) -> Result<()> {
         let start = self.stack.len() - count;
         let mut raw = String::new();
         for &part in &self.stack[start..] {
@@ -71,7 +71,8 @@ impl WorkerVm<'_, '_> {
             }
         }
         self.stack.truncate(start);
-        let path = super::context::normalize_path(&self.shared.base_dir, &raw)?;
+        let base_dir = self.module(program_id).base_dir.clone();
+        let path = super::context::normalize_path(&base_dir, &raw)?;
         self.push_path(path);
         Ok(())
     }
@@ -160,7 +161,7 @@ impl WorkerVm<'_, '_> {
                     return Err("path cannot contain NUL bytes".into());
                 }
                 if !s.starts_with('/') {
-                    return Err(format!("string '{s}' doesn't represent an absolute path"));
+                    return Err(format!("string '{s}' doesn't represent an absolute path").into());
                 }
                 Ok(clean_path(std::path::Path::new(s.as_ref())))
             }
@@ -333,20 +334,21 @@ impl WorkerVm<'_, '_> {
                 }
             }
             Value::Closure(id) if !json => {
-                let offset = self.shared.heap.closures.get(id).1;
-                let (line, col) = self.position(offset);
-                let name = self
+                let (closure, offset) = *self.shared.heap.closures.get(id);
+                let module = self.module(closure.program).clone();
+                let (line, col) = module.position(offset);
+                let name = module
                     .program()
                     .lambda_names
                     .get(&offset)
-                    .map(|&s| self.program().string(s));
+                    .map(|&s| module.program().string(s));
                 let text = &mut self.renders.last_mut().unwrap().text;
                 text.push_str("«lambda");
                 if let Some(name) = name {
                     text.push(' ');
                     text.push_str(name);
                 }
-                write!(text, " @ «string»:{line}:{col}»").unwrap();
+                write!(text, " @ {}:{line}:{col}»", module.source_name).unwrap();
             }
             Value::Builtin(b) if !json => {
                 write!(

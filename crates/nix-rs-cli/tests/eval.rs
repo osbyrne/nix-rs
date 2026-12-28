@@ -114,8 +114,8 @@ fn shadow_checks_reference_bytes_and_installables_stay_passthrough() {
         assert!(!mismatch.status.success());
         assert!(String::from_utf8_lossy(&mismatch.stderr).contains("shadow stdout mismatch"));
     }
-    // Non-expression installables and --impure remain passthrough.
-    for extra in [&["nixpkgs#hello"][..], &["--impure", "--expr", "6"][..]] {
+    // Flake installables remain passthrough.
+    for extra in [&["nixpkgs#hello"][..]] {
         let out = cli()
             .env("NIX_RS_BOOTSTRAP_NIX", &reference)
             .env("NIX_RS_TELEMETRY", "1")
@@ -126,5 +126,158 @@ fn shadow_checks_reference_bytes_and_installables_stay_passthrough() {
         assert_eq!(out.stdout, b"7\n");
         assert!(String::from_utf8_lossy(&out.stderr).contains(r#""mode":"passthrough""#));
     }
+    // --impure --expr, -I, and --file now execute natively.
+    let expr_file = root.join("expr.nix");
+    fs::write(&expr_file, "let x = 6; in x + 1\n").unwrap();
+    for extra in [
+        vec!["--impure", "--json", "--expr", "1 + 2 * 3"],
+        vec!["--impure", "--json", "--file", expr_file.to_str().unwrap()],
+    ] {
+        let out = cli()
+            .env("NIX_RS_TELEMETRY", "1")
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "native impure/file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"7\n");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(r#""mode":"native""#));
+    }
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn real_nixpkgs_lib_matches_upstream_nix_byte_for_byte() {
+    let nix_bin = ["/run/current-system/sw/bin/nix", "/nix/var/nix/profiles/default/bin/nix"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file());
+    let Some(nix_bin) = nix_bin else {
+        return;
+    };
+    let probe = Command::new(nix_bin)
+        .args(["eval", "--impure", "--raw", "--expr", "<nixpkgs/lib>"])
+        .output();
+    let Ok(probe) = probe else { return };
+    if !probe.status.success() {
+        return;
+    }
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "trivial",
+            r#"let lib = import <nixpkgs/lib>; in {
+              id = lib.id 42;
+              pipe = lib.pipe 2 [ (x: x + 3) (x: x * 4) toString ];
+              mod = [ (lib.mod 10 3) (lib.mod (-10) 3) ];
+              bit = [ (lib.bitAnd 14 7) (lib.bitOr 8 4) (lib.bitXor 15 6) (lib.bitNot 0) ];
+              hex = [ (lib.toHexString 255) (lib.fromHexString "0xff") (lib.fromHexString "deadbeef") ];
+              ceilFloor = [ (lib.ceil 1.2) (lib.ceil (-1.2)) (lib.floor 1.8) (lib.floor (-1.8)) ];
+              isFn = [ (lib.isFunction (x: x)) (lib.isFunction { __functor = s: x: x; }) (lib.isFunction 1) ];
+              fArgs = lib.functionArgs (lib.setFunctionArgs (x: x) { a = false; b = true; });
+              closure = lib.genericClosure { startSet = [ { key = 4; } ]; operator = x: if x.key <= 0 then [] else [ { key = x.key - 1; } { key = x.key - 2; } ]; };
+              version = lib.version;
+            }"#,
+        ),
+        (
+            "fixedPoints",
+            r#"let lib = import <nixpkgs/lib>; in {
+              fix = lib.fix (self: { a = 1; b = self.a + 2; c = self.b * 3; });
+              converge = lib.converge (x: if x < 10 then x + 1 else x) 0;
+              ext = let b = lib.makeExtensible (s: { a = 1; b = s.a + 1; }); e = b.extend (f: p: { a = 10; c = f.b + p.b; }); in { inherit (e) a b c; };
+            }"#,
+        ),
+        (
+            "attrsets",
+            r#"let lib = import <nixpkgs/lib>; in {
+              byPath = [ (lib.attrByPath ["a" "b"] 9 { a.b = 1; }) (lib.hasAttrByPath ["a" "c"] { a.b = 1; }) ];
+              setPath = lib.setAttrByPath ["a" "b" "c"] 42;
+              filter = lib.filterAttrs (n: v: v > 1) { a = 1; b = 2; c = 3; };
+              map = lib.mapAttrs (n: v: "${n}:${toString v}") { a = 1; b = 2; };
+              zip = lib.zipAttrsWith (n: vs: lib.foldl' builtins.add 0 vs) [ { a = 1; b = 2; } { a = 10; c = 3; } ];
+              recUpd = lib.recursiveUpdate { a = { x = 1; y = 2; }; } { a = { y = 20; z = 30; }; };
+              cat = lib.catAttrs "x" [ { x = 1; } { y = 2; } { x = 3; } ];
+              inter = lib.intersectAttrs { a = 1; b = 2; } { b = 20; c = 30; };
+              cart = lib.cartesianProduct { a = [1 2]; b = ["x" "y"]; };
+            }"#,
+        ),
+        (
+            "lists",
+            r#"let lib = import <nixpkgs/lib>; in {
+              flatten = lib.flatten [1 [2 [3 4] []] 5];
+              sort = lib.sort (a: b: a < b) [5 2 8 1 9 1 3];
+              natSort = lib.naturalSort ["foo10" "foo2" "foo1" "bar20" "bar3"];
+              part = lib.partition (x: x > 2) [1 2 3 4 5];
+              grp = lib.groupBy (x: if x > 2 then "hi" else "lo") [1 2 3 4];
+              topo = lib.toposort (a: b: a < b) [3 1 4 2];
+              uniq = [ (lib.unique [1 2 1 3 2]) (lib.uniqueStrings ["b" "a" "b" "c"]) ];
+              range = lib.range 3 7;
+              elem = [ (lib.elem 2 [1 2 3]) (lib.elem 9 [1 2 3]) ];
+            }"#,
+        ),
+        (
+            "strings",
+            r#"let lib = import <nixpkgs/lib>; in {
+              case = [ (lib.toLower "HeLLo") (lib.toUpper "HeLLo") (lib.toCamelCase "foo-bar_baz") ];
+              trim = lib.trim "  \t\n hello \n ";
+              split = [ (lib.splitString "." "a.b..c") (lib.split "([0-9]+)" "a1b22c") ];
+              match = lib.match "([0-9]+)-([a-z]+)" "42-nix";
+              replace = lib.replaceStrings ["a" "b"] ["1" "2"] "abca";
+              drv = [ (lib.getName "hello-2.12.1") (lib.getVersion "hello-2.12.1") (lib.parseDrvName "gcc-14.2.0-rc1") ];
+              sanitize = lib.strings.sanitizeDerivationName "...foo/bar baz!@#";
+              searchPath = lib.makeSearchPath "bin" ["/a" "/b"];
+            }"#,
+        ),
+        (
+            "versions_and_toml",
+            r#"let lib = import <nixpkgs/lib>; in {
+              majorMinor = lib.versions.majorMinor "1.2.3";
+              pad = lib.versions.pad 3 "1.2";
+              older = [ (lib.versionOlder "1.0pre1" "1.0") (lib.versionOlder "1.2" "1.10") ];
+              atLeast = [ (lib.versionAtLeast "2.18" "2.18") (lib.versionAtLeast "2.17" "2.18") ];
+              minMissing = (import <nixpkgs/lib/minfeatures.nix>).missing;
+              tryOk = lib.tryEval (1 + 2);
+              tryFail = lib.tryEval (throw "boom");
+              toml = lib.fromTOML "a = 1\n[s]\nb = [true, \"hi\"]\n";
+            }"#,
+        ),
+    ];
+
+    for (name, expr) in cases {
+        let ref_out = Command::new(nix_bin)
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "eval",
+                "--impure",
+                "--json",
+                "--expr",
+                expr,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ref_out.status.success(),
+            "upstream nix failed on {name}: {}",
+            String::from_utf8_lossy(&ref_out.stderr)
+        );
+        let got_out = cli()
+            .args(["--impure", "--json", "--expr", expr])
+            .output()
+            .unwrap();
+        assert!(
+            got_out.status.success(),
+            "nix-rs failed on {name}: {}",
+            String::from_utf8_lossy(&got_out.stderr)
+        );
+        assert_eq!(
+            got_out.stdout,
+            ref_out.stdout,
+            "byte-for-byte mismatch on {name}:\n  nix:    {}\n  nix-rs: {}",
+            String::from_utf8_lossy(&ref_out.stdout),
+            String::from_utf8_lossy(&got_out.stdout)
+        );
+    }
 }

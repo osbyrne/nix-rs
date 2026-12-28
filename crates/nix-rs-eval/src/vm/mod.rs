@@ -4,6 +4,8 @@
 //! (`Unevaluated -> Pending -> Awaited -> Evaluated/Failed`), and even cyclic
 //! environments have flat destruction with no tracing GC.
 #[forbid(unsafe_code)]
+mod builtins_ext;
+#[forbid(unsafe_code)]
 mod call;
 #[forbid(unsafe_code)]
 mod context;
@@ -16,13 +18,26 @@ mod ops;
 mod output;
 #[forbid(unsafe_code)]
 mod pool;
+#[forbid(unsafe_code)]
+mod regex;
+#[forbid(unsafe_code)]
+mod search_path;
+#[forbid(unsafe_code)]
+mod toml;
+#[forbid(unsafe_code)]
+mod version;
 
-use crate::bytecode::{Capture, Number, Op, Program, Symbol};
+use crate::bytecode::{Capture, Number, Op, Program};
+use builtins_ext::{
+    AllAnyState, CatAttrsState, ConcatMapState, ConvertHashState, ElemState, FindFileState,
+    GenericClosureState, GroupByState, PartitionState, ReplaceStringsState, SortState, ToXmlState,
+    ZipAttrsState,
+};
 use call::{
     AppendContextState, Builtin, ConcatListsState, FilterState, ListToAttrsState,
     ParallelFilterState, RemoveAttrsState,
 };
-use context::{NixString, StringContext};
+use context::{clean_path, NixString, StringContext};
 use derivation::{DrvBuild, DrvWrapperState};
 use heap::{
     ArenaId, AtomicThunk, ClaimResult, EvalCell, SetSlot, SharedHeap, ThunkExpr, MAX_WORKERS,
@@ -30,13 +45,50 @@ use heap::{
 };
 pub use output::Output;
 use pool::{BatchKind, PoolShutdownGuard, WorkStealingPool};
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use regex::CompiledRegex;
+pub use search_path::{host_system, parse_nix_path, SearchPathEntry};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::Scope;
 use std::time::Duration;
 
-type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Debug)]
+struct EvalError {
+    message: String,
+    catchable: bool,
+}
+
+impl EvalError {
+    fn thrown(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            catchable: true,
+        }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            catchable: false,
+        }
+    }
+}
+
+impl From<String> for EvalError {
+    fn from(message: String) -> Self {
+        Self::fatal(message)
+    }
+}
+
+impl From<&str> for EvalError {
+    fn from(message: &str) -> Self {
+        Self::fatal(message)
+    }
+}
+
+type Result<T> = std::result::Result<T, EvalError>;
 const MAX_WORK: usize = 1_000_000;
 type Attrs = BTreeMap<Arc<str>, Value>;
 
@@ -55,6 +107,83 @@ impl Default for EvalOptions {
             output: Output::Nix,
             threads: 0,
         }
+    }
+}
+
+/// Full evaluator configuration supporting impure evaluation, `NIX_PATH` / `-I`
+/// search path entries, custom base directories, and file source metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalConfig {
+    pub output: Output,
+    pub threads: usize,
+    pub impure: bool,
+    pub nix_path: Vec<SearchPathEntry>,
+    pub base_dir: Option<PathBuf>,
+    pub source_name: Option<String>,
+    pub is_file: bool,
+    pub current_system: Option<String>,
+}
+
+impl Default for EvalConfig {
+    fn default() -> Self {
+        Self {
+            output: Output::Nix,
+            threads: 0,
+            impure: false,
+            nix_path: Vec::new(),
+            base_dir: None,
+            source_name: None,
+            is_file: false,
+            current_system: None,
+        }
+    }
+}
+
+impl From<EvalOptions> for EvalConfig {
+    fn from(opts: EvalOptions) -> Self {
+        Self {
+            output: opts.output,
+            threads: opts.threads,
+            ..Self::default()
+        }
+    }
+}
+
+impl EvalConfig {
+    pub fn with_output(mut self, output: Output) -> Self {
+        self.output = output;
+        self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub fn with_impure(mut self, impure: bool) -> Self {
+        self.impure = impure;
+        self
+    }
+
+    pub fn with_nix_path(mut self, nix_path: Vec<SearchPathEntry>) -> Self {
+        self.nix_path = nix_path;
+        self
+    }
+
+    pub fn with_base_dir(mut self, base_dir: PathBuf) -> Self {
+        self.base_dir = Some(base_dir);
+        self
+    }
+
+    pub fn with_source_name(mut self, name: impl Into<String>, is_file: bool) -> Self {
+        self.source_name = Some(name.into());
+        self.is_file = is_file;
+        self
+    }
+
+    pub fn with_current_system(mut self, system: impl Into<String>) -> Self {
+        self.current_system = Some(system.into());
+        self
     }
 }
 
@@ -161,8 +290,10 @@ impl Value {
 
 #[derive(Clone, Copy)]
 struct Closure {
-    chunk: usize,
+    program: u32,
+    chunk: u32,
     captures: ArenaId,
+    scope: Option<ArenaId>,
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +301,49 @@ struct Frame {
     closure: Closure,
     locals: ArenaId,
     pc: usize,
+}
+
+enum ProgramStorage<'env> {
+    Borrowed(&'env Program),
+    Owned(Program),
+}
+
+impl ProgramStorage<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Program {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
+struct Module<'env> {
+    program: ProgramStorage<'env>,
+    base_dir: PathBuf,
+    source_name: Arc<str>,
+    is_file: bool,
+    string_ids: Vec<ArenaId>,
+}
+
+impl<'env> Module<'env> {
+    #[inline]
+    fn program(&self) -> &Program {
+        self.program.as_ref()
+    }
+
+    #[inline]
+    fn position(&self, offset: u32) -> (usize, u32) {
+        let p = self.program();
+        let line = p.line(offset);
+        (line, offset - p.line_starts[line - 1] + 1)
+    }
+}
+
+#[derive(Default)]
+struct ImportCache {
+    modules_by_path: HashMap<PathBuf, u32>,
+    values_by_path: HashMap<PathBuf, Value>,
 }
 
 struct RenderState {
@@ -199,7 +373,7 @@ enum Task {
     DeepForce,
     EndDeepForce,
     Memoize(ArenaId, usize),
-    Lookup(Symbol, Value),
+    Lookup(ArenaId, Value),
     SelectAttr(ArenaId),
     Overrides,
     Call,
@@ -210,13 +384,16 @@ enum Task {
     DiscardContext,
     Stringify(Value, CoerceMode),
     Throw,
+    Abort,
     Join(usize, &'static str),
     JoinSep(usize, ArenaId),
-    JoinPath(usize),
+    JoinPath(usize, u32),
     Compare,
+    CompareOrder,
     Print(Value),
     Render,
     FinishToJson,
+    FinishTrace(bool),
     Key(ArenaId),
     Emit(&'static str),
     Unmark(bool, ArenaId),
@@ -233,23 +410,176 @@ enum Task {
     AppendContextStep(usize),
     DrvStrictStep(usize),
     DrvWrapperOutputs(usize),
+    ImportLoad { scope: Option<ArenaId> },
+    ElemStep(usize),
+    AllAnyStep(usize),
+    PartitionStep(usize),
+    ConcatMapStep(usize),
+    GroupByStep(usize),
+    CatAttrsStep(usize),
+    ZipAttrsStep(usize),
+    ReplaceStringsStep(usize),
+    SortStep(usize),
+    GenericClosureStep(usize),
+    FindFileStep(usize),
+    ConvertHashStep(usize),
+    ToXmlStep(usize),
+    ToXmlValue(usize),
+}
+
+#[derive(Default)]
+struct BuiltinStates {
+    filters: Vec<FilterState>,
+    parallel_filters: Vec<ParallelFilterState>,
+    list_to_attrs: Vec<ListToAttrsState>,
+    concat_lists: Vec<ConcatListsState>,
+    remove_attrs: Vec<RemoveAttrsState>,
+    append_contexts: Vec<AppendContextState>,
+    drv_builds: Vec<DrvBuild>,
+    drv_wrappers: Vec<DrvWrapperState>,
+    elems: Vec<ElemState>,
+    all_anys: Vec<AllAnyState>,
+    partitions: Vec<PartitionState>,
+    concat_maps: Vec<ConcatMapState>,
+    group_bys: Vec<GroupByState>,
+    cat_attrs: Vec<CatAttrsState>,
+    zip_attrs: Vec<ZipAttrsState>,
+    replace_strings: Vec<ReplaceStringsState>,
+    sorts: Vec<SortState>,
+    generic_closures: Vec<GenericClosureState>,
+    find_files: Vec<FindFileState>,
+    convert_hashes: Vec<ConvertHashState>,
+    to_xmls: Vec<ToXmlState>,
+}
+
+struct BuiltinStateMarks {
+    filters: usize,
+    parallel_filters: usize,
+    list_to_attrs: usize,
+    concat_lists: usize,
+    remove_attrs: usize,
+    append_contexts: usize,
+    drv_builds: usize,
+    drv_wrappers: usize,
+    elems: usize,
+    all_anys: usize,
+    partitions: usize,
+    concat_maps: usize,
+    group_bys: usize,
+    cat_attrs: usize,
+    zip_attrs: usize,
+    replace_strings: usize,
+    sorts: usize,
+    generic_closures: usize,
+    find_files: usize,
+    convert_hashes: usize,
+    to_xmls: usize,
+}
+
+impl BuiltinStates {
+    fn snapshot(&self) -> BuiltinStateMarks {
+        BuiltinStateMarks {
+            filters: self.filters.len(),
+            parallel_filters: self.parallel_filters.len(),
+            list_to_attrs: self.list_to_attrs.len(),
+            concat_lists: self.concat_lists.len(),
+            remove_attrs: self.remove_attrs.len(),
+            append_contexts: self.append_contexts.len(),
+            drv_builds: self.drv_builds.len(),
+            drv_wrappers: self.drv_wrappers.len(),
+            elems: self.elems.len(),
+            all_anys: self.all_anys.len(),
+            partitions: self.partitions.len(),
+            concat_maps: self.concat_maps.len(),
+            group_bys: self.group_bys.len(),
+            cat_attrs: self.cat_attrs.len(),
+            zip_attrs: self.zip_attrs.len(),
+            replace_strings: self.replace_strings.len(),
+            sorts: self.sorts.len(),
+            generic_closures: self.generic_closures.len(),
+            find_files: self.find_files.len(),
+            convert_hashes: self.convert_hashes.len(),
+            to_xmls: self.to_xmls.len(),
+        }
+    }
+
+    fn truncate(&mut self, m: BuiltinStateMarks) {
+        self.filters.truncate(m.filters);
+        self.parallel_filters.truncate(m.parallel_filters);
+        self.list_to_attrs.truncate(m.list_to_attrs);
+        self.concat_lists.truncate(m.concat_lists);
+        self.remove_attrs.truncate(m.remove_attrs);
+        self.append_contexts.truncate(m.append_contexts);
+        self.drv_builds.truncate(m.drv_builds);
+        self.drv_wrappers.truncate(m.drv_wrappers);
+        self.elems.truncate(m.elems);
+        self.all_anys.truncate(m.all_anys);
+        self.partitions.truncate(m.partitions);
+        self.concat_maps.truncate(m.concat_maps);
+        self.group_bys.truncate(m.group_bys);
+        self.cat_attrs.truncate(m.cat_attrs);
+        self.zip_attrs.truncate(m.zip_attrs);
+        self.replace_strings.truncate(m.replace_strings);
+        self.sorts.truncate(m.sorts);
+        self.generic_closures.truncate(m.generic_closures);
+        self.find_files.truncate(m.find_files);
+        self.convert_hashes.truncate(m.convert_hashes);
+        self.to_xmls.truncate(m.to_xmls);
+    }
 }
 
 struct SharedState<'env> {
-    program: &'env Program,
-    base_dir: PathBuf,
+    modules: RwLock<Vec<Arc<Module<'env>>>>,
+    import_cache: Mutex<ImportCache>,
+    regex_cache: RwLock<HashMap<String, Arc<CompiledRegex>>>,
+    root_base_dir: PathBuf,
+    impure: bool,
+    nix_path: Vec<SearchPathEntry>,
     heap: SharedHeap,
     globals: Attrs,
     pool: WorkStealingPool,
 }
 
 impl<'env> SharedState<'env> {
-    fn new(program: &'env Program, base_dir: PathBuf, num_workers: usize) -> Self {
+    fn new(program: &'env Program, config: &EvalConfig, num_workers: usize) -> Self {
+        let root_base_dir = config
+            .base_dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+        let source_name: Arc<str> = config
+            .source_name
+            .as_deref()
+            .unwrap_or("«string»")
+            .into();
         let heap = SharedHeap::new(num_workers, &program.strings);
-        let globals = call::build_globals(&heap);
+        let string_ids: Vec<ArenaId> = (0..program.strings.len())
+            .map(ArenaId::from_shard0)
+            .collect();
+        let root_module = Arc::new(Module {
+            program: ProgramStorage::Borrowed(program),
+            base_dir: root_base_dir.clone(),
+            source_name,
+            is_file: config.is_file,
+            string_ids,
+        });
+        let current_system = if config.impure {
+            Some(
+                config
+                    .current_system
+                    .as_deref()
+                    .unwrap_or_else(|| host_system()),
+            )
+        } else {
+            None
+        };
+        let globals = call::build_globals(&heap, &config.nix_path, current_system);
         Self {
-            program,
-            base_dir,
+            modules: RwLock::new(vec![root_module]),
+            import_cache: Mutex::new(ImportCache::default()),
+            regex_cache: RwLock::new(HashMap::new()),
+            root_base_dir,
+            impure: config.impure,
+            nix_path: config.nix_path.clone(),
             heap,
             globals,
             pool: WorkStealingPool::new(num_workers),
@@ -261,33 +591,29 @@ struct WorkerVm<'scope, 'env> {
     worker_id: usize,
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
+    modules: Vec<Arc<Module<'env>>>,
     stack: Vec<Value>,
     work: Vec<Task>,
     renders: Vec<RenderState>,
     coercing: HashSet<(bool, ArenaId)>,
     deep_seen: Vec<HashSet<(bool, ArenaId)>>,
     comparisons: Vec<ops::Comparison>,
-    filters: Vec<FilterState>,
-    parallel_filters: Vec<ParallelFilterState>,
-    list_to_attrs: Vec<ListToAttrsState>,
-    concat_lists: Vec<ConcatListsState>,
-    remove_attrs: Vec<RemoveAttrsState>,
-    append_contexts: Vec<AppendContextState>,
-    drv_builds: Vec<DrvBuild>,
-    drv_wrappers: Vec<DrvWrapperState>,
+    order_comparisons: Vec<ops::OrderCompare>,
+    states: BuiltinStates,
     /// Ancestor thunks inherited from an enclosing parallel batch (checked only
     /// on contended `InProgress` thunks owned by another worker).
     ancestor_thunks: Vec<ArenaId>,
     /// Thunks directly claimed by this worker that must transition to `Failed`
     /// if evaluation unwinds with an error.
     owned_thunks: Vec<ArenaId>,
+    current_program: u32,
     offset: u32,
 }
 
 /// Execute a program produced by [crate::compile] using the default parallel
 /// thread pool configuration. Returns the rendered value without a trailing
 /// newline. All runtime storage is freed on return.
-pub fn evaluate(program: &Program, output: Output) -> Result<String> {
+pub fn evaluate(program: &Program, output: Output) -> std::result::Result<String, String> {
     evaluate_with_options(
         program,
         EvalOptions {
@@ -298,34 +624,80 @@ pub fn evaluate(program: &Program, output: Output) -> Result<String> {
 }
 
 /// Execute a program produced by [crate::compile] with explicit [EvalOptions].
-pub fn evaluate_with_options(program: &Program, options: EvalOptions) -> Result<String> {
-    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let num_workers = resolve_threads(options.threads);
+pub fn evaluate_with_options(
+    program: &Program,
+    options: EvalOptions,
+) -> std::result::Result<String, String> {
+    evaluate_with_config(program, &EvalConfig::from(options))
+}
+
+/// Parse, compile, and evaluate a `.nix` file (or directory containing
+/// `default.nix`) with explicit [EvalConfig].
+pub fn evaluate_file(
+    path: &Path,
+    config: &EvalConfig,
+) -> std::result::Result<String, String> {
+    let mut target = path.to_path_buf();
+    if target.is_dir() {
+        target = target.join("default.nix");
+    }
+    let canon = fs::canonicalize(&target).unwrap_or_else(|_| clean_path(&target));
+    let source = fs::read_to_string(&canon)
+        .map_err(|e| format!("cannot read file '{}': {e}", canon.display()))?;
+    let ast = crate::parse(&source)
+        .map_err(|e| format!("syntax error in '{}': {e}", canon.display()))?;
+    let program = crate::compile(&ast);
+    let mut file_cfg = config.clone();
+    file_cfg.base_dir = Some(
+        canon
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/")),
+    );
+    file_cfg.source_name = Some(canon.to_string_lossy().into_owned());
+    file_cfg.is_file = true;
+    evaluate_with_config(&program, &file_cfg)
+}
+
+/// Execute a program produced by [crate::compile] with full [EvalConfig].
+pub fn evaluate_with_config(
+    program: &Program,
+    config: &EvalConfig,
+) -> std::result::Result<String, String> {
+    let num_workers = resolve_threads(config.threads);
     // Keep SharedState heap-allocated so evaluate() stays safe on small thread stacks (e.g. 256 KiB).
-    let shared = Box::new(SharedState::new(program, base_dir, num_workers));
+    let shared = Box::new(SharedState::new(program, config, num_workers));
 
     std::thread::scope(|scope| {
         let _shutdown = PoolShutdownGuard(&shared.pool);
-        let mut vm = WorkerVm::new_main(&shared, scope, options.output);
+        let mut vm = WorkerVm::new_main(&shared, scope, config.output);
         vm.enter(Closure {
+            program: 0,
             chunk: 0,
             captures: ArenaId::from_shard0(0),
+            scope: None,
         });
         while let Some(task) = vm.work.pop() {
             if vm.work.len() > MAX_WORK {
-                let msg = "evaluation stack limit exceeded".to_string();
-                vm.fail_owned_thunks_from(0, &msg);
-                let (line, column) = vm.position(vm.offset);
-                return Err(format!("«string»:{line}:{column}: {msg}"));
+                let err = EvalError::fatal("evaluation stack limit exceeded");
+                vm.fail_owned_thunks_from(0, &err);
+                let module = vm.module(vm.current_program).clone();
+                let (line, column) = module.position(vm.offset);
+                return Err(format!("{}:{line}:{column}: {}", module.source_name, err.message));
             }
-            if let Err(message) = vm.step(task) {
-                vm.fail_owned_thunks_from(0, &message);
-                let (line, column) = vm.position(vm.offset);
-                return Err(format!("«string»:{line}:{column}: {message}"));
+            if let Err(err) = vm.step(task) {
+                vm.fail_owned_thunks_from(0, &err);
+                let module = vm.module(vm.current_program).clone();
+                let (line, column) = module.position(vm.offset);
+                return Err(format!("{}:{line}:{column}: {}", module.source_name, err.message));
             }
         }
-        if options.output == Output::Raw {
-            return Ok(vm.nix_string(vm.stack[0])?.text.to_string());
+        if config.output == Output::Raw {
+            return Ok(vm
+                .nix_string(vm.stack[0])
+                .map_err(|e| e.message)?
+                .text
+                .to_string());
         }
         Ok(vm.renders.pop().unwrap().text)
     })
@@ -351,39 +723,37 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         scope: &'scope Scope<'scope, 'env>,
         worker_id: usize,
     ) -> Self {
+        let initial_modules = shared.modules.read().unwrap().clone();
         Self {
             worker_id,
             shared,
             scope,
+            modules: initial_modules,
             stack: Vec::new(),
             work: Vec::new(),
             renders: Vec::new(),
             coercing: HashSet::new(),
             deep_seen: Vec::new(),
             comparisons: Vec::new(),
-            filters: Vec::new(),
-            parallel_filters: Vec::new(),
-            list_to_attrs: Vec::new(),
-            concat_lists: Vec::new(),
-            remove_attrs: Vec::new(),
-            append_contexts: Vec::new(),
-            drv_builds: Vec::new(),
-            drv_wrappers: Vec::new(),
+            order_comparisons: Vec::new(),
+            states: BuiltinStates::default(),
             ancestor_thunks: Vec::new(),
             owned_thunks: Vec::new(),
+            current_program: 0,
             offset: 0,
         }
     }
 
     #[inline]
-    fn program(&self) -> &'env Program {
-        self.shared.program
-    }
-
-    #[inline]
-    fn position(&self, offset: u32) -> (usize, u32) {
-        let line = self.program().line(offset);
-        (line, offset - self.program().line_starts[line - 1] + 1)
+    pub(super) fn module(&mut self, program_id: u32) -> &Arc<Module<'env>> {
+        let idx = program_id as usize;
+        if idx >= self.modules.len() {
+            let mods = self.shared.modules.read().unwrap();
+            for m in &mods[self.modules.len()..] {
+                self.modules.push(Arc::clone(m));
+            }
+        }
+        &self.modules[idx]
     }
 
     #[inline]
@@ -438,7 +808,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             return Err(format!(
                 "the string '{}' is not allowed to refer to a store path",
                 s.text
-            ));
+            )
+            .into());
         }
         Ok(&s.text)
     }
@@ -498,7 +869,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     fn enter(&mut self, closure: Closure) -> ArenaId {
-        let count = self.program().chunks[closure.chunk].locals as usize;
+        let count = self.module(closure.program).program().chunks[closure.chunk as usize].locals
+            as usize;
         let locals = self
             .shared
             .heap
@@ -520,28 +892,39 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn finish_thunk_err(&self, id: ArenaId, offset: u32, msg: Arc<str>) {
-        if self.shared.heap.thunks.get(id).finish_err(offset, msg) {
+    fn finish_thunk_err(&self, id: ArenaId, program: u32, offset: u32, msg: Arc<str>, catchable: bool) {
+        if self
+            .shared
+            .heap
+            .thunks
+            .get(id)
+            .finish_err(program, offset, msg, catchable)
+        {
             self.shared.heap.notify_thunk(id);
         }
     }
 
-    fn fail_owned_thunks_from(&mut self, base: usize, message: &str) {
+    fn fail_owned_thunks_from(&mut self, base: usize, err: &EvalError) {
         if self.owned_thunks.len() <= base {
             return;
         }
-        let msg: Arc<str> = message.into();
+        let msg: Arc<str> = err.message.as_str().into();
+        let program = self.current_program;
         let offset = self.offset;
+        let catchable = err.catchable;
         while self.owned_thunks.len() > base {
             let id = self.owned_thunks.pop().unwrap();
-            self.finish_thunk_err(id, offset, msg.clone());
+            self.finish_thunk_err(id, program, offset, msg.clone(), catchable);
         }
     }
 
     /// Block on a thunk currently owned by another worker, transitioning it
     /// `Pending -> Awaited` and checking the lock-free wait graph for cross-thread
     /// cycles.
-    fn wait_for_thunk(&mut self, id: ArenaId) -> std::result::Result<Value, (u32, Arc<str>)> {
+    fn wait_for_thunk(
+        &mut self,
+        id: ArenaId,
+    ) -> std::result::Result<Value, (u32, u32, Arc<str>, bool)> {
         let thunk = self.shared.heap.thunks.get(id);
         // Short spin in case the owner finishes in a few nanoseconds.
         for _ in 0..16 {
@@ -581,7 +964,12 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             ) {
                 self.shared.heap.wait_graph.clear(self.worker_id);
                 drop(guard);
-                return Err((self.offset, "infinite recursion encountered".into()));
+                return Err((
+                    self.current_program,
+                    self.offset,
+                    "infinite recursion encountered".into(),
+                    false,
+                ));
             }
             if let Some(done) = thunk.try_read_finished() {
                 self.shared.heap.wait_graph.clear(self.worker_id);
@@ -607,9 +995,13 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.stack[slot] = value;
                 Ok(true)
             }
-            ClaimResult::Failed(offset, msg) => {
+            ClaimResult::Failed(program, offset, msg, catchable) => {
+                self.current_program = program;
                 self.offset = offset;
-                Err(msg.to_string())
+                Err(EvalError {
+                    message: msg.to_string(),
+                    catchable,
+                })
             }
             ClaimResult::InProgress(owner) => {
                 if owner as usize == self.worker_id || self.ancestor_thunks.contains(&id) {
@@ -620,9 +1012,13 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                         self.stack[slot] = value;
                         Ok(true)
                     }
-                    Err((offset, msg)) => {
+                    Err((program, offset, msg, catchable)) => {
+                        self.current_program = program;
                         self.offset = offset;
-                        Err(msg.to_string())
+                        Err(EvalError {
+                            message: msg.to_string(),
+                            catchable,
+                        })
                     }
                 }
             }
@@ -638,6 +1034,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                         self.stack.extend([f, arg]);
                         self.work.push(Task::Call);
                     }
+                    ThunkExpr::Apply2(f, arg1, arg2) => {
+                        self.work.push(Task::Apply(arg2));
+                        self.stack.extend([f, arg1]);
+                        self.work.push(Task::Call);
+                    }
                     ThunkExpr::Select(target, key) => {
                         self.stack.push(target);
                         self.work.push(Task::SelectAttr(key));
@@ -651,12 +1052,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     /// Force a single value to WHNF in an isolated sub-execution on this worker.
     /// Any error fails ONLY thunks claimed during this sub-execution and restores
     /// all worker state stacks cleanly.
-    fn eval_value_to_whnf(&mut self, value: Value) -> Result<Value> {
+    pub(super) fn eval_value_to_whnf(&mut self, value: Value) -> Result<Value> {
         let Value::Thunk(id) = value else {
             return Ok(value);
         };
         if let Some(done) = self.shared.heap.thunks.get(id).try_read_finished() {
-            return done.map_err(|(_, msg)| msg.to_string());
+            return done.map_err(|(_, _, msg, catchable)| EvalError {
+                message: msg.to_string(),
+                catchable,
+            });
         }
 
         let stack_base = self.stack.len();
@@ -664,39 +1068,34 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let renders_base = self.renders.len();
         let deep_seen_base = self.deep_seen.len();
         let comparisons_base = self.comparisons.len();
-        let filters_base = self.filters.len();
-        let parallel_filters_base = self.parallel_filters.len();
-        let list_to_attrs_base = self.list_to_attrs.len();
-        let concat_lists_base = self.concat_lists.len();
-        let remove_attrs_base = self.remove_attrs.len();
-        let append_contexts_base = self.append_contexts.len();
-        let drv_builds_base = self.drv_builds.len();
-        let drv_wrappers_base = self.drv_wrappers.len();
+        let order_comparisons_base = self.order_comparisons.len();
+        let state_marks = self.states.snapshot();
         let owned_base = self.owned_thunks.len();
         let saved_coercing = std::mem::take(&mut self.coercing);
+        let saved_program = self.current_program;
         let saved_offset = self.offset;
 
         self.stack.push(value);
         self.work.push(Task::ForceTop);
 
-        let mut err: Option<String> = None;
+        let mut err: Option<EvalError> = None;
         while self.work.len() > work_base {
             if self.work.len() > MAX_WORK {
-                err = Some("evaluation stack limit exceeded".into());
+                err = Some(EvalError::fatal("evaluation stack limit exceeded"));
                 break;
             }
             let task = self.work.pop().unwrap();
-            if let Err(msg) = self.step(task) {
-                err = Some(msg);
+            if let Err(e) = self.step(task) {
+                err = Some(e);
                 break;
             }
         }
 
-        let outcome = if let Some(msg) = err {
-            self.fail_owned_thunks_from(owned_base, &msg);
+        let outcome = if let Some(e) = err {
+            self.fail_owned_thunks_from(owned_base, &e);
             self.stack.truncate(stack_base);
             self.work.truncate(work_base);
-            Err(msg)
+            Err(e)
         } else {
             let val = self.stack.pop().unwrap();
             debug_assert_eq!(self.stack.len(), stack_base);
@@ -707,15 +1106,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         self.renders.truncate(renders_base);
         self.deep_seen.truncate(deep_seen_base);
         self.comparisons.truncate(comparisons_base);
-        self.filters.truncate(filters_base);
-        self.parallel_filters.truncate(parallel_filters_base);
-        self.list_to_attrs.truncate(list_to_attrs_base);
-        self.concat_lists.truncate(concat_lists_base);
-        self.remove_attrs.truncate(remove_attrs_base);
-        self.append_contexts.truncate(append_contexts_base);
-        self.drv_builds.truncate(drv_builds_base);
-        self.drv_wrappers.truncate(drv_wrappers_base);
+        self.order_comparisons.truncate(order_comparisons_base);
+        self.states.truncate(state_marks);
         self.coercing = saved_coercing;
+        self.current_program = saved_program;
         self.offset = saved_offset;
         outcome
     }
@@ -812,16 +1206,21 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             Task::Builtin(b) => return self.builtin(b),
             Task::Compare => return self.compare(),
+            Task::CompareOrder => return self.compare_order(),
             Task::Join(count, separator) => return self.join(count, separator),
             Task::JoinSep(count, sep_id) => return self.join_with_sep(count, sep_id),
-            Task::JoinPath(count) => return self.join_path(count),
+            Task::JoinPath(count, prog_id) => return self.join_path(count, prog_id),
             Task::Stringify(value, mode) => {
                 self.stack.push(value);
                 self.work.push(Task::Coerce(mode));
             }
             Task::Throw => {
                 let message = self.pop();
-                return Err(self.nix_string(message)?.text.to_string());
+                return Err(EvalError::thrown(self.nix_string(message)?.text.to_string()));
+            }
+            Task::Abort => {
+                let message = self.pop();
+                return Err(EvalError::fatal(self.nix_string(message)?.text.to_string()));
             }
             Task::DiscardContext => {
                 let val = self.pop();
@@ -835,6 +1234,14 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::FinishToJson => {
                 let rendered = self.renders.pop().unwrap();
                 self.push_nix_string(NixString::with_context(rendered.text, rendered.context));
+            }
+            Task::FinishTrace(is_warn) => {
+                let rendered = self.renders.pop().unwrap();
+                if is_warn {
+                    eprintln!("evaluation warning: {}", rendered.text);
+                } else {
+                    eprintln!("trace: {}", rendered.text);
+                }
             }
             Task::Emit(text) => self.renders.last_mut().unwrap().text.push_str(text),
             Task::Unmark(set, id) => {
@@ -856,6 +1263,21 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::AppendContextStep(id) => return self.append_context_step(id),
             Task::DrvStrictStep(id) => return self.drv_strict_step(id),
             Task::DrvWrapperOutputs(id) => return self.drv_wrapper_outputs(id),
+            Task::ImportLoad { scope } => return self.import_load(scope),
+            Task::ElemStep(id) => return self.elem_step(id),
+            Task::AllAnyStep(id) => return self.all_any_step(id),
+            Task::PartitionStep(id) => return self.partition_step(id),
+            Task::ConcatMapStep(id) => return self.concat_map_step(id),
+            Task::GroupByStep(id) => return self.group_by_step(id),
+            Task::CatAttrsStep(id) => return self.cat_attrs_step(id),
+            Task::ZipAttrsStep(id) => return self.zip_attrs_step(id),
+            Task::ReplaceStringsStep(id) => return self.replace_strings_step(id),
+            Task::SortStep(id) => return self.sort_step(id),
+            Task::GenericClosureStep(id) => return self.generic_closure_step(id),
+            Task::FindFileStep(id) => return self.find_file_step(id),
+            Task::ConvertHashStep(id) => return self.convert_hash_step(id),
+            Task::ToXmlStep(id) => return self.to_xml_step(id),
+            Task::ToXmlValue(id) => return self.to_xml_value(id),
             _ if !self.ready(self.stack.len() - 1, task)? => {}
             Task::Memoize(id, slot) => {
                 // Force through chains of aliases before clearing a blackhole.
@@ -874,12 +1296,13 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .ok_or_else(|| format!("attribute '{name}' missing"))?;
                 self.stack.push(value);
             }
-            Task::Lookup(name, parent) => {
+            Task::Lookup(name_id, parent) => {
                 let set = self.pop().set()?;
-                if let Some(value) = self.set_attrs(set).get(self.program().string(name)) {
-                    self.stack.push(*value);
+                let key = self.string_entry(name_id).text.clone();
+                if let Some(&value) = self.set_attrs(set).get(&key) {
+                    self.stack.push(value);
                 } else {
-                    self.lookup(name, parent)?;
+                    self.lookup_in_with(name_id, parent)?;
                 }
             }
             Task::Overrides => {
@@ -955,24 +1378,41 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
     }
 
-    fn lookup(&mut self, name: Symbol, chain: Value) -> Result<()> {
-        let key = self.program().string(name);
-        if let Some(value) = self.shared.globals.get(key) {
-            self.stack.push(*value);
-        } else if let Value::With(id) = chain {
+    fn lookup(&mut self, name_id: ArenaId, scope: Option<ArenaId>, chain: Value) -> Result<()> {
+        let key = self.string_entry(name_id).text.as_ref();
+        if let Some(scope_set) = scope {
+            if let Some(&value) = self.set_attrs(scope_set).get(key) {
+                self.stack.push(value);
+                return Ok(());
+            }
+        }
+        if let Some(&value) = self.shared.globals.get(key) {
+            self.stack.push(value);
+            return Ok(());
+        }
+        self.lookup_in_with(name_id, chain)
+    }
+
+    fn lookup_in_with(&mut self, name_id: ArenaId, chain: Value) -> Result<()> {
+        if let Value::With(id) = chain {
             let &(scope, parent) = self.shared.heap.namespaces.get(id);
             self.stack.push(scope);
-            self.work.push(Task::Lookup(name, parent));
+            self.work.push(Task::Lookup(name_id, parent));
+            Ok(())
         } else {
-            return Err(format!("undefined variable '{key}'"));
+            let key = self.string_entry(name_id).text.clone();
+            Err(format!("undefined variable '{key}'").into())
         }
-        Ok(())
     }
 
     fn run(&mut self, mut frame: Frame) -> Result<()> {
-        let chunk = &self.program().chunks[frame.closure.chunk];
-        let op = chunk.code[frame.pc];
-        self.offset = chunk.spans[frame.pc].start;
+        let prog_id = frame.closure.program;
+        let (op, span_start) = {
+            let chunk = &self.module(prog_id).program().chunks[frame.closure.chunk as usize];
+            (chunk.code[frame.pc], chunk.spans[frame.pc].start)
+        };
+        self.current_program = prog_id;
+        self.offset = span_start;
         let n = self.stack.len();
         let retry = Task::Run(frame);
         use Op::*;
@@ -996,11 +1436,44 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let capture = |i: u32| *self.shared.heap.captures.get(frame.closure.captures.offset(i as usize));
         match op {
             Return => return Ok(()),
-            Number(id) => self.stack.push(self.program().numbers[id as usize].into()),
-            Text(s) => self.stack.push(Value::String(ArenaId::from_shard0(s.0 as usize))),
+            Number(id) => {
+                let num = self.module(prog_id).program().numbers[id as usize];
+                self.stack.push(num.into());
+            }
+            Text(s) => {
+                let sid = self.module(prog_id).string_ids[s.0 as usize];
+                self.stack.push(Value::String(sid));
+            }
             Bool(b) => self.stack.push(Value::Bool(b)),
-            CurrentPosition => self.stack.push(Value::Null),
-            SearchPath(_) => return Err("search path evaluation requires NIX_PATH support".into()),
+            CurrentPosition => {
+                let m = self.module(prog_id).clone();
+                if m.is_file {
+                    let (line, col) = m.position(span_start);
+                    let file_id = self.alloc_string(NixString::plain(m.source_name.clone()));
+                    let mut attrs = Attrs::new();
+                    attrs.insert("column".into(), Value::Int(col as i64));
+                    attrs.insert("file".into(), Value::String(file_id));
+                    attrs.insert("line".into(), Value::Int(line as i64));
+                    self.push_set(attrs);
+                } else {
+                    self.stack.push(Value::Null);
+                }
+            }
+            SearchPath(sym) => {
+                let name = self.module(prog_id).program().string(sym).to_owned();
+                if !self.shared.impure && self.shared.nix_path.is_empty() {
+                    return Err(format!(
+                        "cannot look up '<{name}>' in pure evaluation mode (use '--impure' to override)"
+                    )
+                    .into());
+                }
+                let found = search_path::find_file(
+                    &self.shared.nix_path,
+                    &self.shared.root_base_dir,
+                    &name,
+                )?;
+                self.push_path(found);
+            }
             ToPathPart => {
                 self.work.push(Task::Run(frame));
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
@@ -1008,7 +1481,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             JoinPath(count) => {
                 self.work.push(Task::Run(frame));
-                self.work.push(Task::JoinPath(count as usize));
+                self.work.push(Task::JoinPath(count as usize, prog_id));
                 return Ok(());
             }
             Local(i) | Upvalue(i) => {
@@ -1040,8 +1513,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 } else {
                     Value::Null
                 };
+                let name_id = self.module(prog_id).string_ids[name.0 as usize];
                 self.work.push(Task::Run(frame));
-                return self.lookup(name, chain);
+                return self.lookup(name_id, frame.closure.scope, chain);
             }
             EmptyWith => self.stack.push(Value::Null),
             ExtendWith => {
@@ -1055,8 +1529,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.stack.push(Value::With(id));
             }
             Thunk(id) | Closure(id) => {
-                let chunk_idx = id as usize;
-                let cap_specs = &self.program().chunks[chunk_idx].captures;
+                let cap_specs: Vec<Capture> =
+                    self.module(prog_id).program().chunks[id as usize].captures.clone();
                 let mut spec_iter = cap_specs.iter();
                 let captures = self.shared.heap.captures.push_n(
                     self.worker_id,
@@ -1067,8 +1541,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     },
                 );
                 let closure = self::Closure {
-                    chunk: chunk_idx,
+                    program: prog_id,
+                    chunk: id,
                     captures,
+                    scope: frame.closure.scope,
                 };
                 let value = if matches!(op, Thunk(_)) {
                     self.thunk(ThunkExpr::Suspended(closure))
@@ -1096,7 +1572,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Insert(_) | InsertDynamic => {
                 let value = self.pop();
                 let key = match op {
-                    Insert(s) => Value::String(ArenaId::from_shard0(s.0 as usize)),
+                    Insert(s) => Value::String(self.module(prog_id).string_ids[s.0 as usize]),
                     _ => self.pop(),
                 };
                 if key != Value::Null {
@@ -1108,7 +1584,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                         .insert(name.clone(), value)
                         .is_some()
                     {
-                        return Err(format!("attribute '{name}' already defined"));
+                        return Err(format!("attribute '{name}' already defined").into());
                     }
                 }
             }
@@ -1132,7 +1608,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     (HasAttr, _) => self.stack.push(Value::Bool(found.is_some())),
                     (_, Some(value)) => self.stack.push(value),
                     (TrySelect(target), None) => frame.pc = target as usize,
-                    _ => return Err(format!("attribute '{name}' missing")),
+                    _ => return Err(format!("attribute '{name}' missing").into()),
                 }
             }
             Unary(op) => self.unary(op)?,
@@ -1146,7 +1622,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             Assert => {
                 if !self.pop().boolean()? {
-                    return Err("assertion failed".into());
+                    return Err(EvalError::thrown("assertion failed"));
                 }
             }
             JumpIfFalse(target) => {

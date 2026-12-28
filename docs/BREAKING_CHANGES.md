@@ -8,6 +8,25 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native `--impure`, `-I`, and `--file` evaluation in `nix-rs eval`
+
+Previously `nix-rs eval` routed `--impure` and `--file`/`-f` invocations to
+bootstrap Nix in `Passthrough` mode, and `builtins.isFunction` returned `true`
+for callable attribute sets (`{ __functor = ...; }`).
+
+`nix-rs eval` now executes `--expr`, `--file`/`-f`, `--impure`, and
+`-I`/`--include` evaluations natively in `nix-rs-eval` by default, including
+file `import`, `scopedImport`, `<searchPath>` / `NIX_PATH` lookup (including
+local `flake:` registry path entries), and the full `nixpkgs/lib` builtins
+suite. `builtins.isFunction` now returns `false` for `{ __functor = ...; }`
+sets to match upstream Nix exactly (`lib.isFunction` handles functors). Flake
+installables (e.g. `nixpkgs#hello`, `.#attr`) and `nix search` remain
+`Passthrough`.
+
+To verify `--impure` or `--file` evaluations against bootstrap Nix, set
+`NIX_RS_SHADOW=eval` (without `eval` in `NIX_RS_NATIVE`), or invoke bootstrap
+`nix eval` directly for unsupported evaluation flags or remote flake URLs.
+
 ### Opt-in native `.drv` build scheduler and Linux namespace sandbox
 
 Previously `nix-rs build` always ran through bootstrap Nix, even when `build`

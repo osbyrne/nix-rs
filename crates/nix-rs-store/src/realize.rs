@@ -1,7 +1,7 @@
 //! Realize required store paths via local store fast-path and concurrent
 //! binary cache substitution (`narinfo` closure lookup + streaming NAR unpack).
 
-use crate::{Deduplication, NarInfoClient, NarInfoConfig, NarInfoHit, TrustedKey, NIXOS_CACHE_KEY};
+use crate::{Deduplication, NarInfo, NarInfoClient, NarInfoConfig, NarInfoHit, TrustedKey, NIXOS_CACHE_KEY};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use nix_rs_core::{StorePath, DEFAULT_STORE_DIR};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -54,6 +54,9 @@ pub struct RealizeReport {
     pub errors: BTreeMap<StorePath, String>,
     /// Physical filesystem location of every realized store path.
     pub physical_paths: BTreeMap<StorePath, PathBuf>,
+    /// Verified `NarInfo` metadata for every store path resolved via binary
+    /// caches (including transitive runtime references).
+    pub narinfos: BTreeMap<StorePath, NarInfo>,
 }
 
 /// Parse `substituters`, `extra-substituters`, `trusted-public-keys`, and
@@ -284,6 +287,7 @@ async fn substitute_missing_async(
     for (sp, hit) in &hits {
         if let Some(phys) = find_local(config, sp) {
             report.physical_paths.insert(sp.clone(), phys);
+            report.narinfos.insert(sp.clone(), (*hit.info).clone());
         } else {
             downloads.push((sp.clone(), hit.clone()));
         }
@@ -313,7 +317,10 @@ async fn substitute_missing_async(
         match res {
             Ok(phys) => {
                 report.substituted.insert(sp.clone());
-                report.physical_paths.insert(sp, phys);
+                report.physical_paths.insert(sp.clone(), phys);
+                if let Some(hit) = hits.get(&sp) {
+                    report.narinfos.insert(sp, (*hit.info).clone());
+                }
             }
             Err(err) => {
                 report.errors.insert(sp.clone(), err);
@@ -577,6 +584,8 @@ mod tests {
             assert!(report.missing.is_empty(), "errors: {:?}", report.errors);
             assert!(report.substituted.contains(&root_sp));
             assert!(report.substituted.contains(&dep_sp));
+            assert!(report.narinfos[&root_sp].references.contains(&dep_sp));
+            assert_eq!(report.narinfos[&dep_sp].path, dep_sp);
             assert_eq!(
                 fs::read_to_string(report.physical_paths[&root_sp].join("setup")).unwrap(),
                 "export TOOL_READY=1\n"

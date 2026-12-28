@@ -8,6 +8,46 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### End-to-end native `nix-rs build` pipeline (eval -> substituter -> sandbox -> result)
+
+Previously, opt-in native `nix-rs build` (`NIX_RS_NATIVE=build` or
+`NIX_RS_SHADOW=build`) only accepted pre-instantiated local `.drv` store paths;
+flake installables, `-f`/`--file`, and `--expr` builds stayed in `Passthrough`,
+binary caches were not queried prior to local sandbox builds, and omitting
+`--store` attempted direct writes to `/nix/store`.
+
+With `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or
+`NIX_RS_SHADOW=build`, `nix-rs build` now executes the complete native pipeline
+for default `.`, explicit flake installables (`.#pkg`, `path:`, `git+`,
+`github:`), `-f`/`--file` (with `--arg`/`--argstr`), `--expr`, and direct
+`.drv` targets (with optional `^out`/`^*` output selectors):
+- **Top-down binary cache substitution**: Configured HTTP(S) binary caches
+  (`nix.conf`, `NIX_CONFIG`, `--substituters`, `--extra-substituters`,
+  `--trusted-public-keys`, `--extra-trusted-public-keys`, disabled with
+  `--offline` or `--no-substitute`) are queried breadth-first across the
+  derivation DAG before falling back to local Linux sandbox builds.
+- **Unprivileged local store fallback when `--store` is omitted**: When
+  `--store` is not specified and `NIX_STORE_DIR` is `/nix/store`, host
+  `/nix/store` is attached strictly read-only and newly substituted or locally
+  built outputs are stored and registered under
+  `$XDG_CACHE_HOME/nix-rs/local-store` (never mutating host `/nix/store` or
+  `/nix/var/nix/db/db.sqlite`). `result` symlinks point to the resolved
+  physical store path (`/nix/store/...` when already present on the host, or
+  `$XDG_CACHE_HOME/nix-rs/local-store/nix/store/...` when newly realized),
+  while `--print-out-paths` and `--json` report exact canonical `/nix/store/...`
+  paths matching upstream `nix build` bit-for-bit.
+- **Internal crate API additions**: `nix_rs_eval::EvalArtifacts` gained a
+  `git_filtered_paths: BTreeSet<StorePath>` field, and
+  `nix_rs_store::RealizeReport` gained `narinfos: BTreeMap<StorePath, NarInfo>`.
+  Struct literals constructing either type directly should use
+  `..Default::default()` or populate the new field.
+
+Default dispatch for the `build` subsystem remains `Passthrough`, and registry
+installables (such as `nixpkgs#hello`) as well as remote `--store` URLs remain
+`Passthrough` even when `NIX_RS_NATIVE=build` is set. See
+[COMPAT_MATRIX.md](COMPAT_MATRIX.md#local-derivation-builds) and
+[ADR 0019](ADRs/0019-end-to-end-native-build-pipeline.md).
+
 ### Native `print-dev-env` and `develop` fast-path for `direnv`
 
 Previously `nix-rs print-dev-env` and `nix-rs develop` always delegated to

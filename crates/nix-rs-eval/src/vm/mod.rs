@@ -11,6 +11,8 @@ mod call;
 mod context;
 #[forbid(unsafe_code)]
 mod derivation;
+#[forbid(unsafe_code)]
+pub(crate) mod flake;
 mod heap;
 #[forbid(unsafe_code)]
 mod ops;
@@ -531,6 +533,7 @@ impl BuiltinStates {
 struct SharedState<'env> {
     modules: RwLock<Vec<Arc<Module<'env>>>>,
     import_cache: Mutex<ImportCache>,
+    flakes: Option<flake::Sources>,
     regex_cache: RwLock<HashMap<String, Arc<CompiledRegex>>>,
     root_base_dir: PathBuf,
     impure: bool,
@@ -576,6 +579,7 @@ impl<'env> SharedState<'env> {
         Self {
             modules: RwLock::new(vec![root_module]),
             import_cache: Mutex::new(ImportCache::default()),
+            flakes: None,
             regex_cache: RwLock::new(HashMap::new()),
             root_base_dir,
             impure: config.impure,
@@ -664,13 +668,27 @@ pub fn evaluate_with_config(
     program: &Program,
     config: &EvalConfig,
 ) -> std::result::Result<String, String> {
+    run_program(program, config, None)
+}
+
+fn run_program(
+    program: &Program,
+    config: &EvalConfig,
+    flakes: Option<flake::Sources>,
+) -> std::result::Result<String, String> {
     let num_workers = resolve_threads(config.threads);
     // Keep SharedState heap-allocated so evaluate() stays safe on small thread stacks (e.g. 256 KiB).
-    let shared = Box::new(SharedState::new(program, config, num_workers));
+    let mut shared = Box::new(SharedState::new(program, config, num_workers));
+    shared.flakes = flakes;
 
     std::thread::scope(|scope| {
         let _shutdown = PoolShutdownGuard(&shared.pool);
         let mut vm = WorkerVm::new_main(&shared, scope, config.output);
+        if let Some(sources) = &shared.flakes {
+            let request = vm.from_json_value(sources.request.clone()).map_err(|e| e.message)?;
+            vm.work.push(Task::Apply(request));
+            vm.work.push(Task::Apply(Value::Builtin(Builtin::FlakeSource)));
+        }
         vm.enter(Closure {
             program: 0,
             chunk: 0,
@@ -1027,6 +1045,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(resume);
                 self.work.push(Task::Memoize(id, slot));
                 match expr {
+                    ThunkExpr::SourceHash(id, path) => self.source_hash(id, path)?,
                     ThunkExpr::Suspended(closure) => {
                         self.enter(closure);
                     }

@@ -90,10 +90,10 @@ impl WorkerVm<'_, '_> {
             Value::String(_) => self.stack.push(value),
             Value::Path(id) => {
                 if mode.copy_to_store {
-                    let ns = path_to_store_string(self.path_entry(id))?;
+                    let ns = path_to_store_string(&self.resolve_source_path(self.path_entry(id))?)?;
                     self.push_nix_string(ns);
                 } else {
-                    let text = self.path_entry(id).to_string_lossy().into_owned();
+                    let text = self.logical_path(self.path_entry(id))?.to_string_lossy().into_owned();
                     self.push_string(text);
                 }
             }
@@ -153,6 +153,11 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn value_to_fs_path(&self, value: Value) -> Result<PathBuf> {
+        let path = self.value_to_path(value)?;
+        self.resolve_source_path(&path)
+    }
+
+    pub(super) fn value_to_path(&self, value: Value) -> Result<PathBuf> {
         match value {
             Value::Path(id) => Ok(self.path_entry(id).clone()),
             Value::String(id) => {
@@ -251,7 +256,16 @@ impl WorkerVm<'_, '_> {
                 }
             }
             Value::Path(i) => {
-                if json {
+                if self.shared.flakes.is_some() {
+                    let path = self.logical_path(self.path_entry(i))?;
+                    let display = path.to_string_lossy();
+                    let state = self.renders.last_mut().unwrap();
+                    if json {
+                        quote(&mut state.text, &display, true);
+                    } else {
+                        state.text.push_str(&display);
+                    }
+                } else if json {
                     let ns = path_to_store_string(self.path_entry(i))?;
                     let state = self.renders.last_mut().unwrap();
                     quote(&mut state.text, &ns.text, true);

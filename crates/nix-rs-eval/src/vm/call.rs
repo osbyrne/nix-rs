@@ -130,6 +130,7 @@ pub(super) enum Builtin {
     ConvertHash,
     StorePath,
     ToXml,
+    FlakeSource,
 }
 
 use Builtin::*;
@@ -235,6 +236,7 @@ pub(super) const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
     (ConvertHash, "convertHash", 1, false),
     (StorePath, "storePath", 1, false),
     (ToXml, "toXML", 1, false),
+    (FlakeSource, "flakeSource", 1, false),
 ];
 
 impl Builtin {
@@ -297,6 +299,11 @@ pub(super) fn build_globals(
         globals.insert("__currentSystem".into(), Value::String(sys_id));
     }
     for &(builtin, name, _, is_global) in BUILTINS {
+        // The driver receives this capability directly. Imported code
+        // must never see it in builtins or the global scope.
+        if builtin == FlakeSource {
+            continue;
+        }
         builtins.insert(name.into(), Value::Builtin(builtin));
         let global = if is_global {
             name.to_owned()
@@ -465,6 +472,13 @@ impl WorkerVm<'_, '_> {
     pub(super) fn builtin(&mut self, b: Builtin) -> Result<()> {
         let n = self.stack.len();
         match b {
+            FlakeSource => {
+                if self.ready(n - 1, Task::Builtin(b))? {
+                    let arg = self.pop();
+                    let request = self.nix_string(arg)?.text.clone();
+                    self.flake_source(&request)?;
+                }
+            }
             // === Arity 1 ===
             ToString | Throw | Abort => {
                 if !self.ready(n - 1, Task::Builtin(b))? {
@@ -619,7 +633,7 @@ impl WorkerVm<'_, '_> {
                         let path = self.value_to_fs_path(arg)?;
                         match b {
                             ReadFile => {
-                                let bytes = fs::read(&path).map_err(|e| {
+                                let bytes = self.read_source(&path).map_err(|e| {
                                     format!("cannot read file '{}': {e}", path.display())
                                 })?;
                                 if bytes.contains(&0) {
@@ -1040,7 +1054,7 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let arg = self.pop();
-                let p = self.value_to_fs_path(arg)?;
+                let p = self.value_to_path(arg)?;
                 let s = p.to_string_lossy().into_owned();
                 let sp = StorePath::parse(&s)
                     .map_err(|e| format!("invalid store path '{s}' in builtins.storePath: {e}"))?;
@@ -2197,7 +2211,7 @@ impl WorkerVm<'_, '_> {
         }
     }
 
-    fn from_json_value(&mut self, value: serde_json::Value) -> Result<Value> {
+    pub(super) fn from_json_value(&mut self, value: serde_json::Value) -> Result<Value> {
         // Explicit stack conversion to keep deep JSON on the heap.
         enum Frame {
             Array(Vec<serde_json::Value>, Vec<Value>),

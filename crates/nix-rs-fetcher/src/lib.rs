@@ -9,6 +9,7 @@
 mod git;
 mod lazy_tree;
 pub mod lock;
+pub mod flake;
 
 pub use lazy_tree::{Access, LazyTree};
 

@@ -1,6 +1,6 @@
 //! Route native expression and file evaluations (`eval --expr ...`,
 //! `eval --file ...`, including `--impure` and `-I` / `NIX_PATH`).
-//! Flake installables (e.g. `nixpkgs#hello`) remain passthrough to bootstrap Nix.
+//! Explicit flake references use the flake driver. Registry names remain passthrough.
 //! Native mode never retries failed expressions.
 
 use crate::native::Command;
@@ -30,7 +30,11 @@ pub fn identify(args: &[OsString], eval_idx: usize, mode: DispatchMode) -> Optio
         .iter()
         .any(|arg| arg == "--expr" || arg == "--file" || arg == "-f");
     if !has_expr_or_file {
-        return None;
+        return tail
+            .iter()
+            .filter_map(|s| s.to_str())
+            .any(super::flake::explicit)
+            .then_some(Command::Flake(super::flake::Op::Eval));
     }
     let expr = Expression::parse(&args[..eval_idx], tail);
     Some(Command::Eval(expr.map(Box::new)))

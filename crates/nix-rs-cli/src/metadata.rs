@@ -109,6 +109,46 @@ pub fn run(args: &[OsString], out: &mut dyn Write, mut pretty: bool) -> Result<(
     writeln!(out).map_err(|e| e.to_string())
 }
 
+pub(super) fn evaluation_root(
+    reference: &str,
+) -> Result<(nix_rs_fetcher::flake::Source, bool, String), String> {
+    let source = Source::find(reference)?;
+    let mut attrs = json!({});
+    let path = utf8(&source.root)?;
+    let (mut original, read_lock) = if source.git {
+        let read_lock = git::tracked(&source.root.join(&source.dir)).map_err(|e| e.to_string())?;
+        let git = git::revision(&source.root).map_err(|e| e.to_string())?;
+        let mut original = json!({"type":"git","url":format!("file://{}",escape(path))});
+        attrs["lastModified"] = json!(git.modified);
+        if let Some(rev) = git.rev {
+            if let Some(count) = git.count {
+                attrs["rev"] = json!(rev);
+                attrs["revCount"] = json!(count);
+                original["rev"] = json!(rev);
+                if let Some(reference) = git.reference {
+                    original["ref"] = json!(reference);
+                }
+            } else {
+                attrs["dirtyRev"] = json!(format!("{rev}-dirty"));
+                attrs["dirtyShortRev"] = json!(format!("{}-dirty", &rev[..7]));
+            }
+        }
+        (original, read_lock)
+    } else {
+        (json!({"type":"path","path":path}), true)
+    };
+    if !source.dir.is_empty() {
+        original["dir"] = json!(source.dir);
+    }
+    let tree = nix_rs_fetcher::flake::Source::local(source.root, source.dir, source.git, attrs)
+        .map_err(|e| e.to_string())?;
+    Ok((tree, read_lock, url(&original)))
+}
+
+pub(super) fn uses_inventory() -> bool {
+    Trees::configured() != Trees::Stock
+}
+
 struct Source {
     root: PathBuf,
     dir: String,

@@ -15,6 +15,7 @@ pub enum Command {
     Pack,
     DerivationShow,
     FlakeMetadata,
+    Flake(super::flake::Op),
     PathInfo,
 }
 
@@ -41,6 +42,8 @@ impl Command {
         let tail = &args[group + 1..];
         let op = super::command_index(tail)?;
         match (args[group].to_str()?, tail[op].to_str()?) {
+            ("flake", "show") => Some(Self::Flake(super::flake::Op::Show)),
+            ("flake", "check") => Some(Self::Flake(super::flake::Op::Check)),
             ("flake", "metadata") if args.iter().any(|a| a == "--json") => {
                 Some(Self::FlakeMetadata)
             }
@@ -64,6 +67,9 @@ impl Command {
         }
         if let Self::Eval(expr) = self {
             return expr?.run(out);
+        }
+        if let Self::Flake(op) = self {
+            return super::flake::run(op, args, out);
         }
         if matches!(self, Self::FlakeMetadata) {
             return super::metadata::run(args, out, terminal);
@@ -108,7 +114,7 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
-                        Self::Build | Self::Eval(_) | Self::FlakeMetadata | Self::PathInfo => {
+                        Self::Build | Self::Eval(_) | Self::Flake(_) | Self::FlakeMetadata | Self::PathInfo => {
                             unreachable!()
                         }
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",

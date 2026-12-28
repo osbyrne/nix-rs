@@ -196,7 +196,7 @@ impl WorkerVm<'_, '_> {
         let arg = self.pop();
         let mut path = self.value_to_fs_path(arg)?;
         if path.is_dir() {
-            path = path.join("default.nix");
+            path = self.resolve_source_path(&path.join("default.nix"))?;
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| clean_path(&path));
 
@@ -221,7 +221,8 @@ impl WorkerVm<'_, '_> {
         let program_id = match program_id {
             Some(id) => id,
             None => {
-                let source = fs::read_to_string(&canon).map_err(|e| {
+                let source = self.read_source(&canon)
+                    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other)).map_err(|e| {
                     EvalError::fatal(format!("cannot read imported file '{}': {e}", canon.display()))
                 })?;
                 let ast = parse(&source).map_err(|e| {

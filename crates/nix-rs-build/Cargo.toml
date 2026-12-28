@@ -10,4 +10,5 @@ libc = "0.2"
 nix-rs-core = { workspace = true }
 nix-rs-store = { workspace = true }
 rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }
+rustix = { version = "1", features = ["event", "fs", "pipe", "process"] }
 tempfile = "3"

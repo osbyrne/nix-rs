@@ -9,7 +9,6 @@ use nix_rs_core::{
     nar, Hash, StorePath,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -369,42 +368,24 @@ fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
 /// If `dest` already exists (e.g. a concurrent build or rebuild race), clean up
 /// `staged` and succeed cleanly.
 fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<()> {
-    let src_c = CString::new(staged.as_os_str().as_bytes())
-        .map_err(|_| BuildError::Store("staged path contains NUL".into()))?;
-    let dst_c = CString::new(dest.as_os_str().as_bytes())
-        .map_err(|_| BuildError::Store("destination path contains NUL".into()))?;
-
     #[cfg(target_os = "linux")]
     {
-        const RENAME_NOREPLACE: libc::c_uint = 1;
-        // SAFETY: Valid NUL-terminated paths passed to Linux renameat2 syscall.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                src_c.as_ptr(),
-                libc::AT_FDCWD,
-                dst_c.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EEXIST) => {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+
+        match renameat_with(CWD, staged, CWD, dest, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::EXIST) => {
                 let _ = remove_dir_all_force(staged);
                 return Ok(());
             }
-            Some(libc::ENOSYS | libc::EINVAL) => {
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
                 // Fallback for filesystems without RENAME_NOREPLACE.
             }
-            _ => {
+            Err(err) => {
                 let _ = remove_dir_all_force(staged);
                 return Err(BuildError::io(
                     format!("publishing store path '{}'", dest.display()),
-                    err,
+                    io::Error::from(err),
                 ));
             }
         }
@@ -526,31 +507,17 @@ pub fn canonicalize_tree(root: &Path) -> io::Result<()> {
 }
 
 fn set_mtime_one(path: &Path) -> io::Result<()> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let times = [
-        libc::timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        },
-        libc::timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        },
-    ];
-    // SAFETY: Valid C path and 2-element timespec array; AT_SYMLINK_NOFOLLOW never follows symlinks.
-    let rc = unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+    use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
+
+    let ts = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let times = Timestamps {
+        last_access: ts,
+        last_modification: ts,
+    };
+    utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)
 }
 
 /// Fast single-pass streaming scanner for Nix store path hashes (`<store_dir>/<32-nix32>`).

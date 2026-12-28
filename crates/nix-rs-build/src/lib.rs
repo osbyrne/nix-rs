@@ -14,11 +14,17 @@
 //!   registration (`ValidPaths`/`Refs`), host backing-store closure expansion, and
 //!   atomic output verification + publication.
 
+#[forbid(unsafe_code)]
 pub mod dag;
+#[forbid(unsafe_code)]
 pub mod error;
+pub mod rusage;
 pub mod sandbox;
+#[forbid(unsafe_code)]
 pub mod scheduler;
+#[forbid(unsafe_code)]
 pub mod store;
+#[forbid(unsafe_code)]
 pub mod verify;
 
 pub use dag::{BuildDag, BuildTarget, DrvNode};

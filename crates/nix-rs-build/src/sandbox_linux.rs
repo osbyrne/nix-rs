@@ -19,10 +19,18 @@ use crate::sandbox::{
     prepare_build_env, resolve_extra_sandbox_mounts, write_sandbox_etc, SandboxConfig,
     SandboxOutcome, SandboxRequest, SandboxTempDir,
 };
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, statvfs, OFlags, StatVfsMountFlags};
+use rustix::io::Errno;
+use rustix::pipe::{pipe_with, PipeFlags};
+use rustix::process::{
+    getegid, geteuid, kill_process, kill_process_group, waitpid, Pid, Signal, WaitOptions,
+};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
@@ -80,35 +88,8 @@ struct PreparedSandbox {
     envp_ptrs: Vec<*const libc::c_char>,
 }
 
-/// RAII wrapper for a raw Unix file descriptor.
-struct OwnedFd(libc::c_int);
-
-impl OwnedFd {
-    fn raw(&self) -> libc::c_int {
-        self.0
-    }
-}
-
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            // SAFETY: Valid owned file descriptor.
-            unsafe {
-                libc::close(self.0);
-            }
-            self.0 = -1;
-        }
-    }
-}
-
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element array.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((OwnedFd(fds[0]), OwnedFd(fds[1])))
+    pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)
 }
 
 fn path_to_cstring(p: &Path) -> Result<CString, String> {
@@ -116,36 +97,34 @@ fn path_to_cstring(p: &Path) -> Result<CString, String> {
         .map_err(|_| format!("path contains NUL byte: '{}'", p.display()))
 }
 
-fn query_mount_flags(path: &CString) -> libc::c_ulong {
-    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a valid NUL-terminated C string and `vfs` is writable.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+fn query_mount_flags(path: &Path) -> libc::c_ulong {
+    let Ok(vfs) = statvfs(path) else {
         return 0;
-    }
+    };
     let f = vfs.f_flag;
     let mut ms: libc::c_ulong = 0;
-    if f & libc::ST_RDONLY != 0 {
+    if f.contains(StatVfsMountFlags::RDONLY) {
         ms |= libc::MS_RDONLY;
     }
-    if f & libc::ST_NOSUID != 0 {
+    if f.contains(StatVfsMountFlags::NOSUID) {
         ms |= libc::MS_NOSUID;
     }
-    if f & libc::ST_NODEV != 0 {
+    if f.contains(StatVfsMountFlags::NODEV) {
         ms |= libc::MS_NODEV;
     }
-    if f & libc::ST_NOEXEC != 0 {
+    if f.contains(StatVfsMountFlags::NOEXEC) {
         ms |= libc::MS_NOEXEC;
     }
-    if f & libc::ST_SYNCHRONOUS != 0 {
+    if f.contains(StatVfsMountFlags::SYNCHRONOUS) {
         ms |= libc::MS_SYNCHRONOUS;
     }
-    if f & libc::ST_NOATIME != 0 {
+    if f.contains(StatVfsMountFlags::NOATIME) {
         ms |= libc::MS_NOATIME;
     }
-    if f & libc::ST_NODIRATIME != 0 {
+    if f.contains(StatVfsMountFlags::NODIRATIME) {
         ms |= libc::MS_NODIRATIME;
     }
-    if f & libc::ST_RELATIME != 0 {
+    if f.contains(StatVfsMountFlags::RELATIME) {
         ms |= libc::MS_RELATIME;
     }
     ms
@@ -160,7 +139,7 @@ fn prepare_bind_mount(
     let source_c = path_to_cstring(source)?;
     let target_c = path_to_cstring(target)?;
     let remount_flags = if read_only {
-        query_mount_flags(&source_c)
+        query_mount_flags(source)
     } else {
         0
     };
@@ -410,8 +389,7 @@ pub(super) fn run_in_linux_sandbox(
     envp_ptrs.push(std::ptr::null());
 
     // Pre-format user namespace UID/GID mappings.
-    // SAFETY: geteuid/getegid are always safe.
-    let (host_uid, host_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (host_uid, host_gid) = (geteuid().as_raw(), getegid().as_raw());
     let uid_map = format!("{SANDBOX_UID} {host_uid} 1\n").into_bytes();
     let gid_map = format!("{SANDBOX_GID} {host_gid} 1\n").into_bytes();
 
@@ -468,31 +446,39 @@ pub(super) fn run_in_linux_sandbox(
     let (st_r, st_w) = create_cloexec_pipe().map_err(|e| BuildError::io("creating status pipe", e))?;
 
     // Make log_r non-blocking for timeout + cancellation polling.
-    unsafe {
-        let flags = libc::fcntl(log_r.raw(), libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(log_r.raw(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+    if let Ok(flags) = fcntl_getfl(&log_r) {
+        let _ = fcntl_setfl(&log_r, flags | OFlags::NONBLOCK);
     }
 
     // 9. Fork sandbox helper process (which performs ONLY async-signal-safe syscalls).
-    // SAFETY: The child immediately runs `sandbox_helper_main`, which uses zero Rust heap
-    // allocations, zero locks, and terminates via `_exit` or `execve`.
-    let helper_pid = unsafe { libc::fork() };
-    if helper_pid < 0 {
+    // SAFETY: The child immediately closes parent read descriptors and enters
+    // `sandbox_helper_main`, which uses zero Rust heap allocations, zero locks,
+    // and terminates via `_exit` or `execve`. All C strings and pointer arrays
+    // inside `prepared` were pre-allocated prior to `fork()`.
+    let helper_pid_raw = unsafe { libc::fork() };
+    if helper_pid_raw < 0 {
         return Err(BuildError::io(
             "forking Linux namespace sandbox helper",
             io::Error::last_os_error(),
         ));
     }
-    if helper_pid == 0 {
+    if helper_pid_raw == 0 {
+        // SAFETY: We are in the newly forked child process; closing inherited
+        // pipe read ends and entering `sandbox_helper_main` uses only
+        // async-signal-safe syscalls and never returns.
         unsafe {
-            libc::close(log_r.raw());
-            libc::close(err_r.raw());
-            libc::close(st_r.raw());
-            sandbox_helper_main(&prepared, log_w.raw(), err_w.raw(), st_w.raw());
+            libc::close(log_r.as_raw_fd());
+            libc::close(err_r.as_raw_fd());
+            libc::close(st_r.as_raw_fd());
+            sandbox_helper_main(
+                &prepared,
+                log_w.as_raw_fd(),
+                err_w.as_raw_fd(),
+                st_w.as_raw_fd(),
+            );
         }
     }
+    let helper_pid = Pid::from_raw(helper_pid_raw).expect("fork returned positive pid");
 
     // Parent: close write ends so EOF is observed cleanly when builder exits.
     drop(log_w);
@@ -513,56 +499,49 @@ pub(super) fn run_in_linux_sandbox(
         // Drain available log bytes.
         if !log_eof {
             loop {
-                // SAFETY: Valid fd and buffer.
-                let n = unsafe {
-                    libc::read(
-                        log_r.raw(),
-                        read_buf.as_mut_ptr() as *mut libc::c_void,
-                        read_buf.len(),
-                    )
-                };
-                if n > 0 {
-                    let slice = &read_buf[..n as usize];
-                    last_activity = Instant::now();
-                    let rem = config.max_log_bytes.saturating_sub(log_bytes.len());
-                    if rem > 0 {
-                        log_bytes.extend_from_slice(&slice[..slice.len().min(rem)]);
+                match rustix::io::read(&log_r, &mut read_buf) {
+                    Ok(0) => {
+                        log_eof = true;
+                        break;
                     }
-                    if let Some(ref hook) = req.on_log_line {
-                        for &b in slice {
-                            if b == b'\n' {
-                                hook(req.drv_path, &String::from_utf8_lossy(&line_acc));
-                                line_acc.clear();
-                            } else {
-                                line_acc.push(b);
+                    Ok(n) => {
+                        let slice = &read_buf[..n];
+                        last_activity = Instant::now();
+                        let rem = config.max_log_bytes.saturating_sub(log_bytes.len());
+                        if rem > 0 {
+                            log_bytes.extend_from_slice(&slice[..slice.len().min(rem)]);
+                        }
+                        if let Some(ref hook) = req.on_log_line {
+                            for &b in slice {
+                                if b == b'\n' {
+                                    hook(req.drv_path, &String::from_utf8_lossy(&line_acc));
+                                    line_acc.clear();
+                                } else {
+                                    line_acc.push(b);
+                                }
                             }
                         }
                     }
-                } else if n == 0 {
-                    log_eof = true;
-                    break;
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
+                    Err(Errno::WOULDBLOCK) => break,
+                    Err(Errno::INTR) => continue,
+                    Err(_) => {
+                        log_eof = true;
                         break;
                     }
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    log_eof = true;
-                    break;
                 }
             }
         }
 
         // Check if helper has exited.
         if !helper_exited {
-            let waited = unsafe { libc::waitpid(helper_pid, &mut helper_status, libc::WNOHANG) };
-            if waited == helper_pid {
-                helper_exited = true;
-            } else if waited < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINTR) {
+            match waitpid(Some(helper_pid), WaitOptions::NOHANG) {
+                Ok(Some((_, status))) => {
+                    helper_status = status.as_raw();
+                    helper_exited = true;
+                }
+                Ok(None) => {}
+                Err(Errno::INTR) => {}
+                Err(_) => {
                     helper_exited = true;
                 }
             }
@@ -584,7 +563,7 @@ pub(super) fn run_in_linux_sandbox(
         if let Some(limit) = req.timeout {
             if start.elapsed() >= limit {
                 kill_and_reap(helper_pid);
-                drain_nonblocking(log_r.raw(), &mut log_bytes, config.max_log_bytes);
+                drain_nonblocking(log_r.as_fd(), &mut log_bytes, config.max_log_bytes);
                 if config.keep_failed {
                     temp.keep();
                 }
@@ -601,7 +580,7 @@ pub(super) fn run_in_linux_sandbox(
         if let Some(silent_limit) = req.max_silent_time {
             if last_activity.elapsed() >= silent_limit {
                 kill_and_reap(helper_pid);
-                drain_nonblocking(log_r.raw(), &mut log_bytes, config.max_log_bytes);
+                drain_nonblocking(log_r.as_fd(), &mut log_bytes, config.max_log_bytes);
                 if config.keep_failed {
                     temp.keep();
                 }
@@ -616,14 +595,12 @@ pub(super) fn run_in_linux_sandbox(
 
         // Sleep briefly or wake immediately when log data arrives.
         if !log_eof {
-            let mut pfd = libc::pollfd {
-                fd: log_r.raw(),
-                events: libc::POLLIN,
-                revents: 0,
+            let mut pfds = [PollFd::new(&log_r, PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
             };
-            unsafe {
-                libc::poll(&mut pfd, 1, 20);
-            }
+            let _ = poll(&mut pfds, Some(&timeout));
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -637,7 +614,7 @@ pub(super) fn run_in_linux_sandbox(
 
     // 11. Check err_pipe for sandbox setup / execve errors.
     let mut err_payload = [0u8; 8];
-    if read_exact_raw(err_r.raw(), &mut err_payload) == 8 {
+    if read_exact_raw(err_r.as_fd(), &mut err_payload) == 8 {
         let stage = u32::from_ne_bytes(err_payload[0..4].try_into().unwrap());
         let errno = i32::from_ne_bytes(err_payload[4..8].try_into().unwrap());
         if config.keep_failed {
@@ -655,7 +632,7 @@ pub(super) fn run_in_linux_sandbox(
 
     // 12. Decode builder PID 1 wait status from status_pipe (or fallback to helper_status).
     let mut st_payload = [0u8; 4];
-    let builder_wstatus = if read_exact_raw(st_r.raw(), &mut st_payload) == 4 {
+    let builder_wstatus = if read_exact_raw(st_r.as_fd(), &mut st_payload) == 4 {
         i32::from_ne_bytes(st_payload)
     } else {
         helper_status
@@ -706,58 +683,42 @@ pub(super) fn run_in_linux_sandbox(
     })
 }
 
-fn kill_and_reap(helper_pid: libc::pid_t) {
-    unsafe {
-        // Kill the entire process group (helper + PID-1 builder + any children).
-        libc::kill(-helper_pid, libc::SIGKILL);
-        libc::kill(helper_pid, libc::SIGKILL);
-        let mut status: libc::c_int = 0;
-        loop {
-            let rc = libc::waitpid(helper_pid, &mut status, 0);
-            if rc >= 0 {
-                break;
-            }
-            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
+fn kill_and_reap(helper_pid: Pid) {
+    // Kill the entire process group (helper + PID-1 builder + any children).
+    let _ = kill_process_group(helper_pid, Signal::KILL);
+    let _ = kill_process(helper_pid, Signal::KILL);
+    loop {
+        match waitpid(Some(helper_pid), WaitOptions::empty()) {
+            Ok(_) => break,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
         }
     }
 }
 
-fn drain_nonblocking(fd: libc::c_int, out: &mut Vec<u8>, max_bytes: usize) {
+fn drain_nonblocking(fd: BorrowedFd<'_>, out: &mut Vec<u8>, max_bytes: usize) {
     let mut buf = [0u8; 4096];
     loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let rem = max_bytes.saturating_sub(out.len());
-        if rem > 0 {
-            out.extend_from_slice(&buf[..(n as usize).min(rem)]);
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = max_bytes.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&buf[..n.min(rem)]);
+                }
+            }
         }
     }
 }
 
-fn read_exact_raw(fd: libc::c_int, dst: &mut [u8]) -> usize {
+fn read_exact_raw(fd: BorrowedFd<'_>, dst: &mut [u8]) -> usize {
     let mut offset = 0;
     while offset < dst.len() {
-        let n = unsafe {
-            libc::read(
-                fd,
-                dst[offset..].as_mut_ptr() as *mut libc::c_void,
-                dst.len() - offset,
-            )
-        };
-        if n > 0 {
-            offset += n as usize;
-        } else if n == 0 {
-            break;
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
+        match rustix::io::read(fd, &mut dst[offset..]) {
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
         }
     }
     offset
@@ -791,7 +752,14 @@ fn describe_stage(stage: u32) -> &'static str {
 // Post-fork async-signal-safe zone (ZERO heap allocations, ZERO Rust locks!)
 // ============================================================================
 
+/// Write `(stage, errno)` to `err_fd` and terminate the forked child via `_exit(126)`.
+///
+/// # Safety
+/// Must only be called in the forked sandbox child process with an open writable
+/// pipe descriptor `err_fd`. Uses only async-signal-safe syscalls and never returns.
 unsafe fn fail_child(err_fd: libc::c_int, stage: u32) -> ! {
+    // SAFETY: `__errno_location` returns a valid thread-local pointer; `payload`
+    // is a stack buffer of 8 bytes and `_exit` immediately terminates the child.
     let errno = *libc::__errno_location();
     let mut payload = [0u8; 8];
     payload[0..4].copy_from_slice(&stage.to_ne_bytes());
@@ -800,7 +768,13 @@ unsafe fn fail_child(err_fd: libc::c_int, stage: u32) -> ! {
     libc::_exit(126);
 }
 
+/// Write `data` to a `/proc/self/*` control file using only async-signal-safe syscalls.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string pointer that remains alive for
+/// the duration of the call.
 unsafe fn write_proc_file(path: *const libc::c_char, data: &[u8]) -> libc::c_int {
+    // SAFETY: Caller guarantees `path` is NUL-terminated; `data` is a valid slice.
     let fd = libc::open(path, libc::O_WRONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return -1;
@@ -824,7 +798,15 @@ unsafe fn write_proc_file(path: *const libc::c_char, data: &[u8]) -> libc::c_int
     0
 }
 
+/// Bring up the loopback (`lo`) interface inside the newly unshared network namespace.
+///
+/// # Safety
+/// Must only be called after `unshare(CLONE_NEWNET)` in the forked sandbox helper;
+/// zero-initializing `libc::ifreq` (a C POD struct) and passing it to `SIOCGIFFLAGS` /
+/// `SIOCSIFFLAGS` `ioctl`s on a freshly created AF_INET socket is valid per Linux netdevice(7).
 unsafe fn bring_up_lo() -> libc::c_int {
+    // SAFETY: `libc::ifreq` is a C POD struct valid when zeroed; `ifr_name` is
+    // NUL-terminated ("lo\0") and `sock` is closed before returning.
     let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
     if sock < 0 {
         return -1;
@@ -851,12 +833,23 @@ unsafe fn bring_up_lo() -> libc::c_int {
     0
 }
 
+/// Async-signal-safe entry point executed exclusively in the forked sandbox helper.
+///
+/// # Safety
+/// Must be called immediately after `libc::fork()` in the child process only, with
+/// all strings and NULL-terminated pointer arrays in `prep` pre-allocated and
+/// immutable, and with valid open pipe write descriptors `log_w`, `err_w`, `st_w`.
+/// Performs zero heap allocations, acquires no locks, and terminates via `execve`
+/// or `_exit`.
 unsafe fn sandbox_helper_main(
     prep: &PreparedSandbox,
     log_w: libc::c_int,
     err_w: libc::c_int,
     st_w: libc::c_int,
 ) -> ! {
+    // SAFETY: Every pointer passed to Linux namespace/mount/exec syscalls below
+    // comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated
+    // pointer tables owned by `prep` for the entire lifetime of this process.
     // Isolate process group so timeout/cancel kills the entire sandbox tree.
     libc::setpgid(0, 0);
 

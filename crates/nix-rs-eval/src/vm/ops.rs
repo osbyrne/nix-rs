@@ -1,8 +1,19 @@
 use super::{context::clean_path, heap::ArenaId, CoerceMode, Result, Task, Value, WorkerVm};
 use crate::ast::{BinaryOp, UnaryOp};
+use std::cmp::Ordering;
 use std::path::PathBuf;
 use BinaryOp::*;
 use Value::*;
+
+pub(super) struct OrderCompare {
+    op: BinaryOp,
+    pending: Vec<OrderStep>,
+}
+
+enum OrderStep {
+    Pair(Value, Value),
+    LenCmp(Ordering),
+}
 
 // Each equality test owns its traversal. Forcing a child may start another
 // test, and shared subtrees may reappear after leaving the current path.
@@ -67,6 +78,11 @@ impl WorkerVm<'_, '_> {
                 self.work.push(Task::Join(2, ""));
                 self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
             }
+            (Add, Set(_), _) => {
+                self.work.push(Task::Join(2, ""));
+                self.work.push(Task::Stringify(right, CoerceMode::INTERPOLATE));
+                self.work.push(Task::Stringify(left, CoerceMode::INTERPOLATE));
+            }
             (Add, Path(a), Path(b)) => {
                 let joined = format!(
                     "{}/{}",
@@ -88,9 +104,22 @@ impl WorkerVm<'_, '_> {
                 );
                 self.push_path(clean_path(&PathBuf::from(joined)));
             }
+            (Less | LessEqual | Greater | GreaterEqual, List(a), List(b)) => {
+                let la = self.list_items(a);
+                let lb = self.list_items(b);
+                let mut pending = Vec::with_capacity(la.len().min(lb.len()) + 1);
+                pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
+                for (&x, &y) in la.iter().zip(lb).rev() {
+                    pending.push(OrderStep::Pair(x, y));
+                }
+                self.order_comparisons.push(OrderCompare { op, pending });
+                self.advance_order_compare()?;
+            }
             (Less | LessEqual | Greater | GreaterEqual, _, _) => {
                 let order = match (left, right) {
-                    (String(a), String(b)) => self.string_entry(a).text.cmp(&self.string_entry(b).text),
+                    (String(a), String(b)) => {
+                        self.string_entry(a).text.cmp(&self.string_entry(b).text)
+                    }
                     (Path(a), Path(b)) => self.path_entry(a).cmp(self.path_entry(b)),
                     (Int(a), Int(b)) => a.cmp(&b),
                     _ => left
@@ -98,13 +127,7 @@ impl WorkerVm<'_, '_> {
                         .partial_cmp(&right.float()?)
                         .ok_or("unordered numbers")?,
                 };
-                self.stack.push(Bool(match op {
-                    Less => order.is_lt(),
-                    LessEqual => order.is_le(),
-                    Greater => order.is_gt(),
-                    GreaterEqual => order.is_ge(),
-                    _ => unreachable!(),
-                }));
+                self.stack.push(Bool(apply_ordering(op, order)));
             }
             (Divide, _, Int(0) | Float(0.0)) => return Err("division by zero".into()),
             (_, Int(a), Int(b)) => {
@@ -197,6 +220,75 @@ impl WorkerVm<'_, '_> {
         self.stack.push(Bool(equal != test.negate));
         self.comparisons.pop();
         Ok(())
+    }
+
+    pub(super) fn compare_order(&mut self) -> Result<()> {
+        let n = self.stack.len();
+        if !self.ready(n - 2, Task::CompareOrder)? || !self.ready(n - 1, Task::CompareOrder)? {
+            return Ok(());
+        }
+        let right = self.pop();
+        let left = self.pop();
+        let ord = match (left, right) {
+            (List(a), List(b)) => {
+                let la = self.shared.heap.lists.get(a);
+                let lb = self.shared.heap.lists.get(b);
+                let cmp = self.order_comparisons.last_mut().unwrap();
+                cmp.pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
+                for (&x, &y) in la.iter().zip(lb).rev() {
+                    cmp.pending.push(OrderStep::Pair(x, y));
+                }
+                return self.advance_order_compare();
+            }
+            (String(a), String(b)) => self.string_entry(a).text.cmp(&self.string_entry(b).text),
+            (Path(a), Path(b)) => self.path_entry(a).cmp(self.path_entry(b)),
+            (Int(a), Int(b)) => a.cmp(&b),
+            _ => left
+                .float()?
+                .partial_cmp(&right.float()?)
+                .ok_or("unordered numbers")?,
+        };
+        if ord != Ordering::Equal {
+            let cmp = self.order_comparisons.pop().unwrap();
+            self.stack.push(Bool(apply_ordering(cmp.op, ord)));
+            return Ok(());
+        }
+        self.advance_order_compare()
+    }
+
+    fn advance_order_compare(&mut self) -> Result<()> {
+        loop {
+            let next = self.order_comparisons.last_mut().unwrap().pending.pop();
+            match next {
+                None => {
+                    let cmp = self.order_comparisons.pop().unwrap();
+                    self.stack.push(Bool(apply_ordering(cmp.op, Ordering::Equal)));
+                    return Ok(());
+                }
+                Some(OrderStep::LenCmp(Ordering::Equal)) => continue,
+                Some(OrderStep::LenCmp(ord)) => {
+                    let cmp = self.order_comparisons.pop().unwrap();
+                    self.stack.push(Bool(apply_ordering(cmp.op, ord)));
+                    return Ok(());
+                }
+                Some(OrderStep::Pair(a, b)) => {
+                    self.stack.extend([a, b]);
+                    self.work.push(Task::CompareOrder);
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_ordering(op: BinaryOp, order: Ordering) -> bool {
+    match op {
+        Less => order.is_lt(),
+        LessEqual => order.is_le(),
+        Greater => order.is_gt(),
+        GreaterEqual => order.is_ge(),
+        _ => unreachable!(),
     }
 }
 

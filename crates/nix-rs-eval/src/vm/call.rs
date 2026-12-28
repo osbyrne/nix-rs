@@ -1,12 +1,20 @@
 use super::{
+    builtins_ext::{
+        AllAnyState, CatAttrsState, ClosurePhase, ConcatMapState, ConvertHashPhase,
+        ConvertHashState, ElemState, FindFilePhase, FindFileState, GenericClosureState,
+        GroupByState, PartitionState, ReplacePhase, ReplaceStringsState, SortState, ToXmlState,
+        XmlEvent, ZipAttrsState,
+    },
     context::{ContextElement, NixString, StringContext},
     heap::{ArenaId, SetSlot, SharedHeap, ThunkExpr},
     pool::BatchKind,
-    Attrs, CoerceMode, Result, Task, Value, WorkerVm,
+    search_path::SearchPathEntry,
+    version::{compare_versions, parse_drv_name, split_version},
+    Attrs, CoerceMode, RenderState, Result, Task, Value, WorkerVm,
 };
-use crate::bytecode::ChunkKind;
+use crate::{ast::BinaryOp, bytecode::ChunkKind};
 use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath, DEFAULT_STORE_DIR};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -39,15 +47,17 @@ pub(super) enum Builtin {
     HasAttr,
     GetAttr,
     RemoveAttrs,
-    // JSON
+    // JSON & TOML
     ToJson,
     FromJson,
+    FromToml,
     // Hashing, filesystem & paths
     HashString,
     HashFile,
     ReadFile,
     ReadDir,
     PathExists,
+    ReadFileType,
     BaseNameOf,
     DirOf,
     // Contexts & derivations
@@ -70,6 +80,56 @@ pub(super) enum Builtin {
     IsList,
     IsAttrs,
     IsFunction,
+    // Imports & search path
+    Import,
+    ScopedImport,
+    FindFile,
+    // Strings & regex
+    StringLength,
+    Substring,
+    ReplaceStrings,
+    Match,
+    Split,
+    // Versions & drv names
+    ParseDrvName,
+    SplitVersion,
+    CompareVersions,
+    // Error handling & tracing
+    TryEval,
+    Trace,
+    Warn,
+    AddErrorContext,
+    // Extended list & attrset operations
+    Elem,
+    ConcatMap,
+    All,
+    Any,
+    Partition,
+    Sort,
+    MapAttrs,
+    IntersectAttrs,
+    CatAttrs,
+    GroupBy,
+    ZipAttrsWith,
+    FunctionArgs,
+    GenericClosure,
+    // Arithmetic, bitwise & math
+    Add,
+    Sub,
+    Mul,
+    Div,
+    LessThan,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Ceil,
+    Floor,
+    // Misc nixpkgs/lib builtins
+    GetEnv,
+    UnsafeGetAttrPos,
+    ConvertHash,
+    StorePath,
+    ToXml,
 }
 
 use Builtin::*;
@@ -100,11 +160,13 @@ pub(super) const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
     (RemoveAttrs, "removeAttrs", 2, true),
     (ToJson, "toJSON", 1, false),
     (FromJson, "fromJSON", 1, false),
+    (FromToml, "fromTOML", 1, true),
     (HashString, "hashString", 2, false),
     (HashFile, "hashFile", 2, false),
     (ReadFile, "readFile", 1, false),
     (ReadDir, "readDir", 1, false),
     (PathExists, "pathExists", 1, false),
+    (ReadFileType, "readFileType", 1, false),
     (BaseNameOf, "baseNameOf", 1, true),
     (DirOf, "dirOf", 1, true),
     (Placeholder, "placeholder", 1, true),
@@ -130,6 +192,49 @@ pub(super) const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
     (IsList, "isList", 1, false),
     (IsAttrs, "isAttrs", 1, false),
     (IsFunction, "isFunction", 1, false),
+    (Import, "import", 1, true),
+    (ScopedImport, "scopedImport", 2, true),
+    (FindFile, "findFile", 2, false),
+    (StringLength, "stringLength", 1, false),
+    (Substring, "substring", 3, false),
+    (ReplaceStrings, "replaceStrings", 3, false),
+    (Match, "match", 2, false),
+    (Split, "split", 2, false),
+    (ParseDrvName, "parseDrvName", 1, false),
+    (SplitVersion, "splitVersion", 1, false),
+    (CompareVersions, "compareVersions", 2, false),
+    (TryEval, "tryEval", 1, false),
+    (Trace, "trace", 2, false),
+    (Warn, "warn", 2, false),
+    (AddErrorContext, "addErrorContext", 2, false),
+    (Elem, "elem", 2, false),
+    (ConcatMap, "concatMap", 2, false),
+    (All, "all", 2, false),
+    (Any, "any", 2, false),
+    (Partition, "partition", 2, false),
+    (Sort, "sort", 2, false),
+    (MapAttrs, "mapAttrs", 2, false),
+    (IntersectAttrs, "intersectAttrs", 2, false),
+    (CatAttrs, "catAttrs", 2, false),
+    (GroupBy, "groupBy", 2, false),
+    (ZipAttrsWith, "zipAttrsWith", 2, false),
+    (FunctionArgs, "functionArgs", 1, false),
+    (GenericClosure, "genericClosure", 1, false),
+    (Add, "add", 2, false),
+    (Sub, "sub", 2, false),
+    (Mul, "mul", 2, false),
+    (Div, "div", 2, false),
+    (LessThan, "lessThan", 2, false),
+    (BitAnd, "bitAnd", 2, false),
+    (BitOr, "bitOr", 2, false),
+    (BitXor, "bitXor", 2, false),
+    (Ceil, "ceil", 1, false),
+    (Floor, "floor", 1, false),
+    (GetEnv, "getEnv", 1, false),
+    (UnsafeGetAttrPos, "unsafeGetAttrPos", 2, false),
+    (ConvertHash, "convertHash", 1, false),
+    (StorePath, "storePath", 1, false),
+    (ToXml, "toXML", 1, false),
 ];
 
 impl Builtin {
@@ -149,8 +254,29 @@ impl Builtin {
     }
 }
 
-pub(super) fn build_globals(heap: &SharedHeap) -> Attrs {
+pub(super) fn build_globals(
+    heap: &SharedHeap,
+    nix_path: &[SearchPathEntry],
+    current_system: Option<&str>,
+) -> Attrs {
     let store_dir = heap.strings.push(0, NixString::plain(DEFAULT_STORE_DIR));
+    let nix_version = heap.strings.push(0, NixString::plain("2.36.1"));
+    let mut nix_path_items = Vec::with_capacity(nix_path.len());
+    for entry in nix_path {
+        let p_id = heap
+            .strings
+            .push(0, NixString::plain(entry.path.as_str()));
+        let pref_id = heap
+            .strings
+            .push(0, NixString::plain(entry.prefix.as_str()));
+        let mut attrs = Attrs::new();
+        attrs.insert("path".into(), Value::String(p_id));
+        attrs.insert("prefix".into(), Value::String(pref_id));
+        let set_id = heap.sets.push(0, SetSlot::new(attrs));
+        nix_path_items.push(Value::Set(set_id));
+    }
+    let nix_path_list = Value::List(heap.lists.push(0, nix_path_items));
+
     let mut builtins = Attrs::from([
         ("true".into(), Value::Bool(true)),
         ("false".into(), Value::Bool(false)),
@@ -159,6 +285,17 @@ pub(super) fn build_globals(heap: &SharedHeap) -> Attrs {
     let mut globals = builtins.clone();
     builtins.insert("storeDir".into(), Value::String(store_dir));
     globals.insert("__storeDir".into(), Value::String(store_dir));
+    builtins.insert("nixVersion".into(), Value::String(nix_version));
+    globals.insert("__nixVersion".into(), Value::String(nix_version));
+    builtins.insert("langVersion".into(), Value::Int(6));
+    globals.insert("__langVersion".into(), Value::Int(6));
+    builtins.insert("nixPath".into(), nix_path_list);
+    globals.insert("__nixPath".into(), nix_path_list);
+    if let Some(sys) = current_system {
+        let sys_id = heap.strings.push(0, NixString::plain(sys));
+        builtins.insert("currentSystem".into(), Value::String(sys_id));
+        globals.insert("__currentSystem".into(), Value::String(sys_id));
+    }
     for &(builtin, name, _, is_global) in BUILTINS {
         builtins.insert(name.into(), Value::Builtin(builtin));
         let global = if is_global {
@@ -239,22 +376,26 @@ impl WorkerVm<'_, '_> {
         match self.stack[n - 2] {
             Value::Closure(id) => {
                 let (closure, _) = *self.shared.heap.closures.get(id);
-                let kind = &self.program().chunks[closure.chunk].kind;
-                if matches!(kind, ChunkKind::Pattern { .. }) && !self.ready(n - 1, Task::Call)? {
+                let is_pattern = matches!(
+                    self.module(closure.program).program().chunks[closure.chunk as usize].kind,
+                    ChunkKind::Pattern { .. }
+                );
+                if is_pattern && !self.ready(n - 1, Task::Call)? {
                     return Ok(());
                 }
                 let arg = self.pop();
                 self.pop();
                 let base = self.enter(closure);
                 self.shared.heap.cells.get(base).write(arg);
+                let module = self.module(closure.program).clone();
                 if let ChunkKind::Pattern {
                     formals, ellipsis, ..
-                } = kind
+                } = &module.program().chunks[closure.chunk as usize].kind
                 {
                     let attrs = self.set_attrs(arg.set()?);
                     let mut matched = 0;
                     for (i, formal) in formals.iter().enumerate() {
-                        let name = self.program().string(formal.name);
+                        let name = module.program().string(formal.name);
                         if let Some(value) = attrs.get(name) {
                             self.shared
                                 .heap
@@ -263,7 +404,7 @@ impl WorkerVm<'_, '_> {
                                 .write(*value);
                             matched += 1;
                         } else if !formal.optional {
-                            return Err(format!("missing required argument '{name}'"));
+                            return Err(format!("missing required argument '{name}'").into());
                         }
                     }
                     if !ellipsis && matched != attrs.len() {
@@ -329,8 +470,10 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                if matches!(b, Throw | Abort) {
+                if b == Throw {
                     self.work.push(Task::Throw);
+                } else if b == Abort {
+                    self.work.push(Task::Abort);
                 }
                 let mode = if b == ToString {
                     CoerceMode::TO_STRING
@@ -394,8 +537,8 @@ impl WorkerVm<'_, '_> {
                 };
                 let items = self.list_items(list).to_vec();
                 self.pre_force_parallel_values(&items, 64, BatchKind::ForceListToAttrs);
-                let id = self.list_to_attrs.len();
-                self.list_to_attrs.push(ListToAttrsState {
+                let id = self.states.list_to_attrs.len();
+                self.states.list_to_attrs.push(ListToAttrsState {
                     list,
                     index: 0,
                     attrs: Attrs::new(),
@@ -411,8 +554,8 @@ impl WorkerVm<'_, '_> {
                 };
                 let items = self.list_items(list).to_vec();
                 self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
-                let id = self.concat_lists.len();
-                self.concat_lists.push(ConcatListsState {
+                let id = self.states.concat_lists.len();
+                self.states.concat_lists.push(ConcatListsState {
                     list,
                     index: 0,
                     items: Vec::new(),
@@ -434,6 +577,26 @@ impl WorkerVm<'_, '_> {
                 let v = self.from_json_value(parsed)?;
                 self.stack.push(v);
             }
+            FromToml => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let val = self.pop();
+                let text = self.string_no_context(val)?.to_string();
+                let v = self.from_toml_str(&text)?;
+                self.stack.push(v);
+            }
+            ToXml => {
+                let value = self.pop();
+                let id = self.states.to_xmls.len();
+                self.states.to_xmls.push(ToXmlState {
+                    out: "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n".to_owned(),
+                    context: StringContext::default(),
+                    pending: vec![XmlEvent::Value(value)],
+                    seen: HashSet::new(),
+                });
+                self.work.push(Task::ToXmlStep(id));
+            }
             Placeholder => {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
@@ -446,7 +609,7 @@ impl WorkerVm<'_, '_> {
                 let result = placeholder(output);
                 self.push_string(result);
             }
-            ReadFile | ReadDir | PathExists => {
+            ReadFile | ReadDir | PathExists | ReadFileType => {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
@@ -463,7 +626,8 @@ impl WorkerVm<'_, '_> {
                                     return Err(format!(
                                         "file '{}' contains NUL byte",
                                         path.display()
-                                    ));
+                                    )
+                                    .into());
                                 }
                                 let text = String::from_utf8(bytes).map_err(|e| {
                                     format!("file '{}' is not valid UTF-8: {e}", path.display())
@@ -510,6 +674,22 @@ impl WorkerVm<'_, '_> {
                                 self.stack
                                     .push(Value::Bool(fs::symlink_metadata(&path).is_ok()));
                             }
+                            ReadFileType => {
+                                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                                    format!("cannot stat '{}': {e}", path.display())
+                                })?;
+                                let ft = meta.file_type();
+                                let kind = if ft.is_file() {
+                                    "regular"
+                                } else if ft.is_dir() {
+                                    "directory"
+                                } else if ft.is_symlink() {
+                                    "symlink"
+                                } else {
+                                    "unknown"
+                                };
+                                self.push_string(kind.into());
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -542,11 +722,11 @@ impl WorkerVm<'_, '_> {
                     Value::String(id) => {
                         let text = self.string_entry(id).text.clone();
                         let ctx = self.string_entry(id).context.clone();
-                        let trimmed = text.trim_end_matches('/');
                         let out = if b == BaseNameOf {
+                            let trimmed = text.trim_end_matches('/');
                             trimmed.rsplit('/').next().unwrap_or("").to_string()
                         } else {
-                            match trimmed.rsplit_once('/') {
+                            match text.rsplit_once('/') {
                                 Some(("", _)) => "/".to_string(),
                                 Some((dir, _)) => dir.to_string(),
                                 None => ".".to_string(),
@@ -668,13 +848,617 @@ impl WorkerVm<'_, '_> {
                     IsPath => matches!(v, Value::Path(_)),
                     IsList => matches!(v, Value::List(_)),
                     IsAttrs => matches!(v, Value::Set(_)),
-                    IsFunction => self.is_callable(v),
+                    IsFunction => matches!(
+                        v,
+                        Value::Closure(_) | Value::Builtin(_) | Value::Partial(..)
+                    ),
                     _ => unreachable!(),
                 };
                 self.stack.push(Value::Bool(ok));
             }
+            Import => {
+                self.work.push(Task::ImportLoad { scope: None });
+                self.work.push(Task::CoercePath);
+            }
+            StringLength => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                match self.stack[n - 1] {
+                    Value::String(id) => {
+                        self.pop();
+                        let len = self.string_entry(id).text.len() as i64;
+                        self.stack.push(Value::Int(len));
+                    }
+                    Value::Path(id) => {
+                        self.pop();
+                        let len = self.path_entry(id).to_string_lossy().len() as i64;
+                        self.stack.push(Value::Int(len));
+                    }
+                    Value::Set(_) => {
+                        self.work.push(Task::Builtin(b));
+                        self.work.push(Task::Coerce(CoerceMode::NO_COPY));
+                    }
+                    _ => return Err("expected a string in builtins.stringLength".into()),
+                }
+            }
+            ParseDrvName => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let val = self.pop();
+                let s = self.string_no_context(val)?.to_owned();
+                let (name, version) = parse_drv_name(&s);
+                let name_id = self.alloc_string(NixString::plain(name));
+                let ver_id = self.alloc_string(NixString::plain(version));
+                let mut attrs = Attrs::new();
+                attrs.insert("name".into(), Value::String(name_id));
+                attrs.insert("version".into(), Value::String(ver_id));
+                self.push_set(attrs);
+            }
+            SplitVersion => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let val = self.pop();
+                let s = self.string_no_context(val)?.to_owned();
+                let parts = split_version(&s);
+                let mut items = Vec::with_capacity(parts.len());
+                for p in parts {
+                    items.push(Value::String(self.alloc_string(NixString::plain(p))));
+                }
+                self.push_list(items);
+            }
+            TryEval => {
+                let arg = self.pop();
+                let mut attrs = Attrs::new();
+                match self.eval_value_to_whnf(arg) {
+                    Ok(val) => {
+                        attrs.insert("success".into(), Value::Bool(true));
+                        attrs.insert("value".into(), val);
+                    }
+                    Err(e) if e.catchable => {
+                        attrs.insert("success".into(), Value::Bool(false));
+                        attrs.insert("value".into(), Value::Bool(false));
+                    }
+                    Err(e) => return Err(e),
+                }
+                self.push_set(attrs);
+            }
+            FunctionArgs => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let val = self.pop();
+                match val {
+                    Value::Closure(cid) => {
+                        let (closure, _) = *self.shared.heap.closures.get(cid);
+                        let module = self.module(closure.program).clone();
+                        let mut attrs = Attrs::new();
+                        if let ChunkKind::Pattern { formals, .. } =
+                            &module.program().chunks[closure.chunk as usize].kind
+                        {
+                            for f in formals {
+                                let name: Arc<str> = module.program().string(f.name).into();
+                                attrs.insert(name, Value::Bool(f.optional));
+                            }
+                        }
+                        self.push_set(attrs);
+                    }
+                    Value::Builtin(_) | Value::Partial(..) => {
+                        self.push_set(Attrs::new());
+                    }
+                    _ => return Err("'functionArgs' requires a function".into()),
+                }
+            }
+            GenericClosure => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let set = self.pop().set()?;
+                let attrs = self.set_attrs(set);
+                let start_set = *attrs
+                    .get("startSet")
+                    .ok_or("attribute 'startSet' missing in builtins.genericClosure")?;
+                let operator = *attrs
+                    .get("operator")
+                    .ok_or("attribute 'operator' missing in builtins.genericClosure")?;
+                let id = self.states.generic_closures.len();
+                self.states.generic_closures.push(GenericClosureState {
+                    operator,
+                    queue: VecDeque::new(),
+                    seen_ints: HashSet::new(),
+                    seen_strings: HashSet::new(),
+                    seen_other: Vec::new(),
+                    out: Vec::new(),
+                    phase: ClosurePhase::GotStartSet,
+                    current_item: Value::Null,
+                    current_key: Value::Null,
+                });
+                self.stack.push(start_set);
+                self.work.push(Task::GenericClosureStep(id));
+            }
+            Ceil | Floor => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let res = match self.pop() {
+                    Value::Int(i) => i,
+                    Value::Float(f) => {
+                        if !f.is_finite() {
+                            return Err("cannot convert non-finite float to integer".into());
+                        }
+                        let r = if b == Ceil { f.ceil() } else { f.floor() };
+                        if !(-9223372036854775808.0..9223372036854775808.0).contains(&r) {
+                            return Err("integer overflow in ceil/floor".into());
+                        }
+                        r as i64
+                    }
+                    _ => return Err("expected a number".into()),
+                };
+                self.stack.push(Value::Int(res));
+            }
+            GetEnv => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let val = self.pop();
+                let name = self.string_no_context(val)?;
+                let out = if self.shared.impure {
+                    std::env::var(name).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.push_string(out);
+            }
+            ConvertHash => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let set = self.pop().set()?;
+                let hash_val = *self
+                    .set_attrs(set)
+                    .get("hash")
+                    .ok_or("attribute 'hash' missing in builtins.convertHash")?;
+                let id = self.states.convert_hashes.len();
+                self.states.convert_hashes.push(ConvertHashState {
+                    attrs: set,
+                    phase: ConvertHashPhase::GotHash,
+                    hash_str: String::new(),
+                    algo: None,
+                });
+                self.stack.push(hash_val);
+                self.work.push(Task::ConvertHashStep(id));
+            }
+            StorePath => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                if matches!(self.stack[n - 1], Value::Set(_)) {
+                    self.work.push(Task::Builtin(b));
+                    self.work.push(Task::CoercePath);
+                    return Ok(());
+                }
+                let arg = self.pop();
+                let p = self.value_to_fs_path(arg)?;
+                let s = p.to_string_lossy().into_owned();
+                let sp = StorePath::parse(&s)
+                    .map_err(|e| format!("invalid store path '{s}' in builtins.storePath: {e}"))?;
+                let ctx = StringContext::from_single(ContextElement::Plain(sp));
+                self.push_nix_string(NixString::with_context(s, ctx));
+            }
 
             // === Arity 2 ===
+            ScopedImport => {
+                if !self.ready(n - 2, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let path_arg = self.pop();
+                let extra_set = self.pop().set()?;
+                self.start_scoped_import(extra_set, path_arg);
+            }
+            FindFile => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let lookup_val = self.pop();
+                let list_val = self.pop();
+                let lookup = self.string_no_context(lookup_val)?.to_owned();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list as first argument to builtins.findFile".into());
+                };
+                if self.list_items(list).is_empty() {
+                    return Err(format!(
+                        "file '{lookup}' was not found in the Nix search path (add it using $NIX_PATH or -I)"
+                    )
+                    .into());
+                }
+                let first = self.list_items(list)[0];
+                let id = self.states.find_files.len();
+                self.states.find_files.push(FindFileState {
+                    list,
+                    index: 0,
+                    lookup,
+                    phase: FindFilePhase::EntrySet,
+                    current_set: ArenaId::from_shard0(0),
+                    current_prefix: String::new(),
+                });
+                self.stack.push(first);
+                self.work.push(Task::FindFileStep(id));
+            }
+            Match | Split => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let str_val = self.pop();
+                let pat_val = self.pop();
+                let pat = self.string_no_context(pat_val)?.to_owned();
+                let text = self.nix_string(str_val)?.text.clone();
+                let regex = self.compile_regex(&pat)?;
+                if b == Match {
+                    match regex.nix_match(&text) {
+                        None => self.stack.push(Value::Null),
+                        Some(groups) => {
+                            let mut items = Vec::with_capacity(groups.len());
+                            for g in groups {
+                                match g {
+                                    Some(s) => items.push(Value::String(
+                                        self.alloc_string(NixString::plain(s)),
+                                    )),
+                                    None => items.push(Value::Null),
+                                }
+                            }
+                            self.push_list(items);
+                        }
+                    }
+                } else {
+                    let parts = regex.nix_split(&text);
+                    let list_val = self.alloc_split_parts(parts);
+                    self.stack.push(list_val);
+                }
+            }
+            CompareVersions => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let v2_val = self.pop();
+                let v1_val = self.pop();
+                let v1 = self.string_no_context(v1_val)?.to_owned();
+                let v2 = self.string_no_context(v2_val)?.to_owned();
+                self.stack.push(Value::Int(compare_versions(&v1, &v2)));
+            }
+            Trace | Warn => {
+                if !self.ready(n - 2, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let ret = self.pop();
+                let msg = self.pop();
+                self.stack.push(ret);
+                let is_warn = b == Warn;
+                match msg {
+                    Value::String(sid) => {
+                        let text = &self.string_entry(sid).text;
+                        if is_warn {
+                            eprintln!("evaluation warning: {text}");
+                        } else {
+                            eprintln!("trace: {text}");
+                        }
+                    }
+                    other => {
+                        self.renders.push(RenderState::new(super::Output::Nix));
+                        self.work.push(Task::FinishTrace(is_warn));
+                        self.stack.push(other);
+                        self.work.push(Task::Render);
+                    }
+                }
+            }
+            AddErrorContext => {
+                let val = self.pop();
+                let _msg = self.pop();
+                self.stack.push(val);
+            }
+            Elem => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let target = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.elem".into());
+                };
+                if self.list_items(list).is_empty() {
+                    self.stack.push(Value::Bool(false));
+                    return Ok(());
+                }
+                let id = self.states.elems.len();
+                self.states.elems.push(ElemState {
+                    target,
+                    list,
+                    index: 0,
+                    comparing: false,
+                });
+                self.work.push(Task::ElemStep(id));
+            }
+            ConcatMap => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let f = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.concatMap".into());
+                };
+                if self.list_items(list).is_empty() {
+                    self.push_list(Vec::new());
+                    return Ok(());
+                }
+                let id = self.states.concat_maps.len();
+                self.states.concat_maps.push(ConcatMapState {
+                    f,
+                    list,
+                    index: 0,
+                    out: Vec::new(),
+                    awaiting_list: false,
+                });
+                self.work.push(Task::ConcatMapStep(id));
+            }
+            All | Any => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let pred = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.all/any".into());
+                };
+                let is_all = b == All;
+                if self.list_items(list).is_empty() {
+                    self.stack.push(Value::Bool(is_all));
+                    return Ok(());
+                }
+                let id = self.states.all_anys.len();
+                self.states.all_anys.push(AllAnyState {
+                    pred,
+                    list,
+                    index: 0,
+                    is_all,
+                    checking: false,
+                });
+                self.work.push(Task::AllAnyStep(id));
+            }
+            Partition => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let pred = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.partition".into());
+                };
+                let id = self.states.partitions.len();
+                self.states.partitions.push(PartitionState {
+                    pred,
+                    list,
+                    index: 0,
+                    right: Vec::new(),
+                    wrong: Vec::new(),
+                    checking: false,
+                });
+                self.work.push(Task::PartitionStep(id));
+            }
+            Sort => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let cmp = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.sort".into());
+                };
+                let items = self.list_items(list).to_vec();
+                if items.len() <= 1 {
+                    self.push_list(items);
+                    return Ok(());
+                }
+                let len = items.len();
+                let id = self.states.sorts.len();
+                self.states.sorts.push(SortState {
+                    cmp,
+                    items,
+                    buf: Vec::with_capacity(len),
+                    width: 1,
+                    left: 0,
+                    mid: 1.min(len),
+                    right: 2.min(len),
+                    i: 0,
+                    j: 1.min(len),
+                    awaiting_cmp: false,
+                });
+                self.work.push(Task::SortStep(id));
+            }
+            MapAttrs => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let set_val = self.pop();
+                let f = self.pop();
+                let set = set_val.set()?;
+                let entries: Vec<(Arc<str>, Value)> = self
+                    .set_attrs(set)
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                let mut out = Attrs::new();
+                for (k, v) in entries {
+                    let k_str = Value::String(self.alloc_string(NixString::plain(k.clone())));
+                    let thunk = self.thunk(ThunkExpr::Apply2(f, k_str, v));
+                    out.insert(k, thunk);
+                }
+                self.push_set(out);
+            }
+            IntersectAttrs => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let s2 = self.pop().set()?;
+                let s1 = self.pop().set()?;
+                let a1 = self.set_attrs(s1);
+                let a2 = self.set_attrs(s2);
+                let mut out = Attrs::new();
+                if a1.len() <= a2.len() {
+                    for k in a1.keys() {
+                        if let Some(&v) = a2.get(k) {
+                            out.insert(k.clone(), v);
+                        }
+                    }
+                } else {
+                    for (k, &v) in a2 {
+                        if a1.contains_key(k) {
+                            out.insert(k.clone(), v);
+                        }
+                    }
+                }
+                self.push_set(out);
+            }
+            CatAttrs => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let key_val = self.pop();
+                let key: Arc<str> = self.string_no_context(key_val)?.into();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.catAttrs".into());
+                };
+                let id = self.states.cat_attrs.len();
+                self.states.cat_attrs.push(CatAttrsState {
+                    key,
+                    list,
+                    index: 0,
+                    out: Vec::new(),
+                    awaiting_set: false,
+                });
+                self.work.push(Task::CatAttrsStep(id));
+            }
+            GroupBy => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let f = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.groupBy".into());
+                };
+                let id = self.states.group_bys.len();
+                self.states.group_bys.push(GroupByState {
+                    f,
+                    list,
+                    index: 0,
+                    groups: BTreeMap::new(),
+                    awaiting_key: false,
+                });
+                self.work.push(Task::GroupByStep(id));
+            }
+            ZipAttrsWith => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let list_val = self.pop();
+                let f = self.pop();
+                let Value::List(list) = list_val else {
+                    return Err("expected a list in builtins.zipAttrsWith".into());
+                };
+                let id = self.states.zip_attrs.len();
+                self.states.zip_attrs.push(ZipAttrsState {
+                    f,
+                    list,
+                    index: 0,
+                    grouped: BTreeMap::new(),
+                    awaiting_set: false,
+                });
+                self.work.push(Task::ZipAttrsStep(id));
+            }
+            Add | Sub | Mul | Div => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let right = self.pop();
+                let left = self.pop();
+                match (left, right) {
+                    (Value::Int(a), Value::Int(c)) => {
+                        if b == Div && c == 0 {
+                            return Err("division by zero".into());
+                        }
+                        let res = match b {
+                            Add => a.checked_add(c),
+                            Sub => a.checked_sub(c),
+                            Mul => a.checked_mul(c),
+                            Div => a.checked_div(c),
+                            _ => unreachable!(),
+                        };
+                        self.stack.push(Value::Int(res.ok_or("integer overflow")?));
+                    }
+                    (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+                        let a = match left {
+                            Value::Int(i) => i as f64,
+                            Value::Float(f) => f,
+                            _ => unreachable!(),
+                        };
+                        let c = match right {
+                            Value::Int(i) => i as f64,
+                            Value::Float(f) => f,
+                            _ => unreachable!(),
+                        };
+                        if b == Div && c == 0.0 {
+                            return Err("division by zero".into());
+                        }
+                        let res = match b {
+                            Add => a + c,
+                            Sub => a - c,
+                            Mul => a * c,
+                            Div => a / c,
+                            _ => unreachable!(),
+                        };
+                        self.stack.push(Value::Float(res));
+                    }
+                    _ => return Err("expected a number".into()),
+                }
+            }
+            LessThan => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                return self.binary(BinaryOp::Less);
+            }
+            BitAnd | BitOr | BitXor => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let right = self.pop();
+                let left = self.pop();
+                match (left, right) {
+                    (Value::Int(a), Value::Int(c)) => {
+                        let res = match b {
+                            BitAnd => a & c,
+                            BitOr => a | c,
+                            BitXor => a ^ c,
+                            _ => unreachable!(),
+                        };
+                        self.stack.push(Value::Int(res));
+                    }
+                    _ => return Err("expected an integer for bitwise operation".into()),
+                }
+            }
+            UnsafeGetAttrPos => {
+                if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let set_val = self.pop();
+                let key_val = self.pop();
+                let _ = self.string_no_context(key_val)?;
+                let _ = set_val.set()?;
+                self.stack.push(Value::Null);
+            }
             Seq => {
                 if !self.ready(n - 2, Task::Builtin(b))? {
                     return Ok(());
@@ -777,7 +1561,7 @@ impl WorkerVm<'_, '_> {
                     return Err("invalid arguments to builtins.genList".into());
                 };
                 let count = usize::try_from(count).map_err(|_| "negative list length")?;
-                if count > super::MAX_WORK {
+                if count > 16_000_000 {
                     return Err("generated list too large".into());
                 }
                 let mut items = Vec::new();
@@ -810,8 +1594,8 @@ impl WorkerVm<'_, '_> {
                     self.shared
                         .pool
                         .submit_and_wait(self, checks.clone(), BatchKind::ForceWhnf);
-                    let id = self.parallel_filters.len();
-                    self.parallel_filters.push(ParallelFilterState {
+                    let id = self.states.parallel_filters.len();
+                    self.states.parallel_filters.push(ParallelFilterState {
                         list,
                         checks,
                         index: 0,
@@ -820,8 +1604,8 @@ impl WorkerVm<'_, '_> {
                     self.work.push(Task::ParallelFilterCollect(id));
                     return Ok(());
                 }
-                let id = self.filters.len();
-                self.filters.push(FilterState {
+                let id = self.states.filters.len();
+                self.states.filters.push(FilterState {
                     pred,
                     list,
                     index: 0,
@@ -856,7 +1640,9 @@ impl WorkerVm<'_, '_> {
                 let meta = fs::metadata(&path)
                     .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
                 if !meta.is_file() {
-                    return Err(format!("file '{}' is not a regular file", path.display()));
+                    return Err(
+                        format!("file '{}' is not a regular file", path.display()).into(),
+                    );
                 }
                 let mut file = File::open(&path)
                     .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
@@ -895,8 +1681,8 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.removeAttrs".into());
                 };
-                let id = self.remove_attrs.len();
-                self.remove_attrs.push(RemoveAttrsState {
+                let id = self.states.remove_attrs.len();
+                self.states.remove_attrs.push(RemoveAttrsState {
                     set,
                     list,
                     index: 0,
@@ -941,7 +1727,8 @@ impl WorkerVm<'_, '_> {
                         ContextElement::Built { .. } | ContextElement::DrvDeep(_) => {
                             return Err(format!(
                                 "files created by builtins.toFile may not reference derivations (in '{name}')"
-                            ));
+                            )
+                            .into());
                         }
                     }
                 }
@@ -969,8 +1756,8 @@ impl WorkerVm<'_, '_> {
                 }
                 entries.reverse();
                 let existing = self.string_entry(base_str).context.clone();
-                let id = self.append_contexts.len();
-                self.append_contexts.push(AppendContextState {
+                let id = self.states.append_contexts.len();
+                self.states.append_contexts.push(AppendContextState {
                     base_str,
                     entries,
                     current_path: None,
@@ -983,8 +1770,99 @@ impl WorkerVm<'_, '_> {
             }
 
             // === Arity 3 ===
+            Substring => {
+                if !self.ready(n - 3, Task::Builtin(b))?
+                    || !self.ready(n - 2, Task::Builtin(b))?
+                    || !self.ready(n - 1, Task::Builtin(b))?
+                {
+                    return Ok(());
+                }
+                if matches!(self.stack[n - 1], Value::Set(_)) {
+                    self.work.push(Task::Builtin(b));
+                    self.work.push(Task::Coerce(CoerceMode::NO_COPY));
+                    return Ok(());
+                }
+                let str_val = self.pop();
+                let len_val = self.pop();
+                let start_val = self.pop();
+                let Value::Int(start) = start_val else {
+                    return Err("expected an integer start in builtins.substring".into());
+                };
+                let Value::Int(len) = len_val else {
+                    return Err("expected an integer length in builtins.substring".into());
+                };
+                if start < 0 {
+                    return Err("negative start position in builtins.substring".into());
+                }
+                let (text, ctx) = match str_val {
+                    Value::String(id) => {
+                        let ns = self.string_entry(id);
+                        (ns.text.to_string(), ns.context.clone())
+                    }
+                    Value::Path(id) => (
+                        self.path_entry(id).to_string_lossy().into_owned(),
+                        StringContext::default(),
+                    ),
+                    _ => return Err("expected a string in builtins.substring".into()),
+                };
+                let bytes = text.as_bytes();
+                let start_u = start as usize;
+                let slice = if start_u >= bytes.len() || len == 0 {
+                    ""
+                } else {
+                    let end_u = if len < 0 {
+                        bytes.len()
+                    } else {
+                        start_u.saturating_add(len as usize).min(bytes.len())
+                    };
+                    std::str::from_utf8(&bytes[start_u..end_u]).map_err(|_| {
+                        "builtins.substring sliced inside a multi-byte UTF-8 sequence"
+                    })?
+                };
+                self.push_nix_string(NixString::with_context(slice, ctx));
+            }
+            ReplaceStrings => {
+                if !self.ready(n - 3, Task::Builtin(b))? || !self.ready(n - 2, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let target = self.pop();
+                let to_val = self.pop();
+                let from_val = self.pop();
+                let Value::List(from_list) = from_val else {
+                    return Err("expected a list as first argument to builtins.replaceStrings".into());
+                };
+                let Value::List(to_list) = to_val else {
+                    return Err("expected a list as second argument to builtins.replaceStrings".into());
+                };
+                let from_len = self.list_items(from_list).len();
+                let to_len = self.list_items(to_list).len();
+                if from_len != to_len {
+                    return Err(
+                        "'from' and 'to' arguments to 'replaceStrings' have different lengths"
+                            .into(),
+                    );
+                }
+                let id = self.states.replace_strings.len();
+                let (phase, first_val) = if from_len > 0 {
+                    (ReplacePhase::From, self.list_items(from_list)[0])
+                } else {
+                    (ReplacePhase::Target, target)
+                };
+                self.states.replace_strings.push(ReplaceStringsState {
+                    from_list,
+                    to_list,
+                    target,
+                    phase,
+                    index: 0,
+                    from: Vec::with_capacity(from_len),
+                    to: Vec::with_capacity(to_len),
+                });
+                self.stack.push(first_val);
+                self.work.push(Task::ReplaceStringsStep(id));
+                self.work.push(Task::Coerce(CoerceMode::NO_COPY));
+            }
             Foldl => {
-                if !self.ready(n - 1, Task::Builtin(b))? || !self.ready(n - 2, Task::Builtin(b))? {
+                if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
                 let list_val = self.pop();
@@ -1028,15 +1906,15 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn filter_next(&mut self, id: usize) -> Result<()> {
-        let list = self.filters[id].list;
-        let index = self.filters[id].index;
+        let list = self.states.filters[id].list;
+        let index = self.states.filters[id].index;
         if index >= self.list_items(list).len() {
-            let kept = std::mem::take(&mut self.filters[id].kept);
+            let kept = std::mem::take(&mut self.states.filters[id].kept);
             self.push_list(kept);
             return Ok(());
         }
         let elem = self.list_items(list)[index];
-        let pred = self.filters[id].pred;
+        let pred = self.states.filters[id].pred;
         self.work.push(Task::FilterCheck(id));
         self.stack.extend([pred, elem]);
         self.work.push(Task::Call);
@@ -1048,54 +1926,58 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let keep = self.pop().boolean()?;
-        let list = self.filters[id].list;
-        let index = self.filters[id].index;
+        let list = self.states.filters[id].list;
+        let index = self.states.filters[id].index;
         if keep {
             let elem = self.list_items(list)[index];
-            self.filters[id].kept.push(elem);
+            self.states.filters[id].kept.push(elem);
         }
-        self.filters[id].index += 1;
+        self.states.filters[id].index += 1;
         self.work.push(Task::FilterNext(id));
         Ok(())
     }
 
     pub(super) fn parallel_filter_collect(&mut self, id: usize) -> Result<()> {
-        let idx = self.parallel_filters[id].index;
+        let idx = self.states.parallel_filters[id].index;
         if idx > 0 {
             if !self.ready(self.stack.len() - 1, Task::ParallelFilterCollect(id))? {
                 return Ok(());
             }
             let keep = self.pop().boolean()?;
             if keep {
-                let list = self.parallel_filters[id].list;
+                let list = self.states.parallel_filters[id].list;
                 let elem = self.list_items(list)[idx - 1];
-                self.parallel_filters[id].kept.push(elem);
+                self.states.parallel_filters[id].kept.push(elem);
             }
         }
         loop {
-            let cur = self.parallel_filters[id].index;
-            if cur >= self.parallel_filters[id].checks.len() {
-                let kept = std::mem::take(&mut self.parallel_filters[id].kept);
+            let cur = self.states.parallel_filters[id].index;
+            if cur >= self.states.parallel_filters[id].checks.len() {
+                let kept = std::mem::take(&mut self.states.parallel_filters[id].kept);
                 self.push_list(kept);
                 return Ok(());
             }
-            let check = self.parallel_filters[id].checks[cur];
-            self.parallel_filters[id].index = cur + 1;
+            let check = self.states.parallel_filters[id].checks[cur];
+            self.states.parallel_filters[id].index = cur + 1;
             // Fast path: check is already evaluated on the parallel pool.
             if let Value::Thunk(tid) = check {
                 if let Some(done) = self.shared.heap.thunks.get(tid).try_read_finished() {
                     match done {
                         Ok(val) => {
                             if val.boolean()? {
-                                let list = self.parallel_filters[id].list;
+                                let list = self.states.parallel_filters[id].list;
                                 let elem = self.list_items(list)[cur];
-                                self.parallel_filters[id].kept.push(elem);
+                                self.states.parallel_filters[id].kept.push(elem);
                             }
                             continue;
                         }
-                        Err((offset, msg)) => {
+                        Err((prog, offset, msg, catchable)) => {
+                            self.current_program = prog;
                             self.offset = offset;
-                            return Err(msg.to_string());
+                            return Err(super::EvalError {
+                                message: msg.to_string(),
+                                catchable,
+                            });
                         }
                     }
                 }
@@ -1107,15 +1989,15 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn list_to_attrs_elem(&mut self, id: usize) -> Result<()> {
-        let list = self.list_to_attrs[id].list;
-        let index = self.list_to_attrs[id].index;
+        let list = self.states.list_to_attrs[id].list;
+        let index = self.states.list_to_attrs[id].index;
         if index >= self.list_items(list).len() {
-            let attrs = std::mem::take(&mut self.list_to_attrs[id].attrs);
+            let attrs = std::mem::take(&mut self.states.list_to_attrs[id].attrs);
             self.push_set(attrs);
             return Ok(());
         }
         let elem = self.list_items(list)[index];
-        self.list_to_attrs[id].index += 1;
+        self.states.list_to_attrs[id].index += 1;
         self.stack.push(elem);
         self.work.push(Task::ListToAttrsName(id));
         Ok(())
@@ -1144,14 +2026,14 @@ impl WorkerVm<'_, '_> {
         }
         let key_val = self.pop();
         let key: Arc<str> = self.string_no_context(key_val)?.into();
-        self.list_to_attrs[id].attrs.entry(key).or_insert(value);
+        self.states.list_to_attrs[id].attrs.entry(key).or_insert(value);
         self.work.push(Task::ListToAttrsElem(id));
         Ok(())
     }
 
     pub(super) fn concat_lists_step(&mut self, id: usize) -> Result<()> {
-        let list = self.concat_lists[id].list;
-        let index = self.concat_lists[id].index;
+        let list = self.states.concat_lists[id].list;
+        let index = self.states.concat_lists[id].index;
         if index == 0 && self.list_items(list).is_empty() {
             self.push_list(Vec::new());
             return Ok(());
@@ -1164,59 +2046,59 @@ impl WorkerVm<'_, '_> {
                 return Err("expected a list element in builtins.concatLists".into());
             };
             let elems = self.list_items(sub).to_vec();
-            self.concat_lists[id].items.extend(elems);
+            self.states.concat_lists[id].items.extend(elems);
         }
-        let index = self.concat_lists[id].index;
+        let index = self.states.concat_lists[id].index;
         if index >= self.list_items(list).len() {
-            let items = std::mem::take(&mut self.concat_lists[id].items);
+            let items = std::mem::take(&mut self.states.concat_lists[id].items);
             self.push_list(items);
             return Ok(());
         }
         let next = self.list_items(list)[index];
-        self.concat_lists[id].index += 1;
+        self.states.concat_lists[id].index += 1;
         self.stack.push(next);
         self.work.push(Task::ConcatListsStep(id));
         Ok(())
     }
 
     pub(super) fn remove_attrs_step(&mut self, id: usize) -> Result<()> {
-        let list = self.remove_attrs[id].list;
-        let index = self.remove_attrs[id].index;
+        let list = self.states.remove_attrs[id].list;
+        let index = self.states.remove_attrs[id].index;
         if index > 0 {
             if !self.ready(self.stack.len() - 1, Task::RemoveAttrsStep(id))? {
                 return Ok(());
             }
             let val = self.pop();
             let key: Arc<str> = self.string_no_context(val)?.into();
-            self.remove_attrs[id].remove.push(key);
+            self.states.remove_attrs[id].remove.push(key);
         }
-        let index = self.remove_attrs[id].index;
+        let index = self.states.remove_attrs[id].index;
         if index >= self.list_items(list).len() {
-            let set = self.remove_attrs[id].set;
+            let set = self.states.remove_attrs[id].set;
             let mut attrs = self.set_attrs(set).clone();
-            for key in &self.remove_attrs[id].remove {
+            for key in &self.states.remove_attrs[id].remove {
                 attrs.remove(key);
             }
             self.push_set(attrs);
             return Ok(());
         }
         let next = self.list_items(list)[index];
-        self.remove_attrs[id].index += 1;
+        self.states.remove_attrs[id].index += 1;
         self.stack.push(next);
         self.work.push(Task::RemoveAttrsStep(id));
         Ok(())
     }
 
     fn append_context_next_entry(&mut self, id: usize) {
-        if let Some((path, val)) = self.append_contexts[id].entries.pop() {
-            self.append_contexts[id].current_path = Some(path);
-            self.append_contexts[id].sub_phase = AppendSubPhase::EntrySet;
+        if let Some((path, val)) = self.states.append_contexts[id].entries.pop() {
+            self.states.append_contexts[id].current_path = Some(path);
+            self.states.append_contexts[id].sub_phase = AppendSubPhase::EntrySet;
             self.stack.push(val);
             self.work.push(Task::AppendContextStep(id));
         } else {
-            let base = self.append_contexts[id].base_str;
+            let base = self.states.append_contexts[id].base_str;
             let text = self.string_entry(base).text.clone();
-            let ctx = std::mem::take(&mut self.append_contexts[id].context);
+            let ctx = std::mem::take(&mut self.states.append_contexts[id].context);
             self.push_nix_string(NixString::with_context(text, ctx));
         }
     }
@@ -1225,14 +2107,14 @@ impl WorkerVm<'_, '_> {
         if !self.ready(self.stack.len() - 1, Task::AppendContextStep(id))? {
             return Ok(());
         }
-        let phase = self.append_contexts[id].sub_phase;
+        let phase = self.states.append_contexts[id].sub_phase;
         let val = self.pop();
         match phase {
             AppendSubPhase::EntrySet => {
                 let set = val.set()?;
-                self.append_contexts[id].current_attrs = Some(set);
+                self.states.append_contexts[id].current_attrs = Some(set);
                 if let Some(&v) = self.set_attrs(set).get("path") {
-                    self.append_contexts[id].sub_phase = AppendSubPhase::CheckPath;
+                    self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckPath;
                     self.stack.push(v);
                     self.work.push(Task::AppendContextStep(id));
                 } else {
@@ -1241,8 +2123,8 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckPath => {
                 if val.boolean()? {
-                    let p = self.append_contexts[id].current_path.clone().unwrap();
-                    self.append_contexts[id]
+                    let p = self.states.append_contexts[id].current_path.clone().unwrap();
+                    self.states.append_contexts[id]
                         .context
                         .insert(ContextElement::Plain(p));
                 }
@@ -1250,8 +2132,8 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckAllOutputs => {
                 if val.boolean()? {
-                    let p = self.append_contexts[id].current_path.clone().unwrap();
-                    self.append_contexts[id]
+                    let p = self.states.append_contexts[id].current_path.clone().unwrap();
+                    self.states.append_contexts[id]
                         .context
                         .insert(ContextElement::DrvDeep(p));
                 }
@@ -1261,13 +2143,13 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list_id) = val else {
                     return Err("expected a list for 'outputs' in builtins.appendContext".into());
                 };
-                self.append_contexts[id].outputs_list = Some((list_id, 0));
+                self.states.append_contexts[id].outputs_list = Some((list_id, 0));
                 self.append_context_next_output(id);
             }
             AppendSubPhase::OutputItem => {
                 let out = self.string_no_context(val)?.to_string();
-                let p = self.append_contexts[id].current_path.clone().unwrap();
-                self.append_contexts[id]
+                let p = self.states.append_contexts[id].current_path.clone().unwrap();
+                self.states.append_contexts[id]
                     .context
                     .insert(ContextElement::Built {
                         drv_path: p,
@@ -1280,9 +2162,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_all_outputs(&mut self, id: usize) {
-        let set = self.append_contexts[id].current_attrs.unwrap();
+        let set = self.states.append_contexts[id].current_attrs.unwrap();
         if let Some(&v) = self.set_attrs(set).get("allOutputs") {
-            self.append_contexts[id].sub_phase = AppendSubPhase::CheckAllOutputs;
+            self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckAllOutputs;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
         } else {
@@ -1291,9 +2173,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_outputs(&mut self, id: usize) {
-        let set = self.append_contexts[id].current_attrs.unwrap();
+        let set = self.states.append_contexts[id].current_attrs.unwrap();
         if let Some(&v) = self.set_attrs(set).get("outputs") {
-            self.append_contexts[id].sub_phase = AppendSubPhase::CheckOutputsList;
+            self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckOutputsList;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
         } else {
@@ -1302,15 +2184,15 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_next_output(&mut self, id: usize) {
-        let (list_id, idx) = self.append_contexts[id].outputs_list.unwrap();
+        let (list_id, idx) = self.states.append_contexts[id].outputs_list.unwrap();
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
-            self.append_contexts[id].outputs_list = Some((list_id, idx + 1));
-            self.append_contexts[id].sub_phase = AppendSubPhase::OutputItem;
+            self.states.append_contexts[id].outputs_list = Some((list_id, idx + 1));
+            self.states.append_contexts[id].sub_phase = AppendSubPhase::OutputItem;
             self.stack.push(item);
             self.work.push(Task::AppendContextStep(id));
         } else {
-            self.append_contexts[id].outputs_list = None;
+            self.states.append_contexts[id].outputs_list = None;
             self.append_context_next_entry(id);
         }
     }

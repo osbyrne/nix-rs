@@ -391,13 +391,14 @@ impl EvalCell {
 pub(super) enum ThunkExpr {
     Suspended(Closure),
     Apply(Value, Value),
+    Apply2(Value, Value, Value),
     Select(Value, ArenaId),
 }
 
 enum ThunkPayload {
     Unevaluated(ThunkExpr),
     Evaluated(Value),
-    Failed(u32, Arc<str>),
+    Failed(u32, u32, Arc<str>, bool),
 }
 
 /// Result of attempting to claim or read an [AtomicThunk].
@@ -406,8 +407,8 @@ pub(super) enum ClaimResult {
     Claimed(ThunkExpr),
     /// Already evaluated to a WHNF value.
     Evaluated(Value),
-    /// Previously failed with `(source_offset, error_message)`.
-    Failed(u32, Arc<str>),
+    /// Previously failed with `(program_id, source_offset, error_message, catchable)`.
+    Failed(u32, u32, Arc<str>, bool),
     /// Currently being evaluated by another worker (`owner` worker ID).
     InProgress(u16),
 }
@@ -467,7 +468,9 @@ impl AtomicThunk {
 
     /// Fast lock-free check for already-finished thunks.
     #[inline]
-    pub(super) fn try_read_finished(&self) -> Option<std::result::Result<Value, (u32, Arc<str>)>> {
+    pub(super) fn try_read_finished(
+        &self,
+    ) -> Option<std::result::Result<Value, (u32, u32, Arc<str>, bool)>> {
         let st = unpack_state(self.state_owner.load(Ordering::Acquire));
         match st {
             // SAFETY: `Acquire` load observed `STATE_EVALUATED`, synchronizing
@@ -479,7 +482,9 @@ impl AtomicThunk {
             // SAFETY: `Acquire` load observed `STATE_FAILED`, synchronizing
             // with `finish_err`'s `AcqRel` swap; `payload` is now immutable.
             STATE_FAILED => match unsafe { &*self.payload.get() } {
-                ThunkPayload::Failed(offset, msg) => Some(Err((*offset, msg.clone()))),
+                ThunkPayload::Failed(prog, offset, msg, catchable) => {
+                    Some(Err((*prog, *offset, msg.clone(), *catchable)))
+                }
                 _ => unreachable!(),
             },
             _ => None,
@@ -504,8 +509,8 @@ impl AtomicThunk {
                     // SAFETY: `Acquire` load observed `STATE_FAILED`;
                     // `payload` was finalized by `finish_err` and is immutable.
                     return match unsafe { &*self.payload.get() } {
-                        ThunkPayload::Failed(offset, msg) => {
-                            ClaimResult::Failed(*offset, msg.clone())
+                        ThunkPayload::Failed(prog, offset, msg, catchable) => {
+                            ClaimResult::Failed(*prog, *offset, msg.clone(), *catchable)
                         }
                         _ => unreachable!(),
                     };
@@ -586,12 +591,18 @@ impl AtomicThunk {
 
     /// Publish a failure result. Returns `true` if waiters were parked (`STATE_AWAITED`).
     #[inline]
-    pub(super) fn finish_err(&self, offset: u32, message: Arc<str>) -> bool {
+    pub(super) fn finish_err(
+        &self,
+        program: u32,
+        offset: u32,
+        message: Arc<str>,
+        catchable: bool,
+    ) -> bool {
         // SAFETY: Only the single owner that won `try_claim` calls `finish_err`,
         // while the thunk is in `Pending`/`Awaited` and no other thread may read
         // `payload`; the subsequent `AcqRel` swap publishes the write.
         unsafe {
-            *self.payload.get() = ThunkPayload::Failed(offset, message);
+            *self.payload.get() = ThunkPayload::Failed(program, offset, message, catchable);
         }
         let prev = self.state_owner.swap(
             pack_state_owner(STATE_FAILED, NO_WORKER),

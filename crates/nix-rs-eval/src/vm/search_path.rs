@@ -1,0 +1,229 @@
+//! `NIX_PATH`, `-I` search path parsing, flake registry resolution, and
+//! `<searchPath>` / `builtins.findFile` lookup.
+
+use super::context::clean_path;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// One search-path entry (`prefix=path` or bare `path` with empty `prefix`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPathEntry {
+    pub prefix: String,
+    pub path: String,
+}
+
+impl SearchPathEntry {
+    /// Parse a single `-I` / `--include` argument (`prefix=path` or `path`).
+    pub fn parse_include(arg: &str) -> Self {
+        match arg.split_once('=') {
+            Some((prefix, path)) => Self {
+                prefix: prefix.to_owned(),
+                path: path.to_owned(),
+            },
+            None => Self {
+                prefix: String::new(),
+                path: arg.to_owned(),
+            },
+        }
+    }
+}
+
+/// Parse a colon-separated `NIX_PATH` environment variable into [SearchPathEntry]s,
+/// preserving URI schemes such as `flake:nixpkgs`, `path:/nix/store/...`, or
+/// `https://...` without splitting on the scheme's colon.
+pub fn parse_nix_path(raw: &str) -> Vec<SearchPathEntry> {
+    let mut entries = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let start = i;
+        // Scan optional prefix before '=' or ':'
+        let mut saw_eq = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b':' => {
+                    // Check if the token immediately preceding ':' (since start or '=')
+                    // is a URI scheme like `flake:`, `path:`, `http:`, `https:`, `file:`,
+                    // `channel:`, `tarball:`.
+                    let seg_start = if saw_eq {
+                        raw[start..i].rfind('=').map_or(start, |p| start + p + 1)
+                    } else {
+                        start
+                    };
+                    let maybe_scheme = &raw[seg_start..i];
+                    if is_uri_scheme(maybe_scheme) && i + 1 < bytes.len() {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                b'=' => {
+                    saw_eq = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let item = &raw[start..i];
+        if !item.is_empty() {
+            entries.push(SearchPathEntry::parse_include(item));
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+        }
+    }
+
+    entries
+}
+
+fn is_uri_scheme(s: &str) -> bool {
+    matches!(
+        s,
+        "flake"
+            | "path"
+            | "file"
+            | "http"
+            | "https"
+            | "channel"
+            | "tarball"
+            | "git"
+            | "github"
+            | "gitlab"
+            | "sourcehut"
+            | "git+http"
+            | "git+https"
+            | "git+file"
+            | "git+ssh"
+    )
+}
+
+/// Resolve a `flake:<id>` entry via user/system flake registries (`registry.json`)
+/// when it points to a local store or filesystem path.
+fn resolve_flake_registry_path(flake_id: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        candidates.push(PathBuf::from(xdg).join("nix/registry.json"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".config/nix/registry.json"));
+    }
+    candidates.push(PathBuf::from("/etc/nix/registry.json"));
+    candidates.push(PathBuf::from("/etc/nix/flake-registry.json"));
+
+    for reg_path in candidates {
+        let Ok(content) = fs::read_to_string(&reg_path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        let Some(flakes) = json.get("flakes").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for entry in flakes {
+            let from_id = entry
+                .get("from")
+                .and_then(|f| f.get("id"))
+                .and_then(|v| v.as_str());
+            if from_id != Some(flake_id) {
+                continue;
+            }
+            if let Some(to) = entry.get("to") {
+                if to.get("type").and_then(|v| v.as_str()) == Some("path") {
+                    if let Some(p) = to.get("path").and_then(|v| v.as_str()) {
+                        return Some(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve one search-path entry's base path string to a local directory/file path.
+pub(super) fn resolve_entry_base(raw_path: &str, base_dir: &Path) -> Option<PathBuf> {
+    if let Some(rest) = raw_path.strip_prefix("flake:") {
+        let (flake_id, subpath) = match rest.split_once('/') {
+            Some((id, sub)) => (id, Some(sub)),
+            None => (rest, None),
+        };
+        let mut p = resolve_flake_registry_path(flake_id)?;
+        if let Some(sub) = subpath {
+            p = p.join(sub);
+        }
+        return Some(clean_path(&p));
+    }
+    if let Some(rest) = raw_path.strip_prefix("path:") {
+        let bare = rest.split_once('?').map_or(rest, |(p, _)| p);
+        let p = Path::new(bare);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        };
+        return Some(clean_path(&full));
+    }
+    if let Some(rest) = raw_path.strip_prefix("file://") {
+        let bare = rest.split_once('?').map_or(rest, |(p, _)| p);
+        return Some(clean_path(Path::new(bare)));
+    }
+    let p = Path::new(raw_path);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    };
+    Some(clean_path(&full))
+}
+
+/// Find `lookup` in `entries`, matching Nix's `<searchPath>` and `builtins.findFile`.
+pub(super) fn find_file(
+    entries: &[SearchPathEntry],
+    base_dir: &Path,
+    lookup: &str,
+) -> Result<PathBuf, String> {
+    let lookup_clean = lookup.trim_start_matches('/');
+    for entry in entries {
+        let suffix: Option<&str> = if entry.prefix.is_empty() {
+            Some(lookup_clean)
+        } else if lookup_clean == entry.prefix {
+            Some("")
+        } else if let Some(rest) = lookup_clean.strip_prefix(&entry.prefix) {
+            rest.strip_prefix('/')
+        } else {
+            None
+        };
+
+        let Some(rel) = suffix else {
+            continue;
+        };
+        let Some(base) = resolve_entry_base(&entry.path, base_dir) else {
+            continue;
+        };
+        let candidate = if rel.is_empty() {
+            base
+        } else {
+            clean_path(&base.join(rel))
+        };
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "file '{lookup}' was not found in the Nix search path (add it using $NIX_PATH or -I)"
+    ))
+}
+
+/// Host Nix system triple (e.g. `x86_64-linux`, `aarch64-darwin`).
+pub fn host_system() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        ("x86_64", "freebsd") => "x86_64-freebsd",
+        ("riscv64", "linux") => "riscv64-linux",
+        ("arm", "linux") => "armv7l-linux",
+        _ => "x86_64-linux",
+    }
+}

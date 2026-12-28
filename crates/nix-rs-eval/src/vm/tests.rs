@@ -1,7 +1,7 @@
 use super::*;
 use crate::{compile, parse};
 
-fn eval(source: &str, output: Output) -> Result<String> {
+fn eval(source: &str, output: Output) -> std::result::Result<String, String> {
     evaluate(&compile(&parse(source).unwrap()), output)
 }
 
@@ -453,7 +453,7 @@ fn derivations_and_string_contexts_match_upstream_bit_for_bit() {
     }
 }
 
-fn eval_threads(source: &str, output: Output, threads: usize) -> Result<String> {
+fn eval_threads(source: &str, output: Output, threads: usize) -> std::result::Result<String, String> {
     let program = compile(&parse(source).unwrap());
     evaluate_with_options(&program, EvalOptions { output, threads })
 }
@@ -522,11 +522,13 @@ fn atomic_thunk_state_machine_transitions() {
     let t3 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
     assert!(matches!(t3.try_claim(0), ClaimResult::Claimed(_)));
     assert_eq!(t3.mark_awaited(), Ok(0));
-    assert!(t3.finish_err(17, "boom".into()));
+    assert!(t3.finish_err(0, 17, "boom".into(), false));
     match t3.try_read_finished() {
-        Some(Err((off, msg))) => {
+        Some(Err((prog, off, msg, catchable))) => {
+            assert_eq!(prog, 0);
             assert_eq!(off, 17);
             assert_eq!(msg.as_ref(), "boom");
+            assert!(!catchable);
         }
         _ => panic!("expected Failed state"),
     }
@@ -897,4 +899,197 @@ fn parallel_evaluation_achieves_multicore_speedup() {
         speedup > 1.35,
         "expected measurable multi-core speedup > 1.35x on {cores} cores, got {speedup:.2}x (single={single_dur:?}, parallel={parallel_dur:?})"
     );
+}
+
+#[test]
+fn nixpkgs_lib_builtins_tail_semantics() {
+    for (src, expected) in [
+        // Regex match & split
+        (
+            r#"[ (builtins.match "ab" "ab") (builtins.match "ab" "abc") (builtins.match "(a)(b)?" "a") (builtins.match "([0-9]+)\\.([0-9]+)" "12.34") (builtins.match "a.*b" "a\nb") (builtins.match "[[:digit:]]+" "42") (builtins.match "[\\]" "\\") (builtins.match "[]a]" "]") ]"#,
+            r#"[[],null,["a",null],["12","34"],[],[],[],[]]"#,
+        ),
+        (
+            r#"[ (builtins.split "([a-z])" "1a2b3") (builtins.split "a" "aaa") (builtins.split "(a)|(b)" "ab") (builtins.split "^" "ab") (builtins.split "" "ab") (builtins.split "$" "ab") ]"#,
+            r#"[["1",["a"],"2",["b"],"3"],["",[],"",[],"",[],""],["",["a",null],"",[null,"b"],""],["",[],"ab"],["",[],"a",[],"b",[],""],["ab",[],""]]"#,
+        ),
+        // replaceStrings, stringLength, substring
+        (
+            r#"[ (builtins.replaceStrings ["a" "ab"] ["X" "Y"] "aab") (builtins.replaceStrings [""] ["-"] "abc") (builtins.replaceStrings [""] ["-"] "") (builtins.replaceStrings ["o" ""] ["O" "."] "foo") ]"#,
+            r#"["XXb","-a-b-c-","-",".fOO."]"#,
+        ),
+        (
+            r#"[ (builtins.stringLength "abcdef") (builtins.substring 0 3 "abcdef") (builtins.substring 2 100 "abcdef") (builtins.substring 10 5 "abcdef") (builtins.substring 2 (-1) "abcdef") (builtins.substring 0 0 "abcdef") ]"#,
+            r#"[6,"abc","cdef","","cdef",""]"#,
+        ),
+        // Context preservation
+        (
+            r#"let f = builtins.toFile "x" "hello"; in [ (builtins.hasContext (builtins.substring 0 5 f)) (builtins.hasContext (builtins.replaceStrings ["h"] ["H"] f)) (builtins.hasContext (builtins.replaceStrings ["a"] [f] "abc")) (builtins.hasContext (builtins.replaceStrings ["z"] [f] "abc")) (builtins.hasContext (builtins.head (builtins.match "(.*)" f))) (builtins.hasContext (builtins.head (builtins.split "e" f))) ]"#,
+            r#"[true,true,true,false,false,false]"#,
+        ),
+        // Versions & drv names
+        (
+            r#"[ (builtins.compareVersions "1.0" "1.0") (builtins.compareVersions "1.0" "2.0") (builtins.compareVersions "2.0" "1.0") (builtins.compareVersions "1.0pre1" "1.0") (builtins.compareVersions "1.0" "1.0pre1") (builtins.compareVersions "1.0.0" "1.0a") (builtins.compareVersions "1.01" "1.1") (builtins.compareVersions "1.2.3" "1.10.0") ]"#,
+            r#"[0,-1,1,-1,1,1,0,-1]"#,
+        ),
+        (
+            r#"[ (builtins.splitVersion "1.2.3-pre1") (builtins.splitVersion "1.0a2.3") (builtins.splitVersion "") (builtins.splitVersion "1..2--3") ]"#,
+            r#"[["1","2","3","pre","1"],["1","0","a","2","3"],[],["1","2","3"]]"#,
+        ),
+        (
+            r#"[ (builtins.parseDrvName "nix-0.12pre12876") (builtins.parseDrvName "foo-bar-1.2.3") (builtins.parseDrvName "foo") (builtins.parseDrvName "foo-") (builtins.parseDrvName "-1.0") (builtins.parseDrvName "foo--1") ]"#,
+            r#"[{"name":"nix","version":"0.12pre12876"},{"name":"foo-bar","version":"1.2.3"},{"name":"foo","version":""},{"name":"foo-","version":""},{"name":"","version":"1.0"},{"name":"foo","version":"-1"}]"#,
+        ),
+        // tryEval & error handling
+        (
+            r#"let boom = throw "x"; in [ (builtins.tryEval 42) (builtins.tryEval boom) (builtins.tryEval boom) (builtins.tryEval (assert false; 1)) (builtins.tryEval (builtins.addErrorContext "ctx" (throw "y"))) ]"#,
+            r#"[{"success":true,"value":42},{"success":false,"value":false},{"success":false,"value":false},{"success":false,"value":false},{"success":false,"value":false}]"#,
+        ),
+        // Lists, attrsets, functions, genericClosure
+        (
+            r#"[ (builtins.elem 2 [ 1 2 (throw "lazy") ]) (builtins.elem 9 [ 1 2 3 ]) (builtins.all (x: x > 0) [ 1 0 (throw "lazy") ]) (builtins.any (x: x > 0) [ 0 1 (throw "lazy") ]) (builtins.concatMap (x: [ x (x * 2) ]) [ 1 2 3 ]) ]"#,
+            r#"[true,false,false,true,[1,2,2,4,3,6]]"#,
+        ),
+        (
+            r#"{ part = builtins.partition (x: x > 2) [ 1 2 3 4 ]; grp = builtins.groupBy (x: if x > 2 then "big" else "small") [ 1 2 3 4 ]; cat = builtins.catAttrs "a" [ { a = 1; } { b = 2; } { a = 3; } ]; inter = builtins.intersectAttrs { a = throw "lazy"; b = 1; } { b = 20; c = 30; }; zip = builtins.zipAttrsWith (n: vs: { inherit n vs; }) [ { a = 1; b = 2; } { a = 3; c = 4; } ]; }"#,
+            r#"{"cat":[1,3],"grp":{"big":[3,4],"small":[1,2]},"inter":{"b":20},"part":{"right":[3,4],"wrong":[1,2]},"zip":{"a":{"n":"a","vs":[1,3]},"b":{"n":"b","vs":[2]},"c":{"n":"c","vs":[4]}}}"#,
+        ),
+        (
+            r#"builtins.sort (a: b: a.k < b.k) [ { k = 2; v = 1; } { k = 1; v = 2; } { k = 2; v = 3; } { k = 1; v = 4; } ]"#,
+            r#"[{"k":1,"v":2},{"k":1,"v":4},{"k":2,"v":1},{"k":2,"v":3}]"#,
+        ),
+        (
+            r#"builtins.genericClosure { startSet = [ { key = "a"; } { key = "b"; } ]; operator = x: if x.key == "a" then [ { key = "c"; } { key = "d"; } ] else if x.key == "b" then [ { key = "d"; } { key = "e"; } ] else []; }"#,
+            r#"[{"key":"a"},{"key":"b"},{"key":"c"},{"key":"d"},{"key":"e"}]"#,
+        ),
+        (
+            r#"{ f1 = builtins.functionArgs (x: x); f2 = builtins.functionArgs ({ a, b ? 1, ... }: a); f3 = builtins.functionArgs builtins.add; isFn = [ (builtins.isFunction (x: x)) (builtins.isFunction { __functor = s: x: x; }) (builtins.isFunction builtins.add) ]; }"#,
+            r#"{"f1":{},"f2":{"a":false,"b":true},"f3":{},"isFn":[true,false,true]}"#,
+        ),
+        // Arithmetic, bitwise, ceil/floor, list comparison, dirOf/baseNameOf
+        (
+            r#"[ (builtins.add 1 2) (builtins.sub 5 2) (builtins.mul 3 4) (builtins.div 9 2) (builtins.bitAnd 6 3) (builtins.bitOr 6 3) (builtins.bitXor 6 3) (builtins.ceil 1.1) (builtins.ceil (-1.1)) (builtins.floor 1.9) (builtins.floor (-1.1)) ]"#,
+            r#"[3,3,12,4,2,7,5,2,-1,1,-2]"#,
+        ),
+        (
+            r#"[ ([1 2] < [1 3]) ([1 2] < [1 2 0]) ([1 2] <= [1 2]) (builtins.lessThan [1 (throw "lazy")] [2 (throw "lazy")]) (dirOf "/a/b/") (dirOf "/a/b/c") (dirOf "/") (dirOf "foo") (baseNameOf "/a/b/") ]"#,
+            r#"[true,true,true,true,"/a/b","/a/b","/",".","b"]"#,
+        ),
+        // fromTOML (both builtins.fromTOML and top-level global fromTOML)
+        (
+            r#"fromTOML ''
+              # comment
+              a = 1_000
+              hex = 0x10
+              oct = 0o10
+              bin = 0b10
+              fl = 1.5
+              b = [ true, "hi\nworld", 'a\b' ]
+              ml = """
+              line1
+              line2"""
+              inl = { x = 1, y.z = 2 }
+              [sec.sub]
+              k = "v"
+              [[arr]]
+              n = 1
+              [[arr]]
+              n = 2
+            ''"#,
+            r#"{"a":1000,"arr":[{"n":1},{"n":2}],"b":[true,"hi\nworld","a\\b"],"bin":2,"fl":1.5,"hex":16,"inl":{"x":1,"y":{"z":2}},"ml":"line1\nline2","oct":8,"sec":{"sub":{"k":"v"}}}"#,
+        ),
+        // convertHash
+        (
+            r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base16"; }"#,
+            r#""e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855""#,
+        ),
+    ] {
+        assert_eq!(eval(src, Output::Json).unwrap(), expected, "failed on: {src}");
+    }
+
+    // tryEval must NOT catch abort or type errors
+    assert!(eval(r#"builtins.tryEval (abort "fatal")"#, Output::Json).is_err());
+    assert!(eval(r#"builtins.tryEval (1 + "a")"#, Output::Json).is_err());
+    assert!(eval(r#"builtins.match "(?:a)" "a""#, Output::Json).is_err());
+    assert!(eval(r#"builtins.match "a\\sb" "a b""#, Output::Json).is_err());
+    assert!(eval(r#"builtins.functionArgs { __functor = s: x: x; }"#, Output::Json).is_err());
+}
+
+#[test]
+fn file_import_scoped_import_and_nix_path_lookup() {
+    let dir = std::env::temp_dir().join(format!("nix-rs-import-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("pkg");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    std::fs::write(sub.join("helper.nix"), "x: x * 2\n").unwrap();
+    std::fs::write(
+        sub.join("default.nix"),
+        "let h = import ./helper.nix; in { val = h 21; hasPos = __curPos != null && __curPos.line == 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("scoped.nix"), "{ a = injected; b = import ./scoped_child.nix; }\n")
+        .unwrap();
+    std::fs::write(dir.join("scoped_child.nix"), "injected + 1\n").unwrap();
+
+    // Parse NIX_PATH with URI schemes intact
+    let parsed = parse_nix_path("nixpkgs=flake:nixpkgs:/nix/var/nix/profiles/channels:foo=/tmp");
+    assert_eq!(
+        parsed,
+        vec![
+            SearchPathEntry {
+                prefix: "nixpkgs".into(),
+                path: "flake:nixpkgs".into(),
+            },
+            SearchPathEntry {
+                prefix: "".into(),
+                path: "/nix/var/nix/profiles/channels".into(),
+            },
+            SearchPathEntry {
+                prefix: "foo".into(),
+                path: "/tmp".into(),
+            },
+        ]
+    );
+
+    // Pure mode rejects <searchPath> and omits currentSystem
+    let pure_prog = compile(&parse("<mylib>").unwrap());
+    assert!(evaluate_with_config(&pure_prog, &EvalConfig::default().with_output(Output::Json))
+        .is_err());
+    let pure_sys = compile(&parse("builtins ? currentSystem").unwrap());
+    assert_eq!(
+        evaluate_with_config(&pure_sys, &EvalConfig::default().with_output(Output::Json)).unwrap(),
+        "false"
+    );
+
+    // Impure mode with NIX_PATH resolves <mylib>, imports directory default.nix, relative imports, scopedImport
+    let cfg = EvalConfig::default()
+        .with_output(Output::Json)
+        .with_impure(true)
+        .with_nix_path(vec![SearchPathEntry {
+            prefix: "mylib".into(),
+            path: dir.to_string_lossy().into_owned(),
+        }]);
+
+    let expr = r#"
+      let
+        pkg = import <mylib/pkg>;
+        sc = scopedImport { injected = 41; } <mylib/scoped.nix>;
+      in {
+        inherit pkg sc;
+        hasSys = builtins ? currentSystem;
+        pathLen = builtins.length builtins.nixPath;
+      }
+    "#;
+    let got = evaluate_with_config(&compile(&parse(expr).unwrap()), &cfg).unwrap();
+    assert_eq!(
+        got,
+        r#"{"hasSys":true,"pathLen":1,"pkg":{"hasPos":true,"val":42},"sc":{"a":41,"b":42}}"#
+    );
+
+    // evaluate_file directly on a directory resolves default.nix
+    let file_out = evaluate_file(&sub, &cfg).unwrap();
+    assert_eq!(file_out, r#"{"hasPos":true,"val":42}"#);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

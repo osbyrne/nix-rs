@@ -71,13 +71,17 @@ Supported builtins include `attrNames`, `attrValues`, `listToAttrs`, `hasAttr`,
 `toJSON`, `fromJSON`, `hashString`, `hashFile`, `readFile`, `readDir`,
 `pathExists`, `baseNameOf`, `dirOf`, `placeholder`, `derivationStrict`,
 `derivation`, `toFile`, `getContext`, `hasContext`, `unsafeDiscardStringContext`,
-`appendContext`, `seq`, `throw`, `abort`, `typeOf`, `isNull`, `isBool`, `isInt`,
-`isFloat`, `isString`, `isPath`, `isList`, `isAttrs`, `isFunction`, and
-`storeDir`.
+`appendContext`, `seq`, `deepSeq`, `parallel`, `throw`, `abort`, `typeOf`,
+`isNull`, `isBool`, `isInt`, `isFloat`, `isString`, `isPath`, `isList`,
+`isAttrs`, `isFunction`, and `storeDir`.
 
 Plain and JSON output include a final newline. Raw strings are emitted
-unchanged. See [ADR 0012](ADRs/0012-lazy-stack-vm.md) and
-[ADR 0013](ADRs/0013-builtins-string-contexts-and-derivations.md).
+unchanged. Large attribute sets, derivation lists, `builtins.parallel`, and
+`builtins.deepSeq` evaluate across a lazy work-stealing thread pool (set
+`NIX_RS_EVAL_THREADS=1` to force single-threaded evaluation). See
+[ADR 0012](ADRs/0012-lazy-stack-vm.md),
+[ADR 0013](ADRs/0013-builtins-string-contexts-and-derivations.md), and
+[ADR 0014](ADRs/0014-parallel-thunk-evaluation.md).
 
 Pure `eval --expr` runs in `Native` mode by default. Set `NIX_RS_SHADOW=eval`
 (without `eval` in `NIX_RS_NATIVE`) to compare native stdout and exit status

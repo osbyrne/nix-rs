@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Parallel thunk evaluation in `nix-rs-eval` using sharded lock-free segmented arenas, atomic thunk state transitions (`Unevaluated -> Pending -> Awaited -> Evaluated/Failed`), cross-thread cycle detection, a lazy range-bisecting work-stealing thread pool, `builtins.parallel`, `builtins.deepSeq`, `EvalOptions` / `evaluate_with_options`, and automatic parallel evaluation of large attribute sets, derivation lists, `listToAttrs`, and `filter` (configurable via `NIX_RS_EVAL_THREADS`). See [ADR 0014](docs/ADRs/0014-parallel-thunk-evaluation.md).
 - Core Nix `builtins` suite (`attrNames`, `listToAttrs`, `map`, `genList`, `foldl'`, `filter`, `toJSON`, `fromJSON`, `hashString`, `hashFile`, `readFile`, `readDir`, `pathExists`, `placeholder`, `derivationStrict`, `derivation`, `toFile`, `getContext`, `hasContext`, `unsafeDiscardStringContext`, `appendContext`, and type/path/attr helpers), string contexts, path values, and bit-for-bit native derivation instantiation in `nix-rs-eval`. See [ADR 0013](docs/ADRs/0013-builtins-string-contexts-and-derivations.md).
 - Pure-Rust streaming MD5 and SHA-1 digests, `Hash::parse_nix` (SRI, `algo:digest`, hex, Nix32, base64), and `placeholder` in `nix-rs-core`.
 - A heap-backed Nix VM with lazy, memoized thunks and cycle detection. See [ADR 0012](docs/ADRs/0012-lazy-stack-vm.md).

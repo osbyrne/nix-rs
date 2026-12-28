@@ -2,6 +2,8 @@
 //! metadata types, closure traversal, signed cache queries, verified NAR
 //! imports, and content-addressed chunk store (FastCDC + BLAKE3 Merkle trees).
 
+#![forbid(unsafe_code)]
+
 pub mod cas;
 pub mod db;
 pub mod narinfo;

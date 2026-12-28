@@ -466,7 +466,9 @@ fn run_unsandboxed(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Put child in its own process group so timeout kills all descendants.
-    // SAFETY: setpgid(0, 0) is async-signal-safe.
+    // SAFETY: `pre_exec` runs in the forked child before `exec`; the closure
+    // calls only `libc::setpgid(0, 0)`, which is POSIX async-signal-safe and
+    // performs no heap allocation or lock acquisition.
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);
@@ -481,7 +483,7 @@ fn run_unsandboxed(
             String::from_utf8_lossy(&req.drv.builder)
         ),
     })?;
-    let pid = child.id() as libc::pid_t;
+    let pid = child.id();
 
     // Drain stdout and stderr in background threads with shared log buffer.
     let shared_log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -548,10 +550,7 @@ fn run_unsandboxed(
 
     let status = loop {
         if req.cancel.load(Ordering::Relaxed) {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
-            }
+            kill_process_tree(pid);
             let _ = child.wait();
             if let Some(t) = t_out {
                 let _ = t.join();
@@ -565,10 +564,7 @@ fn run_unsandboxed(
         }
         if let Some(limit) = req.timeout {
             if start.elapsed() >= limit {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
+                kill_process_tree(pid);
                 let _ = child.wait();
                 if let Some(t) = t_out {
                     let _ = t.join();
@@ -597,10 +593,7 @@ fn run_unsandboxed(
                 .unwrap_or_else(|e| e.into_inner())
                 .elapsed();
             if idle >= silent_limit {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
+                kill_process_tree(pid);
                 let _ = child.wait();
                 if let Some(t) = t_out {
                     let _ = t.join();
@@ -659,6 +652,17 @@ fn run_unsandboxed(
         duration: start.elapsed(),
         _temp_guard: temp,
     })
+}
+
+/// Send `SIGKILL` to the builder's process group and process via safe `rustix` wrappers.
+fn kill_process_tree(raw_pid: u32) {
+    if let Some(pid) = i32::try_from(raw_pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
 }
 
 /// Write standard Nix `/etc/{passwd,group,hosts}` into `chroot_etc`.

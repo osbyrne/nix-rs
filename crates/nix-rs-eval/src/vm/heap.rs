@@ -133,6 +133,10 @@ impl<T> Shard<T> {
         let index = self.len.load(Ordering::Relaxed);
         let (bucket, offset) = bucket_location(index);
         let base = self.ensure_bucket(bucket);
+        // SAFETY: `offset < bucket_cap(bucket)` by `bucket_location`, `base` points
+        // to an allocated bucket of that capacity, and single-writer ownership of
+        // this shard guarantees exclusive write access to the uninitialized slot
+        // before `self.len` is published with `Ordering::Release`.
         unsafe {
             (*base.add(offset)).get().write(MaybeUninit::new(value));
         }
@@ -148,6 +152,10 @@ impl<T> Shard<T> {
             let idx = start + i;
             let (bucket, offset) = bucket_location(idx);
             let base = self.ensure_bucket(bucket);
+            // SAFETY: `offset < bucket_cap(bucket)` by `bucket_location`, `base`
+            // points to an allocated bucket of that capacity, and single-writer
+            // ownership of this shard guarantees exclusive access to each
+            // uninitialized slot prior to the `Ordering::Release` store of `len`.
             unsafe {
                 (*base.add(offset)).get().write(MaybeUninit::new(make()));
             }
@@ -162,6 +170,10 @@ impl<T> Shard<T> {
         let (bucket, offset) = bucket_location(index);
         let base = self.buckets[bucket].load(Ordering::Acquire);
         debug_assert!(!base.is_null(), "arena index {index} out of bounds");
+        // SAFETY: `index` came from a previously returned `ArenaId` whose
+        // publication synchronized-with `push`/`push_n`, and `buckets[bucket]`
+        // was loaded with `Ordering::Acquire`, so `base.add(offset)` is in-bounds,
+        // fully initialized, and never relocated for the lifetime of `self`.
         unsafe { (*(*base.add(offset)).get()).assume_init_ref() }
     }
 }
@@ -178,8 +190,13 @@ impl<T> Drop for Shard<T> {
             let start = if b == 0 { 0 } else { BASE_CAP << (b - 1) };
             let init_count = len.saturating_sub(start).min(cap);
             let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, cap);
+            // SAFETY: `ptr` was allocated in `ensure_bucket` via
+            // `Box::into_raw(vec.into_boxed_slice())` with length `cap`, and
+            // `&mut self` guarantees exclusive ownership during `Drop`.
             let boxed = unsafe { Box::from_raw(slice_ptr) };
             for slot in &boxed[..init_count] {
+                // SAFETY: Indices `0..init_count` in bucket `b` were initialized
+                // by `push`/`push_n` and are dropped exactly once here.
                 unsafe {
                     (*slot.get()).assume_init_drop();
                 }
@@ -218,6 +235,43 @@ impl<T> ShardedArena<T> {
         ArenaId::new(shard, index)
     }
 
+    /// Allocate one slot on `shard`, passing its reserved `ArenaId` to `make` so
+    /// self-referential structures (e.g. `builtins.builtins`) can be built without
+    /// post-publication mutation. `make` must not allocate from this arena's `shard`.
+    #[inline]
+    pub(super) fn push_cyclic(&self, shard: usize, make: impl FnOnce(ArenaId) -> T) -> ArenaId {
+        let index = self.shards[shard].len.load(Ordering::Relaxed);
+        let id = ArenaId::new(shard, index);
+        let value = make(id);
+        let actual = self.shards[shard].push(value);
+        assert_eq!(actual, index, "push_cyclic callback re-entered same shard");
+        id
+    }
+
+    /// Reserve `count` consecutive slots on `shard`, passing their `ArenaId`s to
+    /// `make` so mutually-referential structures (e.g. multi-output derivations)
+    /// can be initialized safely. `make` must not allocate from this arena's `shard`.
+    pub(super) fn push_n_cyclic(
+        &self,
+        shard: usize,
+        count: usize,
+        make: impl FnOnce(&[ArenaId]) -> Vec<T>,
+    ) -> Vec<ArenaId> {
+        let start = self.shards[shard].len.load(Ordering::Relaxed);
+        let ids: Vec<ArenaId> = (0..count).map(|i| ArenaId::new(shard, start + i)).collect();
+        let values = make(&ids);
+        assert_eq!(values.len(), count);
+        for (i, value) in values.into_iter().enumerate() {
+            let actual = self.shards[shard].push(value);
+            assert_eq!(
+                actual,
+                start + i,
+                "push_n_cyclic callback re-entered same shard"
+            );
+        }
+        ids
+    }
+
     #[inline]
     pub(super) fn get(&self, id: ArenaId) -> &T {
         self.shards[id.shard()].get(id.index())
@@ -228,12 +282,17 @@ impl<T> ShardedArena<T> {
 ///
 /// Safety invariant: an attribute set is only mutated via `as_mut_unshared`
 /// by its owning worker while it is still private on that worker's stack
-/// (during `NewSet`/`Insert`/`InsertDynamic`/`Overrides` or
-/// `finish_derivation_wrapper`), before its `ArenaId` is ever published to
-/// any other thread. After publication, it is read-only across all threads.
+/// (during `NewSet`/`Insert`/`InsertDynamic`/`Overrides`), before its
+/// `ArenaId` is ever published to any other thread. After publication, it is
+/// read-only across all threads.
 pub(super) struct SetSlot(UnsafeCell<Attrs>);
 
+// SAFETY: `Attrs` (`BTreeMap<Arc<str>, Value>`) is `Send + Sync`, and all
+// mutation occurs exclusively on the creating worker before publication;
+// post-publication access is strictly shared read-only.
 unsafe impl Send for SetSlot {}
+// SAFETY: See `Send` justification above; concurrent threads only ever obtain
+// `&Attrs` via `as_ref` after the owning worker finishes constructing the set.
 unsafe impl Sync for SetSlot {}
 
 impl SetSlot {
@@ -244,12 +303,21 @@ impl SetSlot {
 
     #[inline]
     pub(super) fn as_ref(&self) -> &Attrs {
+        // SAFETY: Any shared reference to `SetSlot` outside the active
+        // construction sequence is read-only; no concurrent `&mut Attrs` exists.
         unsafe { &*self.0.get() }
     }
 
+    /// Return a mutable reference to an attribute set still private to its creator.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive logical ownership of this `SetSlot` (still
+    /// private on the creating worker's stack, never published to another
+    /// thread) and must not hold any overlapping `&Attrs` reference.
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub(super) unsafe fn as_mut_unshared(&self) -> &mut Attrs {
+        // SAFETY: Caller guarantees exclusive access and no aliasing borrows.
         unsafe { &mut *self.0.get() }
     }
 }
@@ -402,10 +470,14 @@ impl AtomicThunk {
     pub(super) fn try_read_finished(&self) -> Option<std::result::Result<Value, (u32, Arc<str>)>> {
         let st = unpack_state(self.state_owner.load(Ordering::Acquire));
         match st {
+            // SAFETY: `Acquire` load observed `STATE_EVALUATED`, synchronizing
+            // with `finish_ok`'s `AcqRel` swap; `payload` is now immutable.
             STATE_EVALUATED => match unsafe { &*self.payload.get() } {
                 ThunkPayload::Evaluated(v) => Some(Ok(*v)),
                 _ => unreachable!(),
             },
+            // SAFETY: `Acquire` load observed `STATE_FAILED`, synchronizing
+            // with `finish_err`'s `AcqRel` swap; `payload` is now immutable.
             STATE_FAILED => match unsafe { &*self.payload.get() } {
                 ThunkPayload::Failed(offset, msg) => Some(Err((*offset, msg.clone()))),
                 _ => unreachable!(),
@@ -421,12 +493,16 @@ impl AtomicThunk {
         loop {
             match unpack_state(cur) {
                 STATE_EVALUATED => {
+                    // SAFETY: `Acquire` load observed `STATE_EVALUATED`;
+                    // `payload` was finalized by `finish_ok` and is immutable.
                     return match unsafe { &*self.payload.get() } {
                         ThunkPayload::Evaluated(v) => ClaimResult::Evaluated(*v),
                         _ => unreachable!(),
                     };
                 }
                 STATE_FAILED => {
+                    // SAFETY: `Acquire` load observed `STATE_FAILED`;
+                    // `payload` was finalized by `finish_err` and is immutable.
                     return match unsafe { &*self.payload.get() } {
                         ThunkPayload::Failed(offset, msg) => {
                             ClaimResult::Failed(*offset, msg.clone())
@@ -443,6 +519,10 @@ impl AtomicThunk {
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
+                            // SAFETY: This worker won the unique CAS from
+                            // `STATE_UNEVALUATED -> STATE_PENDING`, so it has
+                            // exclusive access to `payload` until `finish_ok`
+                            // or `finish_err` transitions to a terminal state.
                             let expr = match unsafe { &*self.payload.get() } {
                                 ThunkPayload::Unevaluated(e) => *e,
                                 _ => unreachable!(),
@@ -491,6 +571,9 @@ impl AtomicThunk {
     /// Publish a successful result. Returns `true` if waiters were parked (`STATE_AWAITED`).
     #[inline]
     pub(super) fn finish_ok(&self, value: Value) -> bool {
+        // SAFETY: Only the single owner that won `try_claim` calls `finish_ok`,
+        // while the thunk is in `Pending`/`Awaited` and no other thread may read
+        // `payload`; the subsequent `AcqRel` swap publishes the write.
         unsafe {
             *self.payload.get() = ThunkPayload::Evaluated(value);
         }
@@ -504,6 +587,9 @@ impl AtomicThunk {
     /// Publish a failure result. Returns `true` if waiters were parked (`STATE_AWAITED`).
     #[inline]
     pub(super) fn finish_err(&self, offset: u32, message: Arc<str>) -> bool {
+        // SAFETY: Only the single owner that won `try_claim` calls `finish_err`,
+        // while the thunk is in `Pending`/`Awaited` and no other thread may read
+        // `payload`; the subsequent `AcqRel` swap publishes the write.
         unsafe {
             *self.payload.get() = ThunkPayload::Failed(offset, message);
         }

@@ -28,29 +28,11 @@ impl Drop for Fixture {
 // and as root. The socket below also catches recursive NARs on other Unix OSes.
 #[cfg(target_os = "linux")]
 fn watch(dir: &Path) -> io::Result<fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
-    let path = CString::new(dir.as_os_str().as_bytes())?;
-    // SAFETY: inotify_init1 takes only flags and returns a fresh descriptor.
-    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful call above transferred sole ownership to us.
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    // SAFETY: the descriptor and NUL-terminated path live through the call.
-    let result = unsafe {
-        libc::inotify_add_watch(
-            file.as_raw_fd(),
-            path.as_ptr(),
-            libc::IN_OPEN | libc::IN_ACCESS,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
+    let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+    inotify::add_watch(&fd, dir, WatchFlags::OPEN | WatchFlags::ACCESS)?;
+    Ok(fs::File::from(fd))
 }
 
 #[test]

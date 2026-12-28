@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod build;
 mod derivation;
 mod eval;

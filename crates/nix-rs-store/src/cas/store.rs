@@ -1407,13 +1407,7 @@ fn reflink_file(source: &Path, path: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn reflink_file(source: &Path, path: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    let src = CString::new(source.as_os_str().as_bytes())?;
-    let dst = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: both C strings are NUL-terminated and live through the call.
-    if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    let input = File::open(source)?;
+    rustix::fs::fclonefileat(&input, CWD, path, rustix::fs::CloneFlags::empty())
+        .map_err(io::Error::from)
 }

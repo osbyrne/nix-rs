@@ -43,9 +43,23 @@ fn buffered(input: File, meta: &NarInfo, store: &Path) -> io::Result<std::path::
     Ok(root)
 }
 
+#[cfg(target_os = "linux")]
+fn peak_kib() -> i64 {
+    let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let val = rest.split_whitespace().next().expect("VmHWM value");
+            return val.parse().expect("parse VmHWM KiB");
+        }
+    }
+    panic!("VmHWM not found in /proc/self/status");
+}
+
+#[cfg(not(target_os = "linux"))]
 fn peak_kib() -> i64 {
     let mut usage = std::mem::MaybeUninit::uninit();
-    // SAFETY: getrusage initializes the struct on success.
+    // SAFETY: `usage` is a properly aligned writable `libc::rusage` buffer and
+    // is read only after `getrusage(RUSAGE_SELF, ...)` succeeds (returns 0).
     let rss = unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
         usage.assume_init().ru_maxrss

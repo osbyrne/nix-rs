@@ -3,6 +3,7 @@
 mod build;
 mod derivation;
 mod eval;
+mod flake;
 mod metadata;
 mod native;
 mod path_info;

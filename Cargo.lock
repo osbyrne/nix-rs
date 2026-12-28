@@ -575,6 +575,7 @@ dependencies = [
  "nix-rs-store",
  "rnix",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

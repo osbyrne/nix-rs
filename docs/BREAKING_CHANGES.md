@@ -8,6 +8,31 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Opt-in native `.drv` build scheduler and Linux namespace sandbox
+
+Previously `nix-rs build` always ran through bootstrap Nix, even when `build`
+was listed in `NIX_RS_NATIVE` or `NIX_RS_SHADOW`. Those environment variables
+now select the native parallel derivation DAG scheduler and Linux namespace
+sandbox in `nix-rs-build` for explicit `.drv` targets (`DRV`, `DRV^out`,
+`DRV^*`).
+
+Default dispatch for the `build` subsystem remains `Passthrough`, and flake
+installables (`nixpkgs#hello`, `.#pkg`), `--expr`, and `--file` builds stay in
+`Passthrough` even when `NIX_RS_NATIVE=build` is set. Native local builds
+support `--store local?root=DIR`, `-j`/`--max-jobs`, `--cores`,
+`-k`/`--keep-going`, `--timeout`/`--max-build-time`, `--max-silent-time`,
+`--no-link`, `-o`/`--out-link`, `--print-out-paths`, `--json`,
+`-L`/`--print-build-logs`, `--rebuild`, `--no-sandbox`, `--keep-failed`, and
+`--sandbox-path`. Remote stores, `builtin:*` builders, dynamic outputs
+(`xp-dyn-drv`), and floating CA outputs return a local error in native mode.
+
+Remove `build` from `NIX_RS_NATIVE` and `NIX_RS_SHADOW` to retain full
+bootstrap `nix build` behavior. In `nix-rs-build`, `STATUS` changed from
+`"passthrough"` to `"native-scheduler-sandbox"`.
+
+See the [compatibility matrix](COMPAT_MATRIX.md#local-derivation-builds) and
+[ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md).
+
 ### Native pure `eval --expr` by default and expanded `Hash` / `HashAlgorithm` enums
 
 Previously `eval --expr` defaulted to `Passthrough` (requiring `NIX_RS_NATIVE=eval`

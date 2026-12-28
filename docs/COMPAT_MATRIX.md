@@ -9,6 +9,7 @@
 | `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
 | `eval --expr` (pure) | Native | Pure `--expr` evaluations in plain, `--json`, or `--raw` output with core builtins, string contexts, and derivation instantiation. File/flake installables, `--impure`, and `search` remain Passthrough. |
+| `build` (`.drv` targets) | Passthrough | Opt in with `NIX_RS_NATIVE=build` or `NIX_RS_SHADOW=build` for pure local `.drv` builds via the parallel DAG scheduler and Linux namespace sandbox. Flake installables, `--expr`, and `--file` remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
@@ -88,3 +89,28 @@ Pure `eval --expr` runs in `Native` mode by default. Set `NIX_RS_SHADOW=eval`
 against bootstrap Nix, including derivations. Native mode reports unsupported
 operations locally without retrying bootstrap Nix. File installables, flake
 installables, `--impure` evaluations, and `search` remain passthrough.
+
+## Local derivation builds
+
+Run pure `.drv` builds natively inside isolated Linux namespaces (`CLONE_NEWUSER`,
+`CLONE_NEWNS`, `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWUTS`, `CLONE_NEWIPC`)
+using a local chroot store root:
+
+```sh
+NIX_RS_NATIVE=build nix-rs build --store local?root=/tmp/nix-rs-store --print-out-paths /nix/store/...-pkg.drv^out
+```
+
+Supported flags include `--store local?root=DIR`, `-j`/`--max-jobs`, `--cores`,
+`-k`/`--keep-going`, `--timeout`/`--max-build-time`, `--max-silent-time`,
+`--no-link`, `-o`/`--out-link`, `--print-out-paths`, `--json`,
+`-L`/`--print-build-logs`, `--rebuild`, `--no-sandbox`, `--keep-failed`, and
+`--sandbox-path TARGET=SOURCE`.
+
+Built outputs are canonicalized (`0o444`/`0o555`, mtime `1`), verified for NAR
+SHA-256, fixed-output digests, and reference policies (`allowedReferences` /
+`disallowedReferences`), published atomically via `renameat2(RENAME_NOREPLACE)`,
+and registered in the local store's SQLite database (`db.sqlite`). Host
+`/nix/store` inputs and their transitive runtime closures are automatically
+resolved and bind-mounted read-only inside the sandbox. Flake installables,
+`--expr`, and `--file` builds remain passthrough. See
+[ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md).

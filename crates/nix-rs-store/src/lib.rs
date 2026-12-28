@@ -1,12 +1,19 @@
 //! Local Nix store SQLite reader (WAL-friendly, read-only), store path
-//! metadata types, closure traversal, signed cache queries and verified NAR imports.
+//! metadata types, closure traversal, signed cache queries, verified NAR
+//! imports, and content-addressed chunk store (FastCDC + BLAKE3 Merkle trees).
 
+pub mod cas;
 pub mod db;
 pub mod narinfo;
 pub mod path_info;
 pub mod substituter;
 pub mod unpack;
 
+pub use cas::{
+    blake3_hash, Blake3Digest, Blake3Hasher, ChunkCompression, ChunkRef, ChunkSource, ChunkStore,
+    ChunkStoreConfig, ChunkingConfig, DeltaSyncReport, DirEntry, DirEntryKind, DirectoryNode,
+    FileManifest, FileRef, IngestReport, Normalization, StorageStats, StoreObjectRoot,
+};
 pub use db::{
     LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR,
 };

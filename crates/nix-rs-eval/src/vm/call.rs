@@ -168,15 +168,13 @@ pub(super) fn build_globals(heap: &SharedHeap) -> Attrs {
         };
         globals.insert(global.into(), Value::Builtin(builtin));
     }
-    let set_id = heap.sets.push(0, SetSlot::new(Attrs::new()));
-    let set = Value::Set(set_id);
-    builtins.insert("builtins".into(), set);
-    globals.insert("builtins".into(), set);
-    // SAFETY: `SharedHeap` is still being constructed exclusively on the main
-    // thread before any worker threads exist.
-    unsafe {
-        *heap.sets.get(set_id).as_mut_unshared() = builtins;
-    }
+    let set_id = heap.sets.push_cyclic(0, |set_id| {
+        let set = Value::Set(set_id);
+        builtins.insert("builtins".into(), set);
+        globals.insert("builtins".into(), set);
+        SetSlot::new(builtins)
+    });
+    debug_assert_eq!(globals.get("builtins"), Some(&Value::Set(set_id)));
     globals
 }
 

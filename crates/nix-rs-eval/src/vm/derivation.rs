@@ -4,7 +4,7 @@
 use super::{
     call::Builtin,
     context::{ContextElement, NixString, StringContext},
-    heap::{ArenaId, ThunkExpr},
+    heap::{ArenaId, SetSlot, ThunkExpr},
     Attrs, CoerceMode, Result, Task, Value, WorkerVm,
 };
 use nix_rs_core::{
@@ -697,37 +697,39 @@ impl WorkerVm<'_, '_> {
         let drv_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, drv_path_key));
         let type_str = self.alloc_string(NixString::plain("derivation"));
 
-        let mut set_ids = Vec::with_capacity(outputs.len());
-        for _ in &outputs {
-            set_ids.push(self.alloc_set(Attrs::new()));
-        }
-        let all_values: Vec<Value> = set_ids.iter().map(|&sid| Value::Set(sid)).collect();
-        let all_list = Value::List(self.alloc_list(all_values));
+        let set_ids = self.shared.heap.sets.push_n_cyclic(
+            self.worker_id,
+            outputs.len(),
+            |set_ids| {
+                let all_values: Vec<Value> = set_ids.iter().map(|&sid| Value::Set(sid)).collect();
+                let all_list = Value::List(self.alloc_list(all_values));
 
-        let mut common = self.set_attrs(drv_attrs).clone();
-        // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
-        let mut seen = BTreeSet::new();
-        for (out_name, &sid) in outputs.iter().zip(&set_ids) {
-            if seen.insert(out_name.as_str()) {
-                common.insert(out_name.clone().into(), Value::Set(sid));
-            }
-        }
-        common.insert("all".into(), all_list);
-        common.insert("drvAttrs".into(), Value::Set(drv_attrs));
+                let mut common = self.set_attrs(drv_attrs).clone();
+                // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
+                let mut seen = BTreeSet::new();
+                for (out_name, &sid) in outputs.iter().zip(set_ids) {
+                    if seen.insert(out_name.as_str()) {
+                        common.insert(out_name.clone().into(), Value::Set(sid));
+                    }
+                }
+                common.insert("all".into(), all_list);
+                common.insert("drvAttrs".into(), Value::Set(drv_attrs));
 
-        for (out_name, &sid) in outputs.iter().zip(&set_ids) {
-            let mut set = common.clone();
-            let out_key = self.alloc_string(NixString::plain(out_name.as_str()));
-            let out_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, out_key));
-            set.insert("outPath".into(), out_path_thunk);
-            set.insert("drvPath".into(), drv_path_thunk);
-            set.insert("type".into(), Value::String(type_str));
-            set.insert("outputName".into(), Value::String(out_key));
-            // SAFETY: None of `set_ids` have been published to any other thread yet.
-            unsafe {
-                *self.set_attrs_mut_unshared(sid) = set;
-            }
-        }
+                outputs
+                    .iter()
+                    .map(|out_name| {
+                        let mut set = common.clone();
+                        let out_key = self.alloc_string(NixString::plain(out_name.as_str()));
+                        let out_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, out_key));
+                        set.insert("outPath".into(), out_path_thunk);
+                        set.insert("drvPath".into(), drv_path_thunk);
+                        set.insert("type".into(), Value::String(type_str));
+                        set.insert("outputName".into(), Value::String(out_key));
+                        SetSlot::new(set)
+                    })
+                    .collect()
+            },
+        );
         self.stack.push(Value::Set(set_ids[0]));
         Ok(())
     }

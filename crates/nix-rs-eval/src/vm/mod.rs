@@ -3,12 +3,18 @@
 //! (<= 16 bytes), thunks transition atomically across threads
 //! (`Unevaluated -> Pending -> Awaited -> Evaluated/Failed`), and even cyclic
 //! environments have flat destruction with no tracing GC.
+#[forbid(unsafe_code)]
 mod call;
+#[forbid(unsafe_code)]
 mod context;
+#[forbid(unsafe_code)]
 mod derivation;
 mod heap;
+#[forbid(unsafe_code)]
 mod ops;
+#[forbid(unsafe_code)]
 mod output;
+#[forbid(unsafe_code)]
 mod pool;
 
 use crate::bytecode::{Capture, Number, Op, Program, Symbol};
@@ -406,9 +412,16 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     /// Mutate a set under construction on its owning worker prior to publication.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `id` was allocated by `self.worker_id`,
+    /// is still private on this worker's stack (never published to another
+    /// thread or captured by any concurrent reader), and has no active shared
+    /// `&Attrs` borrow.
     #[inline]
     unsafe fn set_attrs_mut_unshared(&self, id: ArenaId) -> &mut Attrs {
         debug_assert_eq!(id.shard(), self.worker_id);
+        // SAFETY: Caller upholds the unshared single-owner invariant for `id`.
         unsafe { self.shared.heap.sets.get(id).as_mut_unshared() }
     }
 
@@ -1186,4 +1199,5 @@ impl From<Number> for Value {
 }
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests;

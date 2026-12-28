@@ -91,7 +91,10 @@ impl WorkerVm<'_, '_> {
             Value::Path(id) => {
                 if mode.copy_to_store {
                     let resolved = self.resolve_source_path(self.path_entry(id))?;
-                    let ns = path_to_store_string(&resolved)?;
+                    let (ns, is_git) = match self.flake_root_to_store_string(&resolved)? {
+                        Some(pair) => pair,
+                        None => (path_to_store_string(&resolved)?, false),
+                    };
                     if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
                         self.shared
                             .heap
@@ -100,6 +103,14 @@ impl WorkerVm<'_, '_> {
                             .unwrap()
                             .entry(sp.clone())
                             .or_insert(resolved);
+                        if is_git {
+                            self.shared
+                                .heap
+                                .git_filtered_paths
+                                .write()
+                                .unwrap()
+                                .insert(sp.clone());
+                        }
                     }
                     self.push_nix_string(ns);
                 } else {
@@ -276,7 +287,17 @@ impl WorkerVm<'_, '_> {
                         state.text.push_str(&display);
                     }
                 } else if json {
-                    let ns = path_to_store_string(self.path_entry(i))?;
+                    let resolved = self.path_entry(i).clone();
+                    let ns = path_to_store_string(&resolved)?;
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                        self.shared
+                            .heap
+                            .copied_paths
+                            .write()
+                            .unwrap()
+                            .entry(sp.clone())
+                            .or_insert(resolved);
+                    }
                     let state = self.renders.last_mut().unwrap();
                     quote(&mut state.text, &ns.text, true);
                     state.context.extend_from(&ns.context);

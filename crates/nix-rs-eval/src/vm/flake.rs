@@ -2,7 +2,7 @@
 //! The private source primitive is only passed to the driver, never installed
 //! in the environment of an imported module.
 use super::{context::ContextElement, *};
-use nix_rs_core::StorePath;
+use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_fetcher::flake::{parse_url, store_path, Source};
 use serde_json::{json, Value as Json};
 use std::io;
@@ -11,7 +11,7 @@ pub(super) struct Sources {
     pub request: Json,
     offline: bool,
     trees: RwLock<Vec<Arc<Source>>>,
-    mounts: RwLock<HashMap<PathBuf, PathBuf>>,
+    mounts: RwLock<HashMap<PathBuf, (PathBuf, bool)>>,
 }
 
 /// Apply a Nix function `request: outputs: ...` to a flake's outputs.
@@ -51,15 +51,15 @@ pub fn evaluate_flake_with_artifacts(
 }
 
 impl Sources {
-    pub(super) fn mounted_store_paths(&self) -> Vec<(StorePath, PathBuf)> {
+    pub(super) fn mounted_store_paths(&self) -> Vec<(StorePath, PathBuf, bool)> {
         self.mounts
             .read()
             .unwrap()
             .iter()
-            .filter_map(|(store, root)| {
+            .filter_map(|(store, (root, is_git))| {
                 StorePath::parse(store.to_str()?)
                     .ok()
-                    .map(|sp| (sp, root.clone()))
+                    .map(|sp| (sp, root.clone(), *is_git))
             })
             .collect()
     }
@@ -69,7 +69,7 @@ impl Sources {
             self.mounts
                 .write()
                 .unwrap()
-                .insert(store.as_str().into(), tree.root.clone());
+                .insert(store.as_str().into(), (tree.root.clone(), tree.is_git()));
             return Ok(store);
         }
         let hash = tree.hash().map_err(|e| e.to_string())?;
@@ -77,7 +77,7 @@ impl Sources {
         self.mounts
             .write()
             .unwrap()
-            .insert(store.as_str().into(), tree.root.clone());
+            .insert(store.as_str().into(), (tree.root.clone(), tree.is_git()));
         Ok(store)
     }
 
@@ -86,12 +86,49 @@ impl Sources {
             .read()
             .unwrap()
             .iter()
-            .find_map(|(store, root)| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
+            .find_map(|(store, (root, _))| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
             .unwrap_or_else(|| path.to_owned())
     }
 }
 
 impl WorkerVm<'_, '_> {
+    /// If `resolved` is the root of a mounted flake source tree, coerce it
+    /// using the logical store-path basename (`<hash>-source`) and the tree's
+    /// (potentially Git-filtered) NAR hash so `src = ./.` matches upstream Nix
+    /// bit-for-bit.
+    pub(super) fn flake_root_to_store_string(
+        &self,
+        resolved: &Path,
+    ) -> Result<Option<(NixString, bool)>> {
+        let Some(sources) = &self.shared.flakes else {
+            return Ok(None);
+        };
+        let tree = sources
+            .trees
+            .read()
+            .unwrap()
+            .iter()
+            .find(|tree| tree.root == resolved)
+            .cloned();
+        let Some(tree) = tree else {
+            return Ok(None);
+        };
+        let mounted = sources.mount(&tree)?;
+        let hash = tree.hash().map_err(|e| e.to_string())?;
+        let sp = make_fixed_output_path(
+            DEFAULT_STORE_DIR,
+            mounted.base_name(),
+            FileIngestionMethod::Recursive,
+            &hash,
+        )
+        .map_err(|e| format!("invalid store path name '{}': {e}", mounted.base_name()))?;
+        let ns = NixString::with_context(
+            sp.as_str().to_owned(),
+            StringContext::from_single(ContextElement::Plain(sp)),
+        );
+        Ok(Some((ns, tree.is_git())))
+    }
+
     // Preserve the distinction between displaying a path in its source
     // and interpolating it (which copies the selected subtree).
     pub(super) fn logical_path(&self, path: &Path) -> Result<PathBuf> {
@@ -339,6 +376,75 @@ mod tests {
             out.artifacts.text_files.get(&note_sp).map(Vec::as_slice),
             Some(b"hello artifact".as_slice())
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn flake_dot_path_uses_logical_source_name_and_tracks_git_filter() {
+        let root = std::env::temp_dir().join(format!(
+            "nix-rs-flake-dot-git-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("hello.txt"), "hi\n").unwrap();
+        fs::write(root.join("untracked.txt"), "ignored\n").unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+              outputs = { self }: {
+                packages.x86_64-linux.default = derivation {
+                  name = "dot-test";
+                  system = "x86_64-linux";
+                  builder = "/bin/sh";
+                  src = ./.;
+                };
+              };
+            }"#,
+        )
+        .unwrap();
+
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["add", "flake.nix", "hello.txt"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let source = Source::local(root.clone(), String::new(), true, json!({})).unwrap();
+        let expected_hash = source.hash().unwrap();
+        let mounted = store_path(&expected_hash).unwrap();
+        let expected_dot = make_fixed_output_path(
+            DEFAULT_STORE_DIR,
+            mounted.base_name(),
+            FileIngestionMethod::Recursive,
+            &expected_hash,
+        )
+        .unwrap();
+
+        let out = evaluate_flake_with_artifacts(
+            source,
+            &EvalConfig::default().with_output(Output::Raw),
+            true,
+            json!({"readLock": false, "noUpdate": false}),
+            "request: outputs: outputs.packages.x86_64-linux.default.drvPath",
+        )
+        .unwrap();
+        let drv_path = StorePath::parse(&out.rendered).unwrap();
+        let drv = out.artifacts.derivations.get(&drv_path).unwrap();
+        let src_sp = StorePath::parse(
+            std::str::from_utf8(drv.env.get(b"src".as_slice()).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(src_sp, expected_dot);
+        assert!(out.artifacts.git_filtered_paths.contains(&src_sp));
+        assert_eq!(out.artifacts.copied_paths.get(&src_sp), Some(&root));
         let _ = fs::remove_dir_all(root);
     }
 

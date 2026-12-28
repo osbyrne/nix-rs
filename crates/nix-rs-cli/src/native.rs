@@ -8,6 +8,7 @@ use std::path::Path;
 use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
 
 pub enum Command {
+    Build,
     Eval(Result<Box<super::eval::Expression>, String>),
     HashFile,
     HashPath,
@@ -30,6 +31,9 @@ impl Command {
         let group = super::command_index(args)?;
         if args[group] == "eval" {
             return super::eval::identify(&args[group + 1..], mode);
+        }
+        if args[group] == "build" {
+            return super::build::identify(&args[group + 1..], mode);
         }
         if args[group].to_str()? == "path-info" {
             return Some(Self::PathInfo);
@@ -55,6 +59,9 @@ impl Command {
         terminal: bool,
         shadow_stdin: Option<std::process::ChildStdin>,
     ) -> Result<(), String> {
+        if matches!(self, Self::Build) {
+            return super::build::run(args, out);
+        }
         if let Self::Eval(expr) = self {
             return expr?.run(out);
         }
@@ -101,7 +108,9 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
-                        Self::Eval(_) | Self::FlakeMetadata | Self::PathInfo => unreachable!(),
+                        Self::Build | Self::Eval(_) | Self::FlakeMetadata | Self::PathInfo => {
+                            unreachable!()
+                        }
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",
                         Self::HashPath => "hash path [--algo sha256|sha512] [--mode nar|flat] [--format sri|base16|nix32|base64] paths...",
                         Self::DerivationShow => "derivation show [-r|--recursive] [--pretty|--no-pretty] [--stdin] paths...",

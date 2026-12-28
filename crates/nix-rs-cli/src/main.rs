@@ -1,3 +1,4 @@
+mod build;
 mod derivation;
 mod eval;
 mod metadata;

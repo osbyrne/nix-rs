@@ -22,6 +22,16 @@ pub struct Source {
 
 impl Source {
     pub fn local(root: PathBuf, dir: String, git: bool, metadata: Value) -> io::Result<Self> {
+        let mut metadata = metadata;
+        if !metadata.is_object() {
+            return Err(Error::other("invalid flake source metadata"));
+        }
+        if git {
+            metadata["submodules"] = json!(false);
+        }
+        if let Some(t) = metadata["lastModified"].as_u64() {
+            metadata["lastModifiedDate"] = json!(modified_date(t)?);
+        }
         let root = root.canonicalize()?;
         let tree = LazyTree::new(&root)?;
         tree.subpath(&dir)?;
@@ -78,6 +88,29 @@ impl Source {
         }
         Ok(())
     }
+}
+
+// Nix formats Unix timestamps as UTC YYYYMMDDhhmmss. Use the Gregorian
+// 400-year cycle with March as month zero so leap days end the year.
+fn modified_date(timestamp: u64) -> io::Result<String> {
+    if timestamp > 253402300799 {
+        return Err(Error::other("flake lastModified outside calendar range"));
+    }
+    let days = timestamp / 86400 + 719468;
+    let era = days / 146097;
+    let day = days % 146097;
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let ordinal = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * ordinal + 2) / 153;
+    let d = ordinal - (153 * march_month + 2) / 5 + 1;
+    let m = (march_month + 2) % 12 + 1;
+    let y = year + era * 400 + u64::from(m <= 2);
+    Ok(format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}{:02}",
+        timestamp / 3600 % 24,
+        timestamp / 60 % 60,
+        timestamp % 60
+    ))
 }
 
 pub fn store_path(hash: &Hash) -> io::Result<StorePath> {
@@ -204,6 +237,15 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     let kind = required(attrs, "type")?;
     let dir = attrs["dir"].as_str().unwrap_or_default();
     let open = |path: PathBuf, mut metadata: Value| {
+        if !metadata.is_object() {
+            return Err(Error::other("invalid cached flake metadata"));
+        }
+        if kind == "git" {
+            if attrs["submodules"] == true {
+                return Err(Error::other("Git submodules are unsupported"));
+            }
+            metadata["submodules"] = json!(false);
+        }
         for key in ["rev", "revCount", "lastModified"] {
             if let Some(v) = attrs.get(key) {
                 metadata[key] = v.clone();
@@ -243,6 +285,14 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
             )))
         }
     };
+    let local = url.starts_with("file://") || url.starts_with('/');
+    if !local
+        && !["https://", "http://", "git://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme))
+    {
+        return Err(Error::other("unsupported Git transport"));
+    }
     let hash = attrs["narHash"]
         .as_str()
         .map(|s| Hash::parse_nix(None, s).map_err(Error::other))
@@ -266,7 +316,7 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     if pinned && dest.is_dir() {
         return cached();
     }
-    if offline && !url.starts_with("file://") && !url.starts_with('/') {
+    if offline && !local {
         return Err(Error::other(format!(
             "flake input unavailable offline: {url}"
         )));
@@ -297,7 +347,16 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
             .args(["--no-same-owner", "--strip-components=1", "-xzf"])
             .arg(&archive))?;
         fs::remove_file(archive)?;
-        json!({})
+        // GitHub timestamps the archive entries with the commit time.
+        let entry = fs::read_dir(&tree)?
+            .next()
+            .ok_or_else(|| Error::other("empty GitHub archive"))??;
+        let modified = entry
+            .metadata()?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(Error::other)?;
+        json!({"lastModified":modified.as_secs()})
     } else {
         checkout(&url, rev.or(attrs["ref"].as_str()).unwrap_or("HEAD"), &tree)?
     };
@@ -317,4 +376,12 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
         Err(_) if dest.is_dir() => open(dest.join("tree"), metadata),
         Err(e) => Err(e),
     }
+}
+
+#[test]
+fn utc_dates() {
+    assert_eq!(modified_date(0).unwrap(), "19700101000000");
+    assert_eq!(modified_date(951782400).unwrap(), "20000229000000");
+    assert_eq!(modified_date(253402300799).unwrap(), "99991231235959");
+    assert!(modified_date(u64::MAX).is_err());
 }

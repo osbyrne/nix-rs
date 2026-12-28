@@ -12,7 +12,7 @@ let
         inherit inputs outputs sourceInfo outPath;
         _type = "flake";
       };
-    in if isFlake then result else sourceInfo // { inherit outPath; };
+    in if isFlake then result else sourceInfo // { inherit sourceInfo outPath; };
 
   locked = src:
     let
@@ -45,8 +45,8 @@ let
       follow = path: builtins.foldl' (flake: name: flake.inputs.${name}) result
         (builtins.filter builtins.isString (builtins.split "/" path));
       inputs = builtins.mapAttrs (name: spec:
-        if request.noUpdate then throw ("missing lock for flake input " + name)
-        else if spec ? follows then follow spec.follows
+        if spec ? follows then follow spec.follows
+        else if request.noUpdate then throw ("missing lock for flake input " + name)
         else let
           isFlake = spec.flake or true;
           child = load {

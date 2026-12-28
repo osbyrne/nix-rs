@@ -23,7 +23,7 @@ pub fn evaluate_flake(
     projection: &str,
 ) -> std::result::Result<String, String> {
     let source = format!(
-        "fetch: request: ({projection}) request (({}) fetch request)",
+        "let project = ({projection}); in fetch: request: project request (({}) fetch request)",
         include_str!("flake.nix")
     );
     let ast = crate::parse(&source).map_err(|e| e.to_string())?;

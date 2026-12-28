@@ -389,6 +389,7 @@ impl EvalCell {
 /// Unevaluated thunk body.
 #[derive(Clone, Copy)]
 pub(super) enum ThunkExpr {
+    SourceHash(usize, bool),
     Suspended(Closure),
     Apply(Value, Value),
     Apply2(Value, Value, Value),

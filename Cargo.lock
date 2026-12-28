@@ -590,6 +590,7 @@ name = "nix-rs-eval"
 version = "0.0.19"
 dependencies = [
  "nix-rs-core",
+ "nix-rs-fetcher",
  "regex-automata",
  "serde_json",
 ]

@@ -1,0 +1,209 @@
+//! Evaluate the flake fixed point using ordinary VM functions and thunks.
+//! The private source primitive is only passed to the driver, never installed
+//! in the environment of an imported module.
+use super::{context::ContextElement, *};
+use nix_rs_fetcher::flake::{fetch, parse_url, store_path, Source};
+use serde_json::{json, Value as Json};
+use std::io;
+
+pub(super) struct Sources {
+    pub request: Json,
+    offline: bool,
+    trees: RwLock<Vec<Arc<Source>>>,
+    mounts: RwLock<HashMap<PathBuf, PathBuf>>,
+}
+
+/// Apply a Nix function `request: outputs: ...` to a flake's outputs.
+/// Request data is passed as values so names and URLs never become Nix code.
+pub fn evaluate_flake(
+    root: Source,
+    config: &EvalConfig,
+    offline: bool,
+    request: Json,
+    projection: &str,
+) -> std::result::Result<String, String> {
+    let source = format!(
+        "fetch: request: ({projection}) request (({}) fetch request)",
+        include_str!("flake.nix")
+    );
+    let ast = crate::parse(&source).map_err(|e| e.to_string())?;
+    let sources = Sources {
+        request,
+        offline,
+        trees: RwLock::new(vec![Arc::new(root)]),
+        mounts: RwLock::default(),
+    };
+    run_program(&crate::compile(&ast), config, Some(sources))
+}
+
+impl WorkerVm<'_, '_> {
+    pub(super) fn source_hash(&mut self, id: usize, path: bool) -> Result<()> {
+        let sources = self.shared.flakes.as_ref().unwrap();
+        let tree = sources.trees.read().unwrap()[id].clone();
+        let hash = tree.hash().map_err(|e| e.to_string())?;
+        if path {
+            let store = store_path(&hash).map_err(|e| e.to_string())?;
+            sources
+                .mounts
+                .write()
+                .unwrap()
+                .insert(store.as_str().into(), tree.root.clone());
+            self.push_nix_string(NixString::with_context(
+                store.as_str().to_owned(),
+                StringContext::from_single(ContextElement::Plain(store)),
+            ));
+        } else {
+            self.push_string(hash.to_sri());
+        }
+        Ok(())
+    }
+
+    pub(super) fn flake_source(&mut self, request: &str) -> Result<()> {
+        let req: Json = serde_json::from_str(request).map_err(|e| e.to_string())?;
+        let sources = self.shared.flakes.as_ref().unwrap();
+        let (id, source) = if req["root"] == true {
+            (0, sources.trees.read().unwrap()[0].clone())
+        } else {
+            let parent = req["parent"].as_u64().ok_or("missing flake parent")? as usize;
+            let base = sources
+                .trees
+                .read()
+                .unwrap()
+                .get(parent)
+                .cloned()
+                .ok_or("invalid flake parent")?;
+            let attrs = if let Some(url) = req["url"].as_str() {
+                parse_url(url).map_err(|e| e.to_string())?
+            } else {
+                req["locked"].clone()
+            };
+            let tree = fetch(&attrs, &base.root.join(&base.dir), sources.offline)
+                .map_err(|e| format!("cannot fetch flake input: {e}"))?;
+            let mut trees = sources.trees.write().unwrap();
+            let id = trees.len();
+            let source = Arc::new(tree);
+            trees.push(source.clone());
+            (id, source)
+        };
+        let mut info = source.metadata.clone();
+        if let Some(rev) = info["rev"].as_str() {
+            info["shortRev"] = json!(rev.chars().take(7).collect::<String>());
+        }
+        let info = self.from_json_value(info)?.set()?;
+        let mut info = self.set_attrs(info).clone();
+        info.insert(
+            "outPath".into(),
+            self.thunk(ThunkExpr::SourceHash(id, true)),
+        );
+        info.insert(
+            "narHash".into(),
+            self.thunk(ThunkExpr::SourceHash(id, false)),
+        );
+        let lock = if req["readLock"] == true {
+            source.lock()?
+        } else {
+            None
+        };
+        let file = source.root.join(&source.dir).join("flake.nix");
+        let mut data = Attrs::new();
+        data.insert("id".into(), Value::Int(id as i64));
+        data.insert("file".into(), self.from_json_value(json!(file))?);
+        data.insert("dir".into(), self.from_json_value(json!(source.dir))?);
+        data.insert("info".into(), Value::Set(self.alloc_set(info)));
+        data.insert("lock".into(), self.from_json_value(json!(lock))?);
+        self.push_set(data);
+        Ok(())
+    }
+
+    pub(super) fn resolve_source_path(&self, path: &Path) -> Result<PathBuf> {
+        let Some(sources) = &self.shared.flakes else {
+            return Ok(path.to_owned());
+        };
+        let path = sources
+            .mounts
+            .read()
+            .unwrap()
+            .iter()
+            .find_map(|(store, root)| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
+            .unwrap_or_else(|| path.to_owned());
+        if !self.shared.impure {
+            let trees = sources.trees.read().unwrap();
+            let allowed = |p: &Path| trees.iter().any(|s| p.starts_with(&s.root));
+            if !allowed(&path) || path.canonicalize().is_ok_and(|p| !allowed(&p)) {
+                return Err(format!(
+                    "access to '{}' outside flake sources is forbidden in pure evaluation",
+                    path.display()
+                )
+                .into());
+            }
+        }
+        Ok(path)
+    }
+
+    pub(super) fn read_source(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if let Some(sources) = &self.shared.flakes {
+            let trees = sources.trees.read().unwrap();
+            for tree in trees.iter() {
+                if let Ok(rel) = path.strip_prefix(&tree.root) {
+                    return tree.tree.read_file(rel);
+                }
+            }
+        }
+        fs::read(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recursive_self_follows_and_lazy_locked_inputs() {
+        let root = std::env::temp_dir().join(format!("nix-rs-flake-vm-{}", std::process::id()));
+        fs::create_dir_all(root.join("child")).unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+            inputs.a.url = "path:./child";
+            inputs.b.follows = "a";
+            inputs.unused.url = "path:./missing";
+            outputs = { self, a, b, ... }: {
+                x = a.v; answer = self.x + b.v;
+            };
+        }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("child/flake.nix"),
+            "{ outputs = { self }: { v = import ./v.nix; }; }",
+        )
+        .unwrap();
+        fs::write(root.join("child/v.nix"), "21").unwrap();
+        let evaluate = || {
+            let source = Source::local(root.clone(), String::new(), false, json!({})).unwrap();
+            let tree = source.tree.clone();
+            let result = evaluate_flake(
+                source,
+                &EvalConfig::default(),
+                true,
+                json!({"readLock":true,"noUpdate":false}),
+                "request: outputs: outputs.answer",
+            )
+            .unwrap();
+            assert_eq!(result, "42");
+            assert!(!tree
+                .accesses()
+                .iter()
+                .any(|a| matches!(a, nix_rs_fetcher::Access::NarHash(_))));
+        };
+        evaluate();
+        let node = |path: &str| {
+            let attrs = json!({"type":"path","path":path});
+            json!({"locked":attrs,"original":attrs,"parent":[]})
+        };
+        fs::write(root.join("flake.lock"),json!({"version":7,"root":"r","nodes":{
+            "r":{"inputs":{"a":"dep","b":["a"],"unused":"absent"}},"dep":node("./child"),"absent":node("./missing")
+        }}).to_string()).unwrap();
+        evaluate();
+        fs::remove_dir_all(root).unwrap();
+    }
+}

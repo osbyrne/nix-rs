@@ -32,7 +32,8 @@ impl RouterConfig {
                 Subsystem::Hash
                 | Subsystem::Nar
                 | Subsystem::Derivation
-                | Subsystem::Store => DispatchMode::Native,
+                | Subsystem::Store
+                | Subsystem::Eval => DispatchMode::Native,
                 _ => DispatchMode::Passthrough,
             };
             modes.insert(sub, default);

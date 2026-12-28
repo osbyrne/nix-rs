@@ -1,11 +1,9 @@
-//! Route only expression evaluations. File and flake installables still use
-//! the bootstrap evaluator. Native mode never retries failed expressions.
+//! Route pure expression evaluations (`eval --expr ...`). File, flake, and
+//! `--impure` evaluations remain passthrough to bootstrap Nix. Native mode
+//! never retries failed expressions.
 use crate::native::Command;
 use nix_rs_core::DispatchMode;
-use nix_rs_eval::{
-    bytecode::{Op, Program},
-    compile, evaluate, parse, Output,
-};
+use nix_rs_eval::{bytecode::Program, compile, evaluate, parse, Output};
 use std::{ffi::OsString, io::Write};
 
 pub struct Expression {
@@ -14,15 +12,13 @@ pub struct Expression {
 }
 
 pub fn identify(args: &[OsString], mode: DispatchMode) -> Option<Command> {
-    if mode == DispatchMode::Passthrough || !args.iter().any(|arg| arg == "--expr") {
+    if mode == DispatchMode::Passthrough
+        || !args.iter().any(|arg| arg == "--expr")
+        || args.iter().any(|arg| arg == "--impure")
+    {
         return None;
     }
     let expr = Expression::parse(args);
-    // Derivation instantiation is a separate, still-passthrough operation
-    // (P3-04). Check linked global references, never source substrings.
-    if mode == DispatchMode::ShadowVerify && expr.as_ref().is_ok_and(Expression::needs_derivation) {
-        return None;
-    }
     Some(Command::Eval(expr.map(Box::new)))
 }
 
@@ -58,17 +54,6 @@ impl Expression {
             program: compile(&ast),
             output,
         })
-    }
-
-    fn needs_derivation(&self) -> bool {
-        self.program
-            .chunks
-            .iter()
-            .flat_map(|chunk| &chunk.code)
-            .any(|op| {
-                matches!(op, Op::Global(name) | Op::ResolveWith(name)
-                if matches!(self.program.string(*name), "derivation" | "derivationStrict"))
-            })
     }
 
     pub fn run(&self, out: &mut dyn Write) -> Result<(), String> {

@@ -50,6 +50,8 @@ fn explicit_installables_are_lazy_and_preserve_file_locations() {
       inputs.unused.url = "github:unused/missing";
       outputs = {self,dep,alias,...}: {
         number = dep.v + alias.v;
+        same = (toString ./.) == self.outPath;
+        viaString = builtins.readFile ((toString ./.) + "/text");
         result."with.dot" = self.number + 2;
         text = builtins.readFile (self + "/text");
         packages.test-system.example = "shortcut";
@@ -62,6 +64,8 @@ fn explicit_installables_are_lazy_and_preserve_file_locations() {
     for (args, want) in [
         (vec!["eval", "--json", r#".#result."with.dot""#], "42\n"),
         (vec!["eval", "--raw", "path:.#text"], "hello"),
+        (vec!["eval", "--raw", ".#viaString"], "hello"),
+        (vec!["eval", ".#same"], "true\n"),
         (vec!["eval", "--apply", "x: x + 1", ".#number"], "41\n"),
         (
             vec!["eval", ".#example", "--system", "test-system", "--raw"],

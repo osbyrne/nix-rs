@@ -2,7 +2,8 @@
 //! The private source primitive is only passed to the driver, never installed
 //! in the environment of an imported module.
 use super::{context::ContextElement, *};
-use nix_rs_fetcher::flake::{fetch, parse_url, store_path, Source};
+use nix_rs_core::StorePath;
+use nix_rs_fetcher::flake::{parse_url, store_path, Source};
 use serde_json::{json, Value as Json};
 use std::io;
 
@@ -36,24 +37,62 @@ pub fn evaluate_flake(
     run_program(&crate::compile(&ast), config, Some(sources))
 }
 
+impl Sources {
+    fn mount(&self, tree: &Source) -> Result<StorePath> {
+        let hash = tree.hash().map_err(|e| e.to_string())?;
+        let store = store_path(&hash).map_err(|e| e.to_string())?;
+        self.mounts
+            .write()
+            .unwrap()
+            .insert(store.as_str().into(), tree.root.clone());
+        Ok(store)
+    }
+
+    fn physical(&self, path: &Path) -> PathBuf {
+        self.mounts
+            .read()
+            .unwrap()
+            .iter()
+            .find_map(|(store, root)| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
+            .unwrap_or_else(|| path.to_owned())
+    }
+}
+
 impl WorkerVm<'_, '_> {
+    // Preserve the distinction between displaying a path in its source
+    // and interpolating it (which copies the selected subtree).
+    pub(super) fn logical_path(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(sources) = &self.shared.flakes {
+            let tree = sources
+                .trees
+                .read()
+                .unwrap()
+                .iter()
+                .find(|tree| path.starts_with(&tree.root))
+                .cloned();
+            if let Some(tree) = tree {
+                let relative = path.strip_prefix(&tree.root).unwrap();
+                let mut logical = PathBuf::from(sources.mount(&tree)?.as_str());
+                if !relative.as_os_str().is_empty() {
+                    logical.push(relative);
+                }
+                return Ok(logical);
+            }
+        }
+        Ok(path.to_owned())
+    }
+
     pub(super) fn source_hash(&mut self, id: usize, path: bool) -> Result<()> {
         let sources = self.shared.flakes.as_ref().unwrap();
         let tree = sources.trees.read().unwrap()[id].clone();
-        let hash = tree.hash().map_err(|e| e.to_string())?;
         if path {
-            let store = store_path(&hash).map_err(|e| e.to_string())?;
-            sources
-                .mounts
-                .write()
-                .unwrap()
-                .insert(store.as_str().into(), tree.root.clone());
+            let store = sources.mount(&tree)?;
             self.push_nix_string(NixString::with_context(
                 store.as_str().to_owned(),
                 StringContext::from_single(ContextElement::Plain(store)),
             ));
         } else {
-            self.push_string(hash.to_sri());
+            self.push_string(tree.hash().map_err(|e| e.to_string())?.to_sri());
         }
         Ok(())
     }
@@ -72,12 +111,16 @@ impl WorkerVm<'_, '_> {
                 .get(parent)
                 .cloned()
                 .ok_or("invalid flake parent")?;
-            let attrs = if let Some(url) = req["url"].as_str() {
+            let mut attrs = if let Some(url) = req["url"].as_str() {
                 parse_url(url).map_err(|e| e.to_string())?
             } else {
                 req["locked"].clone()
             };
-            let tree = fetch(&attrs, &base.root.join(&base.dir), sources.offline)
+            if let Some(path) = attrs["path"].as_str().filter(|p| p.starts_with('/')) {
+                attrs["path"] = json!(sources.physical(Path::new(path)));
+            }
+            let tree = base
+                .fetch_input(&attrs, sources.offline)
                 .map_err(|e| format!("cannot fetch flake input: {e}"))?;
             let mut trees = sources.trees.write().unwrap();
             let id = trees.len();
@@ -119,13 +162,7 @@ impl WorkerVm<'_, '_> {
         let Some(sources) = &self.shared.flakes else {
             return Ok(path.to_owned());
         };
-        let path = sources
-            .mounts
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|(store, root)| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
-            .unwrap_or_else(|| path.to_owned());
+        let path = sources.physical(path);
         if !self.shared.impure {
             let trees = sources.trees.read().unwrap();
             let allowed = |p: &Path| trees.iter().any(|s| p.starts_with(&s.root));

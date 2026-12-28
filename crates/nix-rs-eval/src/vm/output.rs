@@ -93,7 +93,7 @@ impl WorkerVm<'_, '_> {
                     let ns = path_to_store_string(&self.resolve_source_path(self.path_entry(id))?)?;
                     self.push_nix_string(ns);
                 } else {
-                    let text = self.path_entry(id).to_string_lossy().into_owned();
+                    let text = self.logical_path(self.path_entry(id))?.to_string_lossy().into_owned();
                     self.push_string(text);
                 }
             }
@@ -256,8 +256,17 @@ impl WorkerVm<'_, '_> {
                 }
             }
             Value::Path(i) => {
-                if json {
-                    let ns = path_to_store_string(&self.resolve_source_path(self.path_entry(i))?)?;
+                if self.shared.flakes.is_some() {
+                    let path = self.logical_path(self.path_entry(i))?;
+                    let display = path.to_string_lossy();
+                    let state = self.renders.last_mut().unwrap();
+                    if json {
+                        quote(&mut state.text, &display, true);
+                    } else {
+                        state.text.push_str(&display);
+                    }
+                } else if json {
+                    let ns = path_to_store_string(self.path_entry(i))?;
                     let state = self.renders.last_mut().unwrap();
                     quote(&mut state.text, &ns.text, true);
                     state.context.extend_from(&ns.context);

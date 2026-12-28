@@ -17,6 +17,9 @@ pub struct Source {
     pub tree: LazyTree,
     pub metadata: Value,
     git: bool,
+    // A fetched remote tree can reference its own subdirectories, but
+    // must not turn a relative input into access to arbitrary host files.
+    boundary: Option<PathBuf>,
     digest: OnceLock<Hash>,
 }
 
@@ -41,8 +44,32 @@ impl Source {
             tree,
             metadata,
             git,
+            boundary: None,
             digest: OnceLock::new(),
         })
+    }
+
+    pub fn fetch_input(&self, attrs: &Value, offline: bool) -> io::Result<Self> {
+        let parent = self.root.join(&self.dir);
+        if let Some(boundary) = &self.boundary {
+            if attrs["type"] == "path" {
+                let path = parent.join(required(attrs, "path")?).canonicalize()?;
+                if !path.starts_with(boundary) {
+                    return Err(Error::other("relative input escapes fetched source"));
+                }
+                let mut child = fetch(attrs, &parent, offline)?;
+                child.boundary = Some(boundary.clone());
+                return Ok(child);
+            }
+            if attrs["type"] == "git"
+                && attrs["url"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("file:") || s.starts_with('/'))
+            {
+                return Err(Error::other("remote flake cannot use a local Git input"));
+            }
+        }
+        fetch(attrs, &parent, offline)
     }
 
     pub fn lock(&self) -> Result<Option<Value>, String> {
@@ -251,7 +278,10 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
                 metadata[key] = v.clone();
             }
         }
-        let source = Source::local(path, dir.to_owned(), false, metadata)?;
+        let mut source = Source::local(path, dir.to_owned(), false, metadata)?;
+        if kind != "path" {
+            source.boundary = Some(source.root.clone());
+        }
         source.verify(attrs)?;
         Ok::<_, io::Error>(source)
     };
@@ -370,6 +400,7 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     match fs::rename(temp.path(), &dest) {
         Ok(()) => Ok(Source {
             root: dest.join("tree"),
+            boundary: Some(dest.join("tree")),
             tree: LazyTree::new(dest.join("tree"))?,
             ..source
         }),

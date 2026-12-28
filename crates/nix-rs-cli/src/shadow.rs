@@ -46,7 +46,7 @@ pub fn verify(
         // The native reader relays --stdin installables to the reference.
         .stdin(if matches!(
             command,
-            native::Command::DerivationShow | native::Command::PathInfo
+            native::Command::DerivationShow | native::Command::PathInfo | native::Command::Copy
         ) {
             Stdio::piped()
         } else {

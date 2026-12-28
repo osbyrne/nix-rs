@@ -177,7 +177,7 @@ pub fn identify(args: &[OsString], cmd_idx: usize, mode: DispatchMode) -> Option
     }
 }
 
-fn is_supported_store_spec(spec: &str) -> bool {
+pub(crate) fn is_supported_store_spec(spec: &str) -> bool {
     spec.is_empty()
         || spec == "auto"
         || spec == "local"
@@ -185,55 +185,93 @@ fn is_supported_store_spec(spec: &str) -> bool {
         || spec.starts_with('/')
 }
 
-fn split_output_selector(raw: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_output_selector(raw: &str) -> (&str, Option<&str>) {
     match raw.split_once('^') {
         Some((left, right)) => (left, Some(right)),
         None => (raw, None),
     }
 }
 
-fn looks_like_drv_installable(raw: &str) -> bool {
+pub(crate) fn looks_like_drv_installable(raw: &str) -> bool {
     let (base, _) = split_output_selector(raw);
     base.ends_with(".drv")
 }
 
-fn looks_like_explicit_flake(raw: &str) -> bool {
+pub(crate) fn looks_like_explicit_flake(raw: &str) -> bool {
     let (base, _) = split_output_selector(raw);
     super::flake::explicit(base)
 }
 
-struct BuildOptions {
-    store_spec: Option<String>,
-    system: String,
-    file: Option<PathBuf>,
-    expr: Option<String>,
-    apply: Option<String>,
-    args_nix: Vec<(String, String)>,
-    args_str: Vec<(String, String)>,
-    includes: Vec<SearchPathEntry>,
-    impure: bool,
-    offline: bool,
-    no_update_lock: bool,
-    no_substitute: bool,
-    override_substituters: Option<Vec<String>>,
-    extra_substituters: Vec<String>,
-    override_keys: Option<Vec<String>>,
-    extra_keys: Vec<String>,
-    max_jobs: usize,
-    cores: usize,
-    keep_going: bool,
-    force_rebuild: bool,
-    timeout: Option<Duration>,
-    max_silent_time: Option<Duration>,
-    no_link: bool,
-    out_link: PathBuf,
-    print_out_paths: bool,
-    json: bool,
-    print_build_logs: bool,
-    no_sandbox: bool,
-    keep_failed: bool,
-    sandbox_paths: Vec<SandboxPathMapping>,
-    targets: Vec<String>,
+pub(crate) struct BuildOptions {
+    pub(crate) store_spec: Option<String>,
+    pub(crate) system: String,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) expr: Option<String>,
+    pub(crate) apply: Option<String>,
+    pub(crate) args_nix: Vec<(String, String)>,
+    pub(crate) args_str: Vec<(String, String)>,
+    pub(crate) includes: Vec<SearchPathEntry>,
+    pub(crate) impure: bool,
+    pub(crate) offline: bool,
+    pub(crate) no_update_lock: bool,
+    pub(crate) no_substitute: bool,
+    pub(crate) override_substituters: Option<Vec<String>>,
+    pub(crate) extra_substituters: Vec<String>,
+    pub(crate) override_keys: Option<Vec<String>>,
+    pub(crate) extra_keys: Vec<String>,
+    pub(crate) max_jobs: usize,
+    pub(crate) cores: usize,
+    pub(crate) keep_going: bool,
+    pub(crate) force_rebuild: bool,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) max_silent_time: Option<Duration>,
+    pub(crate) no_link: bool,
+    pub(crate) out_link: PathBuf,
+    pub(crate) print_out_paths: bool,
+    pub(crate) json: bool,
+    pub(crate) print_build_logs: bool,
+    pub(crate) no_sandbox: bool,
+    pub(crate) keep_failed: bool,
+    pub(crate) sandbox_paths: Vec<SandboxPathMapping>,
+    pub(crate) targets: Vec<String>,
+}
+
+impl BuildOptions {
+    pub(crate) fn new_default() -> Self {
+        Self {
+            store_spec: None,
+            system: host_system().to_owned(),
+            file: None,
+            expr: None,
+            apply: None,
+            args_nix: Vec::new(),
+            args_str: Vec::new(),
+            includes: Vec::new(),
+            impure: false,
+            offline: false,
+            no_update_lock: false,
+            no_substitute: false,
+            override_substituters: None,
+            extra_substituters: Vec::new(),
+            override_keys: None,
+            extra_keys: Vec::new(),
+            max_jobs: 0,
+            cores: 0,
+            keep_going: false,
+            force_rebuild: false,
+            timeout: None,
+            max_silent_time: None,
+            no_link: true,
+            out_link: PathBuf::from("result"),
+            print_out_paths: false,
+            json: false,
+            print_build_logs: false,
+            no_sandbox: false,
+            keep_failed: false,
+            sandbox_paths: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
 }
 
 fn parse_options(args: &[OsString], out: &mut dyn Write) -> Result<Option<BuildOptions>, String> {
@@ -514,7 +552,7 @@ fn cache_base_dir() -> PathBuf {
     }
 }
 
-fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, PathBuf), String> {
+pub(crate) fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, PathBuf), String> {
     let default_store_dir = env::var("NIX_STORE_DIR")
         .ok()
         .filter(|s| !s.is_empty())
@@ -584,7 +622,7 @@ fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, PathBuf), St
     }
 }
 
-fn parse_attr_path(s: &str) -> Result<Vec<String>, String> {
+pub(crate) fn parse_attr_path(s: &str) -> Result<Vec<String>, String> {
     let mut path = Vec::new();
     let mut part = String::new();
     let mut quoted = false;
@@ -623,7 +661,7 @@ fn build_flake_candidates(fragment: &str, system: &str) -> Result<Value, String>
     Ok(json!(paths))
 }
 
-fn nix_string_literal(s: &str) -> String {
+pub(crate) fn nix_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -711,7 +749,7 @@ fn resolve_requested_outputs(
     }
 }
 
-fn parse_drv_target(
+pub(crate) fn parse_drv_target(
     raw: &str,
     store: &LocalBuildStore,
 ) -> Result<(BuildTarget, Vec<String>), String> {
@@ -742,7 +780,7 @@ fn parse_drv_target(
     Ok((BuildTarget { drv_path, outputs }, ordered))
 }
 
-fn make_eval_config(opts: &BuildOptions) -> EvalConfig {
+pub(crate) fn make_eval_config(opts: &BuildOptions) -> EvalConfig {
     let mut config = EvalConfig::default()
         .with_output(EvalOutputMode::Json)
         .with_impure(opts.impure)
@@ -759,7 +797,7 @@ fn make_eval_config(opts: &BuildOptions) -> EvalConfig {
     config
 }
 
-fn evaluate_file_or_expr_target(
+pub(crate) fn evaluate_file_or_expr_target(
     opts: &BuildOptions,
     raw_attr: Option<&str>,
     store: &LocalBuildStore,
@@ -854,7 +892,7 @@ fn evaluate_file_or_expr_target(
     Ok((BuildTarget { drv_path, outputs }, ordered))
 }
 
-fn evaluate_flake_target(
+pub(crate) fn evaluate_flake_target(
     opts: &BuildOptions,
     raw: &str,
     store: &LocalBuildStore,
@@ -972,7 +1010,7 @@ fn build_substituter_config(opts: &BuildOptions) -> Result<Option<NarInfoConfig>
 /// - Materializes any `input_srcs` originating from in-memory `EvalArtifacts`
 ///   (including Git-filtered flake trees and `builtins.toFile` files) only for
 ///   derivations that actually need to run locally.
-fn prepare_and_substitute_dag(
+pub(crate) fn prepare_and_substitute_dag(
     targets: &[BuildTarget],
     artifacts: &EvalArtifacts,
     store: &LocalBuildStore,
@@ -1391,6 +1429,68 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     }
     Ok(())
+}
+
+/// Substitute cache hits, materialize eval artifacts, and build any remaining
+/// uncached derivation targets in `store` via `BuildScheduler`.
+pub(crate) fn realize_targets(
+    targets: &[BuildTarget],
+    artifacts: &EvalArtifacts,
+    store: Arc<LocalBuildStore>,
+    host_store_dir: &Path,
+    opts: &BuildOptions,
+) -> Result<nix_rs_build::BuildReport, String> {
+    if targets.is_empty() {
+        return Ok(nix_rs_build::BuildReport {
+            built: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            failed: Vec::new(),
+            resolved_targets: BTreeMap::new(),
+            total_duration: Duration::ZERO,
+            max_concurrency_observed: 0,
+        });
+    }
+    prepare_and_substitute_dag(targets, artifacts, &store, host_store_dir, opts)?;
+
+    let mut sandbox = SandboxConfig::default();
+    if opts.no_sandbox {
+        sandbox.mode = SandboxMode::Disabled;
+    }
+    sandbox.allow_network_for_fixed_output = !opts.offline;
+    sandbox.keep_failed = opts.keep_failed;
+    sandbox.sandbox_paths = opts.sandbox_paths.clone();
+
+    let print_logs = opts.print_build_logs;
+    let event_hook = if print_logs {
+        Some(Arc::new(move |ev: BuildEvent| match ev {
+            BuildEvent::Started { drv_path, .. } => {
+                eprintln!("building '{}'...", drv_path.base_name());
+            }
+            BuildEvent::LogLine { drv_path, line } => {
+                eprintln!("{}> {line}", drv_path.name());
+            }
+            BuildEvent::Failed { drv_path, error } => {
+                eprintln!("error: build of '{}' failed: {error}", drv_path.base_name());
+            }
+            _ => {}
+        }) as nix_rs_build::BuildEventHook)
+    } else {
+        None
+    };
+
+    let config = BuildConfig {
+        max_jobs: opts.max_jobs,
+        cores_per_job: opts.cores,
+        keep_going: opts.keep_going,
+        force_rebuild: opts.force_rebuild,
+        timeout: opts.timeout,
+        max_silent_time: opts.max_silent_time,
+        sandbox,
+        event_hook,
+    };
+
+    let scheduler = BuildScheduler::new(store, config);
+    scheduler.build(targets).map_err(|e| e.to_string())
 }
 
 /// Execute native `nix-rs build`.

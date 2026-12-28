@@ -8,6 +8,54 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native `nix-rs copy`, `nix-rs store gc`, `nix-rs shell`, and `nix-rs run`
+
+Previously `nix-rs copy`, `nix-rs store gc`, `nix-rs shell`, and `nix-rs run`
+always delegated to bootstrap `nix` (`Passthrough`).
+
+- **Default `Native` dispatch for `copy` and `store gc` (`store` subsystem)**:
+  - `nix-rs copy` now executes natively by default across local stores
+    (`local`, `auto`, `daemon`, `local?root=DIR`, `/DIR`), `file://` binary
+    caches (zstd/xz/none compression and Ed25519 signing via `?secret-key=`),
+    HTTP(S) binary caches (`GET` pull with Ed25519 signature verification and
+    `HEAD`/`PUT` push), and `ssh://` / `ssh-ng://` stores via the Nix
+    `nix-store --serve` binary wire protocol (with optional `NIX_RS_SSH`
+    transport override and `nix-rs internal serve` standalone server).
+    Unsupported store schemes (such as `s3://`) and registry installables (such
+    as `nixpkgs#hello`) remain in `Passthrough`.
+  - `nix-rs store gc` now executes natively by default on local stores,
+    discovering direct and indirect GC roots under `gcroots/`, `profiles/`, and
+    `temproots/`, marking full transitive closures, and deleting unreferenced
+    paths in reverse topological order with SQLite `Refs` referential-integrity
+    verification. Remote `--store` URIs remain in `Passthrough`.
+    `--keep-derivations` and `--keep-outputs` default to `false` unless passed
+    explicitly (or via `--option`), and `--json` emits a structured GC report
+    on stdout.
+- **Opt-in `Native` dispatch for `shell` and `run` (`build` subsystem)**:
+  - `nix-rs shell` and `nix-rs run` follow the `build` subsystem's
+    `Passthrough` default and activate natively when `NIX_RS_NATIVE=build`
+    (or `NIX_RS_NATIVE=shell` / `NIX_RS_NATIVE=run` /
+    `NIX_RS_NATIVE=eval,fetcher,store,build`) is set, supporting default `.`,
+    explicit flake references, `-f`/`--file`, `--expr`, local `.drv` targets,
+    and direct store paths. Registry installables (`nixpkgs#hello`) and remote
+    `--store` URLs remain `Passthrough`.
+  - When `--store` is omitted and host `/nix/store` is read-only, newly
+    realized outputs live under `$XDG_CACHE_HOME/nix-rs/local-store` and
+    `shell`/`run` execute binaries from their resolved physical store paths.
+- **Internal crate API additions**:
+  - `nix_rs_store::NarInfoConfig` gained a `check_sigs: bool` field (defaulting
+    to `true` in `Default::default()`). Struct literals constructing
+    `NarInfoConfig` directly should include `..Default::default()` or set
+    `check_sigs`.
+  - `nix_rs_core::Subsystem::parse` now additionally recognizes `"gc"` (mapping
+    to `Subsystem::Store`) and `"shell"` / `"run"` (mapping to
+    `Subsystem::Build`).
+
+To retain bootstrap `nix` for `copy` or `store gc`, invoke bootstrap `nix`
+directly or pass an unsupported remote store scheme. See
+[COMPAT_MATRIX.md](COMPAT_MATRIX.md#store-copy-and-garbage-collection) and
+[ADR 0020](ADRs/0020-native-shell-run-copy-and-store-gc.md).
+
 ### End-to-end native `nix-rs build` pipeline (eval -> substituter -> sandbox -> result)
 
 Previously, opt-in native `nix-rs build` (`NIX_RS_NATIVE=build` or

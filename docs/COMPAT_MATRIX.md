@@ -13,7 +13,10 @@
 | `print-dev-env`, `develop` | Native | Native devShell evaluation, local/substituter/sandbox input realization, content-addressed `dev-env` cache, `direnv`-compatible bash and `--json` output, `--profile` generations, `-c`/`--command`, build phases, and `-i`/`-k`/`-u` env filtering. Registry installables remain Passthrough. |
 | `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
 | `build` (`.drv`, explicit flakes, `-f`, `--expr`) | Passthrough | Opt in with `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or `NIX_RS_SHADOW=build` for end-to-end native evaluation, top-down HTTP/2 binary cache substitution, parallel Linux sandbox builds, and atomic `result` symlinks. Registry installables (e.g. `nixpkgs#hello`) and remote `--store` URLs remain Passthrough. |
-| Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
+| `shell`, `run` | Passthrough | Opt in with `NIX_RS_NATIVE=build` (or `NIX_RS_NATIVE=shell,run`). Realizes explicit flakes, apps (`apps.<sys>.<name>`), packages (`meta.mainProgram`/`pname`/`name`), `-f`/`--file`, `--expr`, `.drv`, and direct store paths, propagates `propagated-user-env-packages`, handles `-i`/`-k`/`-u`/`-c`/`--`, and preserves child exit codes. Registry installables remain Passthrough. |
+| `copy` | Native | Local stores (`local`, `local?root=DIR`, `/DIR`), `file://` binary caches, HTTP(S) binary caches (`GET` pull + `HEAD`/`PUT` push with Ed25519 signing/verification), and `ssh://`/`ssh-ng://` via Nix `nix-store --serve` wire protocol. Supports `--no-check-sigs`, `--no-recursive`, `--all`, `--stdin`, `-s`, `--derivation`, and explicit flake/file/expr installables. `s3://` and registry installables remain Passthrough. |
+| `store gc` | Native | Local store GC root traversal (`gcroots/` direct & indirect, `profiles/`, `temproots/`), transitive closure marking, reverse-topological deletion with SQLite `Refs` integrity checks, `--dry-run`, `--max SIZE`, `--keep-derivations`, `--keep-outputs`, `--json`, and local `--store` roots. Remote `--store` URIs remain Passthrough. |
+| Other store operations | Passthrough | Bootstrap Nix handles remaining `store ...` subcommands (such as `store verify`, `store repair`, `store optimise`). |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
 
@@ -193,6 +196,63 @@ host `/nix/store` backing when `--store` is omitted). Registry installables
 (e.g. `nixpkgs#hello`) and remote `--store` URLs remain passthrough. See
 [ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md) and
 [ADR 0019](ADRs/0019-end-to-end-native-build-pipeline.md).
+
+## Store copy and garbage collection
+
+`nix-rs copy` and `nix-rs store gc` run in `Native` mode by default under the
+`store` subsystem:
+
+```sh
+nix-rs copy --from local?root=/tmp/src --to local?root=/tmp/dst /nix/store/...-app
+nix-rs copy --to "file:///tmp/cache?compression=zstd&secret-key=/path/to/key" /nix/store/...-app
+nix-rs copy --from https://cache.example.org --to local?root=/tmp/dst --trusted-public-keys ... /nix/store/...-app
+nix-rs copy --to ssh://builder@host /nix/store/...-app
+nix-rs store gc --store local?root=/tmp/store --dry-run
+nix-rs store gc --store local?root=/tmp/store --max 512M
+```
+
+`copy` transfers complete transitive closures in topological order (or single
+paths with `--no-recursive`), skips paths already valid in the destination
+store, verifies Ed25519 `.narinfo` signatures by default (unless
+`--no-check-sigs` is passed), supports `--all`, `--stdin`, `-s`
+(`--substitute-on-destination`), `--derivation`, and explicit flake/`-f`/`--expr`
+installables. `ssh://` and `ssh-ng://` speak the standard Nix `nix-store --serve`
+wire protocol (`0x390c9deb` / `0x5452eecb`, protocol `0x0206`) over `ssh`
+(overridable via `NIX_RS_SSH`). Unsupported schemes (`s3://`) and registry
+installables (`nixpkgs#hello`) stay in `Passthrough`.
+
+`store gc` discovers live roots across `<state>/gcroots/` (both direct store
+symlinks and indirect `gcroots/auto/*` symlinks pointing to external links such
+as `./result`), `<state>/profiles/`, and `<state>/temproots/`, marks the full
+transitive closure in SQLite, and removes unreferenced paths in reverse
+topological order (grouping dead cycles into SCCs and verifying zero live
+SQLite `Refs` remain before every deletion). `--dry-run` opens SQLite read-only
+and never modifies files or rows; `--max SIZE` accepts `B`/`K`/`M`/`G`/`T`
+suffixes and cannot be combined with `--dry-run`.
+
+## Native `shell` and `run`
+
+Activate via `NIX_RS_NATIVE=build` (or `NIX_RS_NATIVE=shell,run`):
+
+```sh
+NIX_RS_NATIVE=build nix-rs shell .#toolA .#toolB -c toolA --version
+NIX_RS_NATIVE=build nix-rs shell -i -k HOME .#toolA --command toolA
+NIX_RS_NATIVE=build nix-rs run .#my-app -- --flag value
+NIX_RS_NATIVE=build nix-rs run -f default.nix -- arg1 arg2
+```
+
+`shell` realizes all requested installables (and recursively expands
+`nix-support/propagated-user-env-packages`), prepends their physical `<out>/bin`
+directories to `PATH`, honors `-i`/`--ignore-environment`, `-k`/`--keep`, and
+`-u`/`--unset`, and executes `-c`/`--command` or `$SHELL` with inherited stdio
+and exact exit code propagation.
+
+`run` evaluates flake apps (`apps.<system>.<name>`, `defaultApp.<system>`,
+realizing all derivations in `program`'s string context) and package derivations
+(selecting `meta.mainProgram`, then `pname`, then Nix `parseDrvName(name)`),
+forwarding arguments after `--` and propagating the child exit code. See
+[BREAKING_CHANGES.md](BREAKING_CHANGES.md) and
+[ADR 0020](ADRs/0020-native-shell-run-copy-and-store-gc.md).
 
 ## Evaluation benchmark history
 

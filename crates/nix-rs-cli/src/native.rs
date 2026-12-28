@@ -9,6 +9,7 @@ use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
 
 pub enum Command {
     Build,
+    Copy,
     Develop,
     Eval(Result<Box<super::eval::Expression>, String>),
     HashFile,
@@ -19,6 +20,9 @@ pub enum Command {
     Flake(super::flake::Op),
     PathInfo,
     PrintDevEnv,
+    Run,
+    Shell,
+    StoreGc,
 }
 
 #[derive(Clone, Copy)]
@@ -44,12 +48,22 @@ impl Command {
         if args[group] == "build" {
             return super::build::identify(args, group, mode);
         }
+        if args[group] == "shell" {
+            return super::shell::identify(args, group, mode);
+        }
+        if args[group] == "run" {
+            return super::run::identify(args, group, mode);
+        }
+        if args[group] == "copy" {
+            return super::copy::identify(args, group, mode);
+        }
         if args[group].to_str()? == "path-info" {
             return Some(Self::PathInfo);
         }
         let tail = &args[group + 1..];
         let op = super::command_index(tail)?;
         match (args[group].to_str()?, tail[op].to_str()?) {
+            ("store", "gc") => super::gc::identify(args, group, mode),
             ("flake", "show") => Some(Self::Flake(super::flake::Op::Show)),
             ("flake", "check") => Some(Self::Flake(super::flake::Op::Check)),
             ("flake", "metadata") if args.iter().any(|a| a == "--json") => {
@@ -72,6 +86,28 @@ impl Command {
     ) -> Result<(), String> {
         if matches!(self, Self::Build) {
             return super::build::run(args, out);
+        }
+        if matches!(self, Self::Copy) {
+            return super::copy::run(args, out, shadow_stdin);
+        }
+        if matches!(self, Self::StoreGc) {
+            return super::gc::run(args, out);
+        }
+        if matches!(self, Self::Shell) {
+            let code = super::shell::run_shell(args)?;
+            return if code == 0 {
+                Ok(())
+            } else {
+                Err(format!("shell exited with status {code}"))
+            };
+        }
+        if matches!(self, Self::Run) {
+            let code = super::run::run_app(args)?;
+            return if code == 0 {
+                Ok(())
+            } else {
+                Err(format!("run exited with status {code}"))
+            };
         }
         if matches!(self, Self::PrintDevEnv) {
             return super::dev::run_print_dev_env(args, out, terminal);
@@ -134,12 +170,16 @@ impl Command {
                 "--help" => {
                     let usage = match self {
                         Self::Build
+                        | Self::Copy
                         | Self::Develop
                         | Self::Eval(_)
                         | Self::Flake(_)
                         | Self::FlakeMetadata
                         | Self::PathInfo
-                        | Self::PrintDevEnv => {
+                        | Self::PrintDevEnv
+                        | Self::Run
+                        | Self::Shell
+                        | Self::StoreGc => {
                             unreachable!()
                         }
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",

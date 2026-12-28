@@ -30,7 +30,7 @@ impl Command {
     pub fn identify(args: &[OsString], mode: nix_rs_core::DispatchMode) -> Option<Self> {
         let group = super::command_index(args)?;
         if args[group] == "eval" {
-            return super::eval::identify(&args[group + 1..], mode);
+            return super::eval::identify(args, group, mode);
         }
         if args[group] == "build" {
             return super::build::identify(&args[group + 1..], mode);

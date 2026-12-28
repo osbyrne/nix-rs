@@ -452,3 +452,449 @@ fn derivations_and_string_contexts_match_upstream_bit_for_bit() {
         );
     }
 }
+
+fn eval_threads(source: &str, output: Output, threads: usize) -> Result<String> {
+    let program = compile(&parse(source).unwrap());
+    evaluate_with_options(&program, EvalOptions { output, threads })
+}
+
+#[test]
+fn builtin_discriminants_and_value_encoding_roundtrip() {
+    for (idx, &(builtin, _, _, _)) in call::BUILTINS.iter().enumerate() {
+        assert_eq!(builtin as u8 as usize, idx);
+        assert_eq!(Builtin::from_u8(idx as u8), builtin);
+    }
+    let samples = [
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Int(i64::MIN),
+        Value::Int(0),
+        Value::Int(i64::MAX),
+        Value::Float(-0.0),
+        Value::Float(std::f64::consts::PI),
+        Value::String(ArenaId::new(3, 42)),
+        Value::Path(ArenaId::new(1, 999)),
+        Value::List(ArenaId::new(2, 123456)),
+        Value::Set(ArenaId::new(7, 0)),
+        Value::Closure(ArenaId::new(0, 5)),
+        Value::Thunk(ArenaId::new(5, 888)),
+        Value::With(ArenaId::new(4, 17)),
+        Value::Builtin(Builtin::Parallel),
+        Value::Partial(Builtin::Foldl, ArenaId::new(6, 777)),
+        Value::Partial(Builtin::Parallel, ArenaId::new(2, 333)),
+    ];
+    for v in samples {
+        let (tag, payload) = v.encode();
+        let decoded = Value::decode(tag, payload);
+        assert_eq!(decoded, v);
+    }
+}
+
+#[test]
+fn atomic_thunk_state_machine_transitions() {
+    use std::sync::{Arc, Barrier};
+
+    // Uncontended: Unevaluated -> Pending -> Evaluated (no waiter notification needed)
+    let t1 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
+    assert!(t1.is_unevaluated());
+    assert!(matches!(t1.try_claim(0), ClaimResult::Claimed(_)));
+    assert!(!t1.is_unevaluated());
+    assert_eq!(t1.owner(), 0);
+    assert!(!t1.finish_ok(Value::Int(42)));
+    assert!(matches!(
+        t1.try_read_finished(),
+        Some(Ok(Value::Int(42)))
+    ));
+
+    // Contended: Unevaluated -> Pending -> Awaited -> Evaluated (must notify waiters)
+    let t2 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
+    assert!(matches!(t2.try_claim(1), ClaimResult::Claimed(_)));
+    assert!(matches!(t2.try_claim(2), ClaimResult::InProgress(1)));
+    assert_eq!(t2.mark_awaited(), Ok(1));
+    assert!(t2.finish_ok(Value::Bool(true)));
+    assert!(matches!(
+        t2.try_read_finished(),
+        Some(Ok(Value::Bool(true)))
+    ));
+
+    // Contended failure: Unevaluated -> Pending -> Awaited -> Failed
+    let t3 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
+    assert!(matches!(t3.try_claim(0), ClaimResult::Claimed(_)));
+    assert_eq!(t3.mark_awaited(), Ok(0));
+    assert!(t3.finish_err(17, "boom".into()));
+    match t3.try_read_finished() {
+        Some(Err((off, msg))) => {
+            assert_eq!(off, 17);
+            assert_eq!(msg.as_ref(), "boom");
+        }
+        _ => panic!("expected Failed state"),
+    }
+
+    // Multi-threaded race on one thunk: exactly 1 winner claims it, all 8 see the result
+    let heap = Arc::new(SharedHeap::new(8, &[]));
+    let tid = heap
+        .thunks
+        .push(0, AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null)));
+    let barrier = Arc::new(Barrier::new(8));
+    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for worker in 0..8 {
+            let heap = Arc::clone(&heap);
+            let barrier = Arc::clone(&barrier);
+            let winners = Arc::clone(&winners);
+            s.spawn(move || {
+                barrier.wait();
+                let thunk = heap.thunks.get(tid);
+                match thunk.try_claim(worker) {
+                    ClaimResult::Claimed(_) => {
+                        winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        if thunk.finish_ok(Value::Int(999)) {
+                            heap.notify_thunk(tid);
+                        }
+                    }
+                    ClaimResult::Evaluated(v) => assert_eq!(v, Value::Int(999)),
+                    ClaimResult::InProgress(_) => {
+                        let stripe = heap.wait_stripe(tid);
+                        let mut g = stripe.mutex.lock().unwrap();
+                        loop {
+                            if let Some(Ok(v)) = thunk.try_read_finished() {
+                                assert_eq!(v, Value::Int(999));
+                                break;
+                            }
+                            let _ = thunk.mark_awaited();
+                            if let Some(Ok(v)) = thunk.try_read_finished() {
+                                assert_eq!(v, Value::Int(999));
+                                break;
+                            }
+                            g = stripe.cv.wait(g).unwrap();
+                        }
+                    }
+                    ClaimResult::Failed(..) => panic!("unexpected failure"),
+                }
+            });
+        }
+    });
+    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn builtins_parallel_and_deep_seq_semantics() {
+    for threads in [1, 4] {
+        assert_eq!(
+            eval_threads("builtins.parallel [ 1 2 ] 3", Output::Json, threads).unwrap(),
+            "3"
+        );
+        assert_eq!(
+            eval_threads("builtins.parallel [] 7", Output::Json, threads).unwrap(),
+            "7"
+        );
+        assert_eq!(
+            eval_threads(
+                r#"builtins.parallel [ (throw "boom") (1 / 0) ] 42"#,
+                Output::Json,
+                threads
+            )
+            .unwrap(),
+            "42"
+        );
+        assert!(eval_threads(
+            r#"builtins.parallel [ (throw "boom") ] (throw "second")"#,
+            Output::Json,
+            threads
+        )
+        .unwrap_err()
+        .contains("second"));
+        assert!(eval_threads(
+            r#"let x = throw "boom"; in builtins.parallel [ x ] x"#,
+            Output::Json,
+            threads
+        )
+        .unwrap_err()
+        .contains("boom"));
+        assert_eq!(
+            eval_threads(
+                "let x = builtins.parallel [ x ] 42; in x",
+                Output::Json,
+                threads
+            )
+            .unwrap(),
+            "42"
+        );
+        assert_eq!(
+            eval_threads(
+                "let x = builtins.parallel [ (x + 1) (x + 2) ] 42; in x",
+                Output::Json,
+                threads
+            )
+            .unwrap(),
+            "42"
+        );
+        assert!(eval_threads("builtins.parallel 1 2", Output::Json, threads).is_err());
+        assert!(eval_threads(
+            r#"builtins.seq (builtins.parallel [ 1 ] (throw "res")) 42"#,
+            Output::Json,
+            threads
+        )
+        .unwrap_err()
+        .contains("res"));
+        assert_eq!(
+            eval_threads("builtins.parallel", Output::Nix, threads).unwrap(),
+            "«primop parallel»"
+        );
+        assert_eq!(
+            eval_threads("builtins.parallel [ 1 ]", Output::Nix, threads).unwrap(),
+            "«partially applied primop parallel»"
+        );
+        // deepSeq handles cycles and forces nested errors
+        assert_eq!(
+            eval_threads("let x = [x]; in builtins.deepSeq x 1", Output::Json, threads).unwrap(),
+            "1"
+        );
+        assert!(eval_threads(
+            r#"builtins.deepSeq { a = 1; b = [ (throw "deep") ]; } 42"#,
+            Output::Json,
+            threads
+        )
+        .unwrap_err()
+        .contains("deep"));
+    }
+}
+
+#[test]
+fn concurrent_thunk_stress_no_races_or_deadlocks() {
+    // 1. Heavy shared diamond DAG under contention across 4 and 8 threads
+    let diamond = r#"
+      let
+        work = n: builtins.foldl' (acc: i: acc + i) 0 (builtins.genList (i: i + n) 80);
+        shared0 = { tag = "s0"; v = work 10; };
+        shared1 = { tag = "s1"; a = shared0; v = work 20 + shared0.v; };
+        shared2 = { tag = "s2"; a = shared1; b = shared0; v = work 30 + shared1.v; };
+        items = builtins.genList (i:
+          let
+            local = work (i * 3);
+            nested = builtins.parallel [ shared0 shared1 shared2 ] (shared2.v + shared1.v + shared0.v + local);
+          in { inherit shared0 shared1 nested; idx = i; }
+        ) 48;
+      in builtins.parallel items items
+    "#;
+    let prog = compile(&parse(diamond).unwrap());
+    let expected_json = evaluate_with_options(
+        &prog,
+        EvalOptions {
+            output: Output::Json,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let expected_nix = evaluate_with_options(
+        &prog,
+        EvalOptions {
+            output: Output::Nix,
+            threads: 1,
+        },
+    )
+    .unwrap();
+
+    for iter in 0..8 {
+        let threads = if iter % 2 == 0 { 4 } else { 8 };
+        let got_json = evaluate_with_options(
+            &prog,
+            EvalOptions {
+                output: Output::Json,
+                threads,
+            },
+        )
+        .unwrap();
+        assert_eq!(got_json, expected_json);
+        let got_nix = evaluate_with_options(
+            &prog,
+            EvalOptions {
+                output: Output::Nix,
+                threads,
+            },
+        )
+        .unwrap();
+        assert_eq!(got_nix, expected_nix);
+    }
+
+    // 2. Cross-thread mutual recursion cycles (2-way, 3-way, and nested parallel batch cycles)
+    let cycle_cases = [
+        "let x = y + 1; y = x + 1; in builtins.parallel [ x y ] x",
+        "let a = b + 1; b = c + 1; c = a + 1; in builtins.parallel [ a b c ] a",
+        "let x = builtins.parallel [ (y + 1) ] (y + 1); y = x + 1; in builtins.parallel [ x y ] x",
+        "let f = n: if n == 0 then y else f (n - 1); x = f 50; y = x + 1; in builtins.parallel [ x y ] (x + y)",
+    ];
+    for expr in cycle_cases {
+        let p = compile(&parse(expr).unwrap());
+        for _ in 0..10 {
+            let err = evaluate_with_options(
+                &p,
+                EvalOptions {
+                    output: Output::Json,
+                    threads: 4,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("infinite recursion"),
+                "expected infinite recursion for `{expr}`, got `{err}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn bit_for_bit_determinism_single_vs_multi_thread() {
+    let cases = [
+        // Large attrset via listToAttrs with duplicates (first-wins) and computed values
+        r#"
+          let
+            xs = builtins.genList (i: {
+              name = "k${toString (i - (i / 200) * 200)}";
+              value = builtins.hashString "sha256" "val-${toString i}";
+            }) 260;
+          in builtins.listToAttrs xs
+        "#,
+        // Large list of derivations with shared dependency DAG
+        r#"
+          let
+            base = derivation {
+              name = "shared-base";
+              system = "x86_64-linux";
+              builder = "/bin/sh";
+              args = [ "-c" "echo base > $out" ];
+            };
+            drvs = builtins.genList (i: derivation {
+              name = "pkg-${toString i}";
+              system = "x86_64-linux";
+              builder = "/bin/sh";
+              inherit base;
+              idx = toString i;
+              args = [ "-c" "echo ${toString i} > $out" ];
+            }) 40;
+          in {
+            inherit drvs;
+            drvPaths = map (d: d.drvPath) drvs;
+            outPaths = map (d: d.outPath) drvs;
+            asJson = builtins.toJSON drvs;
+          }
+        "#,
+        // Parallel filter + concatLists + concatStringsSep with contexts
+        r#"
+          let
+            xs = builtins.genList (i: i) 150;
+            evens = builtins.filter (x: (x / 2) * 2 == x) xs;
+            chunks = builtins.genList (i: [ i (i + 1) ]) 40;
+            flat = builtins.concatLists chunks;
+            strs = builtins.genList (i: "item-${toString i}") 50;
+          in {
+            inherit evens flat;
+            joined = builtins.concatStringsSep "," strs;
+          }
+        "#,
+    ];
+
+    for source in cases {
+        let program = compile(&parse(source).unwrap());
+        for output in [Output::Json, Output::Nix] {
+            let single = evaluate_with_options(&program, EvalOptions { output, threads: 1 }).unwrap();
+            let multi4 = evaluate_with_options(&program, EvalOptions { output, threads: 4 }).unwrap();
+            let multi8 = evaluate_with_options(&program, EvalOptions { output, threads: 8 }).unwrap();
+            assert_eq!(multi4, single, "threads=4 diverged for {output:?}");
+            assert_eq!(multi8, single, "threads=8 diverged for {output:?}");
+        }
+    }
+
+    // Deterministic first-error ordering across parallel rendering, listToAttrs, and filter
+    let error_cases = [
+        r#"builtins.listToAttrs (builtins.genList (i: { name = "k${toString i}"; value = if i == 10 then throw "err-10" else if i == 25 then throw "err-25" else i; }) 40)"#,
+        r#"builtins.listToAttrs (builtins.genList (i: { name = if i == 70 then throw "name-70" else if i == 90 then throw "name-90" else "k${toString i}"; value = i; }) 100)"#,
+        r#"builtins.filter (x: if x == 12 then throw "pred-12" else if x == 50 then throw "pred-50" else true) (builtins.genList (i: i) 100)"#,
+    ];
+    for source in error_cases {
+        let program = compile(&parse(source).unwrap());
+        let err1 = evaluate_with_options(
+            &program,
+            EvalOptions {
+                output: Output::Json,
+                threads: 1,
+            },
+        )
+        .unwrap_err();
+        let err4 = evaluate_with_options(
+            &program,
+            EvalOptions {
+                output: Output::Json,
+                threads: 4,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err4, err1, "error diverged for `{source}`");
+    }
+}
+
+#[test]
+fn parallel_evaluation_achieves_multicore_speedup() {
+    use std::time::Instant;
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores < 2 {
+        return;
+    }
+
+    // Heavy derivation list + CPU-intensive hashing across 160 attrset entries
+    let heavy_expr = r#"
+      let
+        payload = builtins.concatStringsSep "" (builtins.genList (i: "0123456789abcdef") 256);
+        hashMany = n: s: if n == 0 then s else hashMany (n - 1) (builtins.hashString "sha512" s);
+        mkDrv = i: derivation {
+          name = "par-bench-${toString i}";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          digest = hashMany 40 "${payload}-${toString i}";
+          args = [ "-c" "echo ${toString i} > $out" ];
+        };
+      in builtins.listToAttrs (builtins.genList (i: {
+        name = "pkg-${toString i}";
+        value = (mkDrv i).drvPath;
+      }) 64)
+    "#;
+    let program = compile(&parse(heavy_expr).unwrap());
+
+    // Warmup & correctness check
+    let t1_start = Instant::now();
+    let out_single = evaluate_with_options(
+        &program,
+        EvalOptions {
+            output: Output::Json,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let single_dur = t1_start.elapsed();
+
+    let tn_start = Instant::now();
+    let out_parallel = evaluate_with_options(
+        &program,
+        EvalOptions {
+            output: Output::Json,
+            threads: cores,
+        },
+    )
+    .unwrap();
+    let parallel_dur = tn_start.elapsed();
+
+    assert_eq!(out_parallel, out_single);
+    let speedup = single_dur.as_secs_f64() / parallel_dur.as_secs_f64().max(1e-9);
+    eprintln!(
+        "parallel speedup ({cores} cores): single={single_dur:?}, parallel={parallel_dur:?}, speedup={speedup:.2}x"
+    );
+    assert!(
+        speedup > 1.35,
+        "expected measurable multi-core speedup > 1.35x on {cores} cores, got {speedup:.2}x (single={single_dur:?}, parallel={parallel_dur:?})"
+    );
+}

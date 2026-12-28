@@ -1,4 +1,4 @@
-//! Native Nix syntax, bytecode compiler and lazy stack machine.
+//! Native Nix syntax, bytecode compiler and parallel lazy stack machine.
 //!
 //! Use [parse] to build a source-backed [ast::Ast], or [lexer::Lexer] to
 //! stream tokens. No file system access or evaluator state is required.
@@ -17,7 +17,7 @@ pub use compiler::compile;
 pub use diagnostic::{Span, SyntaxError};
 pub use literal::Fragment;
 pub use parser::parse;
-pub use vm::{evaluate, Output};
+pub use vm::{evaluate, evaluate_with_options, EvalOptions, Output};
 
 pub const STATUS: &str = "native";
 

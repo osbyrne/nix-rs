@@ -10,6 +10,7 @@
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
 | `eval` (`--expr`, `--file`, `--impure`, `-I`) | Native | Pure and `--impure` `--expr` and `--file`/`-f` evaluations in plain, `--json`, or `--raw` output with file `import`/`scopedImport`, `NIX_PATH`/`-I`/`<nixpkgs>` lookup, full `nixpkgs/lib` builtins, string contexts, and derivation instantiation. Registry installables and `search` remain Passthrough. |
 | `eval .#attr` | Native | Explicit local, path, Git and GitHub references, v7 locks, follows and non-flake inputs. Plain, JSON, raw and `--apply`. |
+| `print-dev-env`, `develop` | Native | Native devShell evaluation, local/substituter/sandbox input realization, content-addressed `dev-env` cache, `direnv`-compatible bash and `--json` output, `--profile` generations, `-c`/`--command`, build phases, and `-i`/`-k`/`-u` env filtering. Registry installables remain Passthrough. |
 | `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
 | `build` (`.drv` targets) | Passthrough | Opt in with `NIX_RS_NATIVE=build` or `NIX_RS_SHADOW=build` for pure local `.drv` builds via the parallel DAG scheduler and Linux namespace sandbox. Flake installables, `--expr`, and `--file` remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
@@ -126,6 +127,36 @@ inventory format when the metadata detector sees a `lazy-trees` setting,
 and a classic output tree otherwise. Native check skips builds. See
 [limitations and migration](BREAKING_CHANGES.md) and
 [ADR 0017](ADRs/0017-flake-evaluation.md).
+
+## Development shells (`print-dev-env` & `develop`)
+
+```sh
+nix-rs print-dev-env --profile .direnv/flake-profile .
+nix-rs print-dev-env --json --pretty .#default
+nix-rs develop . -c cargo test
+nix-rs develop --impure -f shell.nix --build
+```
+
+Native `print-dev-env` and `develop` evaluate explicit flake references (`.`,
+`.#name`, `path:`, `git+`, `github:`), `-f`/`--file` (with automatic function
+application and `--arg`/`--argstr`), `--expr`, local `.drv` paths, and saved
+`--profile` files without invoking bootstrap `nix` or `nix-daemon`.
+
+Flake attribute lookup checks `devShells.<system>.default`,
+`devShell.<system>`, `packages.<system>.default`, and `defaultPackage.<system>`
+when no fragment is specified, and `devShells.<system>.<name>`,
+`packages.<system>.<name>`, `legacyPackages.<system>.<name>`, and `<name>` for
+named fragments (or exact top-level attributes for `.#.attr`).
+
+Inputs are realized via a zero-network local `/nix/store` fast path, concurrent
+HTTP/2 `.narinfo` + streaming NAR substitution (`nix-rs-store`), atomic local
+materialization of eval artifacts, and native Linux sandbox builds
+(`nix-rs-build`) for unbuilt local input derivations. Captured environments are
+cached by `(drvPath, input remaps)` hash under `$XDG_CACHE_HOME/nix-rs/dev-env/`
+(disabled via `--no-eval-cache` or `--refresh`). Registry installables (e.g.
+`nixpkgs#hello`) and remote `--store` URLs remain passthrough. See
+[BREAKING_CHANGES.md](BREAKING_CHANGES.md) and
+[ADR 0018](ADRs/0018-native-dev-env-and-develop.md).
 
 ## Local derivation builds
 

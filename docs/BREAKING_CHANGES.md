@@ -8,7 +8,32 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
-### Opt-in expression evaluation
+### Native pure `eval --expr` by default and expanded `Hash` / `HashAlgorithm` enums
+
+Previously `eval --expr` defaulted to `Passthrough` (requiring `NIX_RS_NATIVE=eval`
+or `NIX_RS_SHADOW=eval` to run the Rust VM), and shadow verification bypassed
+expressions referencing `derivation` or `derivationStrict`.
+
+The `eval` subsystem now defaults to `Native` for pure `eval --expr` invocations
+(without `--impure`), including native `derivation` and `derivationStrict`
+instantiation, string contexts, and core builtins. File installables, flake
+installables, `--impure` evaluations, and `nix search` remain `Passthrough` to
+bootstrap Nix. Native evaluation computes `.drv` ATerms and store paths purely in
+memory without writing `.drv` files into `/nix/store`. Unsupported builtins or
+flags in pure `--expr` mode return a local error rather than retrying with
+bootstrap Nix. To verify pure `--expr` evaluations byte-for-byte against
+bootstrap Nix, set `NIX_RS_SHADOW=eval` (and remove `eval` from `NIX_RS_NATIVE`);
+for unsupported pure expressions or to register `.drv` files in the local store,
+invoke bootstrap `nix eval` directly.
+
+In `nix-rs-core`, the `Hash` and `HashAlgorithm` enums gained `Md5` and `Sha1`
+variants to support `builtins.hashString`, `builtins.hashFile`, and legacy
+fixed-output derivations. Exhaustive matches on `Hash` or `HashAlgorithm` must
+handle `Md5` and `Sha1`.
+
+See the [compatibility matrix](COMPAT_MATRIX.md#expression-evaluation).
+
+### Opt-in expression evaluation (superseded by Native default above)
 
 Previously `eval --expr` always used bootstrap Nix, even when `eval` was in
 `NIX_RS_NATIVE` or `NIX_RS_SHADOW`. These settings now select the Rust VM or

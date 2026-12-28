@@ -16,7 +16,7 @@ fn cli() -> Command {
 }
 
 #[test]
-fn native_expressions_do_not_need_a_bootstrap() {
+fn native_expressions_default_without_bootstrap() {
     for (flags, source, expected) in [
         (&[][..], "1 + 2 * 3 + (10 - 4)", "13\n"),
         (
@@ -44,13 +44,23 @@ fn native_expressions_do_not_need_a_bootstrap() {
             "with { x = 1; }; rec { y = x + 1; z = [ x y ]; }",
             "{ y = 2; z = [ 1 2 ]; }\n",
         ),
+        (
+            &["--raw"],
+            r#"(derivation { name = "oracle-pure-drv"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ]; }).drvPath"#,
+            "/nix/store/fqjyi4zp944n883hxxzm4r533jdc5r5p-oracle-pure-drv.drv",
+        ),
+        (
+            &["--raw"],
+            r#"(derivation { name = "oracle-pure-drv"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ]; }).outPath"#,
+            "/nix/store/kh4xbs9klyqwnshnqcyg8ai2n86v2ps2-oracle-pure-drv",
+        ),
+        (
+            &["--json"],
+            "builtins.foldl' (acc: x: acc + x) 0 (builtins.filter (x: x > 2) [ 1 2 3 4 ])",
+            "7\n",
+        ),
     ] {
-        let out = cli()
-            .env("NIX_RS_NATIVE", "eval")
-            .args(flags)
-            .args(["--expr", source])
-            .output()
-            .unwrap();
+        let out = cli().args(flags).args(["--expr", source]).output().unwrap();
         assert!(
             out.status.success(),
             "{source}: {}",
@@ -64,12 +74,11 @@ fn native_expressions_do_not_need_a_bootstrap() {
 fn native_errors_never_retry_with_bootstrap() {
     for source in [
         "let x = x; in x",
-        "derivation {}",
+        "(derivation {}).drvPath",
         "1 +",
         "[ 1 (throw \"bad\") ]",
     ] {
         let out = cli()
-            .env("NIX_RS_NATIVE", "eval")
             .args(["--expr", source, "--json"])
             .output()
             .unwrap();
@@ -80,13 +89,14 @@ fn native_errors_never_retry_with_bootstrap() {
 }
 
 #[test]
-fn shadow_checks_reference_bytes_and_reports_passthrough_separately() {
+fn shadow_checks_reference_bytes_and_installables_stay_passthrough() {
     let root = std::env::temp_dir().join(format!("nix-rs-eval-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir(&root).unwrap();
     let reference = root.join("reference");
     fs::write(&reference, "#!/bin/sh\necho 7\n").unwrap();
     fs::set_permissions(&reference, fs::Permissions::from_mode(0o700)).unwrap();
-    let run = |source: &str, mode: &str| {
+    let run_expr = |source: &str, mode: &str| {
         cli()
             .env("NIX_RS_BOOTSTRAP_NIX", &reference)
             .env("NIX_RS_TELEMETRY", "1")
@@ -95,17 +105,23 @@ fn shadow_checks_reference_bytes_and_reports_passthrough_separately() {
             .output()
             .unwrap()
     };
-    let ok = run("1 + 2 * 3", "eval");
+    let ok = run_expr("1 + 2 * 3", "eval");
     assert!(ok.status.success());
     assert_eq!(ok.stdout, b"7\n");
     assert!(String::from_utf8_lossy(&ok.stderr).contains(r#""mode":"shadow""#));
     for source in ["6", "let derivation = 1; in derivation", r#""derivation""#] {
-        let mismatch = run(source, "eval");
+        let mismatch = run_expr(source, "eval");
         assert!(!mismatch.status.success());
         assert!(String::from_utf8_lossy(&mismatch.stderr).contains("shadow stdout mismatch"));
     }
-    for (source, mode) in [("6", ""), ("derivation {}", "eval")] {
-        let out = run(source, mode);
+    // Non-expression installables and --impure remain passthrough.
+    for extra in [&["nixpkgs#hello"][..], &["--impure", "--expr", "6"][..]] {
+        let out = cli()
+            .env("NIX_RS_BOOTSTRAP_NIX", &reference)
+            .env("NIX_RS_TELEMETRY", "1")
+            .args(extra)
+            .output()
+            .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"7\n");
         assert!(String::from_utf8_lossy(&out.stderr).contains(r#""mode":"passthrough""#));

@@ -8,7 +8,7 @@
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
 | `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
-| `eval --expr` | Passthrough | Opt in with `NIX_RS_SHADOW=eval` or `NIX_RS_NATIVE=eval` for pure expressions in plain, `--json` or `--raw` output. |
+| `eval --expr` (pure) | Native | Pure `--expr` evaluations in plain, `--json`, or `--raw` output with core builtins, string contexts, and derivation instantiation. File/flake installables, `--impure`, and `search` remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
@@ -60,16 +60,27 @@ custom stores and remote root flakes require passthrough.
 
 ## Expression evaluation
 
-The native VM executes arithmetic, comparisons, lazy lists and attribute
-sets, functions and patterns, recursive bindings, `with`, and context-free
-string interpolation. The initial builtins include `map`, `genList`,
-`toString`, `length`, `head`, `tail`, `elemAt`, `seq` and `throw`.
-Plain and JSON output include a final newline. Raw strings are emitted
-unchanged. See [ADR 0012](ADRs/0012-lazy-stack-vm.md) for memory limits.
+The native VM executes arithmetic, comparisons, lazy lists and attribute sets,
+functions and patterns, recursive bindings, `with`, paths, string interpolation
+with full string-context propagation, and native derivation instantiation
+(`derivation`, `derivationStrict`).
 
-Shadow mode compares native stdout and exit status with bootstrap Nix.
-Expressions containing a global reference to `derivation` or
-`derivationStrict` remain in passthrough during shadow verification until
-derivation instantiation is implemented. Telemetry reports these separately.
-Native mode reports unsupported operations locally, including paths, store
-access and other builtins. File and flake installables remain passthrough.
+Supported builtins include `attrNames`, `attrValues`, `listToAttrs`, `hasAttr`,
+`getAttr`, `removeAttrs`, `map`, `genList`, `foldl'`, `filter`, `length`,
+`head`, `tail`, `elemAt`, `concatLists`, `concatStringsSep`, `toString`,
+`toJSON`, `fromJSON`, `hashString`, `hashFile`, `readFile`, `readDir`,
+`pathExists`, `baseNameOf`, `dirOf`, `placeholder`, `derivationStrict`,
+`derivation`, `toFile`, `getContext`, `hasContext`, `unsafeDiscardStringContext`,
+`appendContext`, `seq`, `throw`, `abort`, `typeOf`, `isNull`, `isBool`, `isInt`,
+`isFloat`, `isString`, `isPath`, `isList`, `isAttrs`, `isFunction`, and
+`storeDir`.
+
+Plain and JSON output include a final newline. Raw strings are emitted
+unchanged. See [ADR 0012](ADRs/0012-lazy-stack-vm.md) and
+[ADR 0013](ADRs/0013-builtins-string-contexts-and-derivations.md).
+
+Pure `eval --expr` runs in `Native` mode by default. Set `NIX_RS_SHADOW=eval`
+(without `eval` in `NIX_RS_NATIVE`) to compare native stdout and exit status
+against bootstrap Nix, including derivations. Native mode reports unsupported
+operations locally without retrying bootstrap Nix. File installables, flake
+installables, `--impure` evaluations, and `search` remain passthrough.

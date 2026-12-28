@@ -6,6 +6,8 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Core Nix `builtins` suite (`attrNames`, `listToAttrs`, `map`, `genList`, `foldl'`, `filter`, `toJSON`, `fromJSON`, `hashString`, `hashFile`, `readFile`, `readDir`, `pathExists`, `placeholder`, `derivationStrict`, `derivation`, `toFile`, `getContext`, `hasContext`, `unsafeDiscardStringContext`, `appendContext`, and type/path/attr helpers), string contexts, path values, and bit-for-bit native derivation instantiation in `nix-rs-eval`. See [ADR 0013](docs/ADRs/0013-builtins-string-contexts-and-derivations.md).
+- Pure-Rust streaming MD5 and SHA-1 digests, `Hash::parse_nix` (SRI, `algo:digest`, hex, Nix32, base64), and `placeholder` in `nix-rs-core`.
 - A heap-backed Nix VM with lazy, memoized thunks and cycle detection. See [ADR 0012](docs/ADRs/0012-lazy-stack-vm.md).
 - Native Nix bytecode compiler and disassembler in `nix-rs-eval`, with lazy bindings, closure captures, dynamic scopes and source maps. See [ADR 0011](docs/ADRs/0011-eval-bytecode.md).
 - Native Nix lexer and arena-backed expression parser in `nix-rs-eval`, with byte spans, source diagnostics and lazy string decoding. See [ADR 0010](docs/ADRs/0010-nix-syntax.md).
@@ -23,6 +25,8 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- The `eval` subsystem now defaults to `Native` for pure `eval --expr` evaluations (including derivations) after passing 100% of the differential oracle. File/flake installables, `--impure`, and `search` remain `Passthrough`. See the [migration notes](docs/BREAKING_CHANGES.md) and [supported expressions](docs/COMPAT_MATRIX.md#expression-evaluation).
+- `nix_rs_core::Hash` and `HashAlgorithm` added `Md5` and `Sha1` variants. See the [migration notes](docs/BREAKING_CHANGES.md).
 - `eval --expr` now honors `NIX_RS_SHADOW=eval` and `NIX_RS_NATIVE=eval`. Default dispatch remains passthrough. See [supported expressions](docs/COMPAT_MATRIX.md#expression-evaluation).
 - Rust literals for `bytecode::Program` now require `lambda_names` for named function output. See the [migration notes](docs/BREAKING_CHANGES.md).
 - The `store` subsystem now defaults to Native for `path-info` after passing `ShadowVerify` against live upstream Nix store paths. Other `store` and `copy` operations remain Passthrough. See the [migration notes](docs/BREAKING_CHANGES.md) for flake installables and remote stores.

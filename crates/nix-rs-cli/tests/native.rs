@@ -59,7 +59,8 @@ fn modes_are_selected_per_subsystem_with_native_taking_precedence() {
     let status = String::from_utf8(output.stdout).unwrap();
     assert!(status.contains(r#""hash":"native""#));
     assert!(status.contains(r#""nar":"shadow""#));
-    assert!(status.contains(r#""eval":"passthrough""#));
+    assert!(status.contains(r#""eval":"native""#));
+    assert!(status.contains(r#""build":"passthrough""#));
 
     let output = cli()
         .env("NIX_RS_SHADOW", "hash,nar")

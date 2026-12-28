@@ -23,6 +23,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- `eval --expr` now honors `NIX_RS_SHADOW=eval` and `NIX_RS_NATIVE=eval`. Default dispatch remains passthrough. See [supported expressions](docs/COMPAT_MATRIX.md#expression-evaluation).
 - Rust literals for `bytecode::Program` now require `lambda_names` for named function output. See the [migration notes](docs/BREAKING_CHANGES.md).
 - The `store` subsystem now defaults to Native for `path-info` after passing `ShadowVerify` against live upstream Nix store paths. Other `store` and `copy` operations remain Passthrough. See the [migration notes](docs/BREAKING_CHANGES.md) for flake installables and remote stores.
 - `derivation show` now reads local `.drv` files by default. See the [migration notes](docs/BREAKING_CHANGES.md) for flake, expression and store-backed workflows.

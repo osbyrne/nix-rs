@@ -8,6 +8,7 @@
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
 | `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
+| `eval --expr` | Passthrough | Opt in with `NIX_RS_SHADOW=eval` or `NIX_RS_NATIVE=eval` for pure expressions in plain, `--json` or `--raw` output. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
@@ -56,3 +57,19 @@ selects Determinate Nix metadata. With lazy trees enabled, the source NAR
 and store path are omitted. Use `--lazy-trees` or `--no-lazy-trees` to
 explicitly select either Determinate mode. Other Nix configuration sources,
 custom stores and remote root flakes require passthrough.
+
+## Expression evaluation
+
+The native VM executes arithmetic, comparisons, lazy lists and attribute
+sets, functions and patterns, recursive bindings, `with`, and context-free
+string interpolation. The initial builtins include `map`, `genList`,
+`toString`, `length`, `head`, `tail`, `elemAt`, `seq` and `throw`.
+Plain and JSON output include a final newline. Raw strings are emitted
+unchanged. See [ADR 0012](ADRs/0012-lazy-stack-vm.md) for memory limits.
+
+Shadow mode compares native stdout and exit status with bootstrap Nix.
+Expressions containing a global reference to `derivation` or
+`derivationStrict` remain in passthrough during shadow verification until
+derivation instantiation is implemented. Telemetry reports these separately.
+Native mode reports unsupported operations locally, including paths, store
+access and other builtins. File and flake installables remain passthrough.

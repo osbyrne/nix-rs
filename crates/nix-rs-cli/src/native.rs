@@ -7,8 +7,8 @@ use std::path::Path;
 
 use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
 
-#[derive(Clone, Copy, PartialEq)]
 pub enum Command {
+    Eval(Result<Box<super::eval::Expression>, String>),
     HashFile,
     HashPath,
     Pack,
@@ -26,8 +26,11 @@ enum Format {
 }
 
 impl Command {
-    pub fn identify(args: &[OsString]) -> Option<Self> {
+    pub fn identify(args: &[OsString], mode: nix_rs_core::DispatchMode) -> Option<Self> {
         let group = super::command_index(args)?;
+        if args[group] == "eval" {
+            return super::eval::identify(&args[group + 1..], mode);
+        }
         if args[group].to_str()? == "path-info" {
             return Some(Self::PathInfo);
         }
@@ -52,20 +55,23 @@ impl Command {
         terminal: bool,
         shadow_stdin: Option<std::process::ChildStdin>,
     ) -> Result<(), String> {
-        if self == Self::FlakeMetadata {
+        if let Self::Eval(expr) = self {
+            return expr?.run(out);
+        }
+        if matches!(self, Self::FlakeMetadata) {
             return super::metadata::run(args, out, terminal);
         }
-        if self == Self::PathInfo {
+        if matches!(self, Self::PathInfo) {
             return super::path_info::run(args, out, terminal, shadow_stdin);
         }
-        let show = self == Self::DerivationShow;
+        let show = matches!(self, Self::DerivationShow);
         let hash = matches!(self, Self::HashFile | Self::HashPath);
         let mut recursive = false;
         let mut stdin = false;
         let mut pretty = show && terminal;
         let mut algo = HashAlgorithm::Sha256;
         let mut format = Format::Sri;
-        let mut method = if self == Self::HashFile {
+        let mut method = if matches!(self, Self::HashFile) {
             FileIngestionMethod::Flat
         } else {
             FileIngestionMethod::Recursive
@@ -95,7 +101,7 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
-                        Self::FlakeMetadata | Self::PathInfo => unreachable!(),
+                        Self::Eval(_) | Self::FlakeMetadata | Self::PathInfo => unreachable!(),
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",
                         Self::HashPath => "hash path [--algo sha256|sha512] [--mode nar|flat] [--format sri|base16|nix32|base64] paths...",
                         Self::DerivationShow => "derivation show [-r|--recursive] [--pretty|--no-pretty] [--stdin] paths...",
@@ -113,15 +119,15 @@ impl Command {
                     return Err(format!("{flag} is unsupported for local derivations"))
                 }
                 "--type" if hash => algo = algorithm(value()?)?,
-                "--algo" if self == Self::HashPath => algo = algorithm(value()?)?,
-                "--mode" if self == Self::HashPath => {
+                "--algo" if matches!(self, Self::HashPath) => algo = algorithm(value()?)?,
+                "--mode" if matches!(self, Self::HashPath) => {
                     method = match value()? {
                         "nar" => FileIngestionMethod::Recursive,
                         "flat" => FileIngestionMethod::Flat,
                         other => return Err(format!("unknown ingestion method '{other}'")),
                     }
                 }
-                "--format" if self == Self::HashPath => {
+                "--format" if matches!(self, Self::HashPath) => {
                     format = match value()? {
                         "sri" => Format::Sri,
                         "base16" => Format::Base16,
@@ -157,7 +163,7 @@ impl Command {
             }
             return super::derivation::show(paths, recursive, pretty, out);
         }
-        if self == Self::Pack {
+        if matches!(self, Self::Pack) {
             let [path] = paths.as_slice() else {
                 return Err("nar pack expects exactly one path".into());
             };

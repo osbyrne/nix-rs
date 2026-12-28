@@ -151,3 +151,64 @@ and registered in the local store's SQLite database (`db.sqlite`). Host
 resolved and bind-mounted read-only inside the sandbox. Flake installables,
 `--expr`, and `--file` builds remain passthrough. See
 [ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md).
+
+## Evaluation benchmark history
+
+```sh
+forge build --release
+python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs
+```
+
+The [suite](../bench/compat_bench.py) writes one JSON report to stdout and
+updates the table for the current Git commit, suite version and platform.
+Redirect stdout to save the complete results, including the evaluated values,
+derivation paths and errors. Use `--bootstrap-nix PATH` to select upstream Nix
+and `--runs N` to change the sample count (default 3).
+
+The first run may download a hash-pinned nixpkgs archive before measurement.
+Both CLIs then evaluate offline with the flake evaluation cache disabled,
+the same `NIX_PATH`, and local [flake inputs](../bench/compat/flake.nix).
+Package selection targets `x86_64-linux` with empty configuration and overlays.
+The suite forces native evaluation and disables bootstrap fallback in nix-rs.
+
+Each case counts once toward `compat_pct`. JSON must match exactly after
+normalizing whitespace and object key order. Derivation checks compare the
+complete `.drv` store path including its 32-character hash. The nixpkgs
+package score is a subset of the derivation score. Errors, timeouts and
+unstable outputs count as misses. An invalid upstream baseline stops the run
+before the matrix changes.
+
+The tables show median wall time (ms), user plus system CPU time (ms) and
+peak RSS (KiB) after one warm-up per CLI. Linux uses GNU `time` on PATH for
+separate RSS samples to avoid inheriting Python's memory footprint. Timings
+include CLI startup and exclude external daemon CPU and memory. Speedup is
+Nix wall time divided by nix-rs wall time. RSS ratio is nix-rs peak RSS
+divided by Nix peak RSS. Only matching results receive ratios.
+
+<!-- compat-bench-v1 a66a50f48e80a3a2b1fde6b19df8edab93edfcef Linux-x86_64 -->
+### nix-rs 0.0.20 · `a66a50f48e80` · Linux-x86_64
+
+Suite v1 ran at 2026-12-28T17:39:20+00:00 with nix (Determinate Nix 3.26.0) 2.36.1, `nixos-27.05pre1152056.08188e722768` and 3 measured runs per case.
+
+**Compatibility 8/12 (66.67%)** · JSON 5/5 (100.00%) · `.drv` 3/7 (42.86%) · nixpkgs `.drv` 0/4 (0.00%)
+
+| Case | Check | Result | Nix wall / CPU / RSS | nix-rs wall / CPU / RSS | Speedup | RSS ratio |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `expr/manifest` | json | match | 43.72 / 39.11 / 40840 | 2.44 / 1.99 / 5176 | 17.912× | 0.127× |
+| `expr/wrapper` | drv | match | 86.31 / 39.12 / 40832 | 2.40 / 2.05 / 5460 | 35.932× | 0.134× |
+| `lib/services` | json | match | 46.11 / 41.65 / 41572 | 7.73 / 7.29 / 7708 | 5.963× | 0.185× |
+| `lib/build-matrix` | json | match | 47.00 / 42.29 / 41468 | 9.64 / 9.71 / 7912 | 4.877× | 0.191× |
+| `nixpkgs/versions` | json | match | 253.90 / 198.64 / 84960 | 514.62 / 589.75 / 240552 | 0.493× | 2.831× |
+| `nixpkgs/hello` | drv | error | 629.88 / 562.70 / 108128 | — | — | — |
+| `nixpkgs/jq` | drv | error | 606.75 / 597.17 / 108796 | — | — | — |
+| `nixpkgs/ripgrep` | drv | error | 925.60 / 1219.80 / 166576 | — | — | — |
+| `nixpkgs/direnv` | drv | error | 1005.71 / 1422.19 / 173924 | — | — | — |
+| `flake/manifest` | drv | match | 88.61 / 41.50 / 41712 | 3.87 / 2.90 / 5828 | 22.890× | 0.140× |
+| `flake/ci` | json | match | 87.34 / 40.50 / 41344 | 3.50 / 3.05 / 5684 | 24.968× | 0.137× |
+| `flake/shell` | drv | match | 90.43 / 43.11 / 41728 | 3.15 / 2.82 / 6172 | 28.735× | 0.148× |
+<!-- /compat-bench-v1 a66a50f48e80a3a2b1fde6b19df8edab93edfcef Linux-x86_64 -->
+
+At `a66a50f48e80`, nix-rs read all four package names and versions correctly.
+Evaluating their `.drv` paths reached `stage0-posix/hex0.nix`, where the
+native evaluator could not resolve `<nix/fetchurl.nix>`. All four errors
+count toward the compatibility score.

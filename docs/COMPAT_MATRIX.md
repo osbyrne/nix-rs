@@ -151,3 +151,36 @@ and registered in the local store's SQLite database (`db.sqlite`). Host
 resolved and bind-mounted read-only inside the sandbox. Flake installables,
 `--expr`, and `--file` builds remain passthrough. See
 [ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md).
+
+## Evaluation benchmark history
+
+```sh
+forge build --release
+python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs
+```
+
+The [suite](../bench/compat_bench.py) writes one JSON report to stdout and
+updates the table for the current Git commit, suite version and platform.
+Redirect stdout to save the complete results, including the evaluated values,
+derivation paths and errors. Use `--bootstrap-nix PATH` to select upstream Nix
+and `--runs N` to change the sample count (default 3).
+
+The first run may download a hash-pinned nixpkgs archive before measurement.
+Both CLIs then evaluate offline with the flake evaluation cache disabled,
+the same `NIX_PATH`, and local [flake inputs](../bench/compat/flake.nix).
+Package selection targets `x86_64-linux` with empty configuration and overlays.
+The suite forces native evaluation and disables bootstrap fallback in nix-rs.
+
+Each case counts once toward `compat_pct`. JSON must match exactly after
+normalizing whitespace and object key order. Derivation checks compare the
+complete `.drv` store path including its 32-character hash. The nixpkgs
+package score is a subset of the derivation score. Errors, timeouts and
+unstable outputs count as misses. An invalid upstream baseline stops the run
+before the matrix changes.
+
+The tables show median wall time (ms), user plus system CPU time (ms) and
+peak RSS (KiB) after one warm-up per CLI. Linux uses GNU `time` on PATH for
+separate RSS samples to avoid inheriting Python's memory footprint. Timings
+include CLI startup and exclude external daemon CPU and memory. Speedup is
+Nix wall time divided by nix-rs wall time. RSS ratio is nix-rs peak RSS
+divided by Nix peak RSS. Only matching results receive ratios.

@@ -54,6 +54,7 @@ See the [CLI compatibility matrix](docs/COMPAT_MATRIX.md) for supported hash for
 ```bash
 python3 oracle/differential.py --nix-rs ./target/release/nix-rs
 python3 bench/run_bench.py --nix-rs ./target/release/nix-rs --label v0.0.1
+python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs
 ```
 
 See [PLAN.md](PLAN.md) for the complete multi-phase roadmap and [AGENTS.md](AGENTS.md) for autonomous contributor rules.

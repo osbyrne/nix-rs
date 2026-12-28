@@ -6,5 +6,8 @@ license.workspace = true
 description = "Derivation build scheduler, sandbox, and CA derivations"
 
 [dependencies]
+libc = "0.2"
 nix-rs-core = { workspace = true }
 nix-rs-store = { workspace = true }
+rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }
+tempfile = "3"

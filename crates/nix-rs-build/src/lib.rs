@@ -1,3 +1,33 @@
-//! Phase 5 target: Derivation DAG build scheduler, Linux/Darwin sandbox, and CA derivations.
+//! Native Nix derivation DAG build scheduler and Linux namespace sandbox.
+//!
+//! Provides:
+//! - [`BuildDag`] — transitive `.drv` dependency resolution, cycle detection,
+//!   already-valid pruning, topological ordering, and critical-path priority scoring.
+//! - [`BuildScheduler`] — parallel work-stealing DAG executor with dynamic
+//!   `NIX_BUILD_CORES` allocation, fail-fast cancellation, `--keep-going`,
+//!   wall-clock/silence timeouts, and structured lifecycle events.
+//! - [`SandboxConfig`] / [`SandboxMode`] — zero-allocation post-fork Linux
+//!   `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC`
+//!   sandbox with `pivot_root`, read-only bind-mounted store closures, loopback-only
+//!   networking, scrubbed environment, and guaranteed RAII temp-dir teardown.
+//! - [`LocalBuildStore`] — local physical store with Nix-compatible SQLite
+//!   registration (`ValidPaths`/`Refs`), host backing-store closure expansion, and
+//!   atomic output verification + publication.
 
-pub const STATUS: &str = "passthrough";
+pub mod dag;
+pub mod error;
+pub mod sandbox;
+pub mod scheduler;
+pub mod store;
+pub mod verify;
+
+pub use dag::{BuildDag, BuildTarget, DrvNode};
+pub use error::{BuildError, BuildResult};
+pub use sandbox::{SandboxConfig, SandboxMode, SandboxPathMapping};
+pub use scheduler::{
+    BuildConfig, BuildEvent, BuildEventHook, BuildReport, BuildScheduler, BuiltDerivation,
+};
+pub use store::{remove_dir_all_force, BackingStore, BuiltPathInfo, LocalBuildStore, SharedBuildStore};
+pub use verify::{canonicalize_tree, hash_nar_with_size, ReferenceScanner};
+
+pub const STATUS: &str = "native-scheduler-sandbox";

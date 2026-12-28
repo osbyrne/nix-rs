@@ -1748,6 +1748,13 @@ impl WorkerVm<'_, '_> {
                 }
                 let path = make_text_path(DEFAULT_STORE_DIR, &name, content.text.as_bytes(), &refs)
                     .map_err(|e| format!("invalid toFile name '{name}': {e}"))?;
+                self.shared
+                    .heap
+                    .text_files
+                    .write()
+                    .unwrap()
+                    .entry(path.clone())
+                    .or_insert_with(|| content.text.as_bytes().to_vec());
                 let ctx = StringContext::from_single(ContextElement::Plain(path.clone()));
                 self.push_nix_string(NixString::with_context(path.as_str(), ctx));
             }

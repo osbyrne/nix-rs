@@ -750,6 +750,8 @@ pub(super) struct SharedHeap {
     pub(super) lists: ShardedArena<Vec<Value>>,
     pub(super) sets: ShardedArena<SetSlot>,
     pub(super) derivations: RwLock<BTreeMap<StorePath, Derivation>>,
+    pub(super) copied_paths: RwLock<BTreeMap<StorePath, PathBuf>>,
+    pub(super) text_files: RwLock<BTreeMap<StorePath, Vec<u8>>>,
     wait_stripes: Box<[WaitStripe]>,
     pub(super) wait_graph: WaitGraph,
 }
@@ -773,6 +775,8 @@ impl SharedHeap {
             lists: ShardedArena::new(num_workers),
             sets: ShardedArena::new(num_workers),
             derivations: RwLock::new(BTreeMap::new()),
+            copied_paths: RwLock::new(BTreeMap::new()),
+            text_files: RwLock::new(BTreeMap::new()),
             wait_stripes,
             wait_graph: WaitGraph::new(num_workers),
         }

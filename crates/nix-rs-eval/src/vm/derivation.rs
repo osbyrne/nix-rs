@@ -4,7 +4,8 @@
 use super::{
     call::Builtin,
     context::{ContextElement, NixString, StringContext},
-    Attrs, CoerceMode, Result, Task, Thunk, Value, Vm,
+    heap::{ArenaId, ThunkExpr},
+    Attrs, CoerceMode, Result, Task, Value, WorkerVm,
 };
 use nix_rs_core::{
     derivation::{ContentAlgorithm, Derivation, HashModulo, Output as DrvOutput},
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(super) struct DrvBuild {
-    attrs: usize,
+    attrs: ArenaId,
     phase: DrvPhase,
     name: String,
     system: String,
@@ -30,7 +31,7 @@ pub(super) struct DrvBuild {
     output_hash_mode: Option<String>,
     env: BTreeMap<Vec<u8>, Vec<u8>>,
     context: StringContext,
-    pending_list: Option<(usize, usize)>,
+    pending_list: Option<(ArenaId, usize)>,
     pending_env: Vec<(Arc<str>, Value)>,
     pending_key: Option<Arc<str>>,
     structured_filtered: Attrs,
@@ -57,14 +58,15 @@ enum DrvPhase {
 }
 
 pub(super) struct DrvWrapperState {
-    drv_attrs: usize,
-    list: Option<(usize, usize)>,
+    drv_attrs: ArenaId,
+    list: Option<(ArenaId, usize)>,
     outputs: Vec<String>,
 }
 
-impl Vm<'_> {
-    pub(super) fn start_derivation_strict(&mut self, attrs: usize) -> Result<()> {
-        let name_val = *self.sets[attrs]
+impl WorkerVm<'_, '_> {
+    pub(super) fn start_derivation_strict(&mut self, attrs: ArenaId) -> Result<()> {
+        let name_val = *self
+            .set_attrs(attrs)
             .get("name")
             .ok_or("required attribute 'name' missing")?;
         let id = self.drv_builds.len();
@@ -123,7 +125,8 @@ impl Vm<'_> {
                 }
                 self.drv_builds[id].name = name;
                 let attrs = self.drv_builds[id].attrs;
-                let system_val = *self.sets[attrs]
+                let system_val = *self
+                    .set_attrs(attrs)
                     .get("system")
                     .ok_or("required attribute 'system' missing")?;
                 self.drv_builds[id].phase = DrvPhase::GotSystem;
@@ -135,7 +138,8 @@ impl Vm<'_> {
                 let system = self.string_no_context(val)?.to_string();
                 self.drv_builds[id].system = system;
                 let attrs = self.drv_builds[id].attrs;
-                let builder_val = *self.sets[attrs]
+                let builder_val = *self
+                    .set_attrs(attrs)
                     .get("builder")
                     .ok_or("required attribute 'builder' missing")?;
                 self.drv_builds[id].phase = DrvPhase::GotBuilder;
@@ -149,7 +153,7 @@ impl Vm<'_> {
                 self.drv_builds[id].builder = s.text.to_string();
                 self.drv_builds[id].context.extend_from(&s.context);
                 let attrs = self.drv_builds[id].attrs;
-                if let Some(&v) = self.sets[attrs].get("__ignoreNulls") {
+                if let Some(&v) = self.set_attrs(attrs).get("__ignoreNulls") {
                     self.drv_builds[id].phase = DrvPhase::GotIgnoreNulls;
                     self.stack.push(v);
                     self.work.push(Task::DrvStrictStep(id));
@@ -221,7 +225,7 @@ impl Vm<'_> {
                 }
                 if self.drv_builds[id].output_hash.is_some() {
                     let attrs = self.drv_builds[id].attrs;
-                    if let Some(&v) = self.sets[attrs].get("outputHashAlgo") {
+                    if let Some(&v) = self.set_attrs(attrs).get("outputHashAlgo") {
                         self.drv_builds[id].phase = DrvPhase::GotOutputHashAlgo;
                         self.stack.push(v);
                         self.work.push(Task::DrvStrictStep(id));
@@ -296,7 +300,7 @@ impl Vm<'_> {
 
     fn drv_check_structured(&mut self, id: usize) -> Result<()> {
         let attrs = self.drv_builds[id].attrs;
-        if let Some(&v) = self.sets[attrs].get("__structuredAttrs") {
+        if let Some(&v) = self.set_attrs(attrs).get("__structuredAttrs") {
             self.drv_builds[id].phase = DrvPhase::GotStructuredAttrs;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
@@ -308,7 +312,7 @@ impl Vm<'_> {
 
     fn drv_check_outputs(&mut self, id: usize) -> Result<()> {
         let attrs = self.drv_builds[id].attrs;
-        if let Some(&v) = self.sets[attrs].get("outputs") {
+        if let Some(&v) = self.set_attrs(attrs).get("outputs") {
             self.drv_builds[id].phase = DrvPhase::GotOutputsList;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
@@ -321,8 +325,8 @@ impl Vm<'_> {
 
     fn drv_next_output(&mut self, id: usize) -> Result<()> {
         let (list_id, idx) = self.drv_builds[id].pending_list.unwrap();
-        if idx < self.lists[list_id].len() {
-            let item = self.lists[list_id][idx];
+        if idx < self.list_items(list_id).len() {
+            let item = self.list_items(list_id)[idx];
             self.drv_builds[id].pending_list = Some((list_id, idx + 1));
             self.drv_builds[id].phase = DrvPhase::OutputsItem;
             self.stack.push(item);
@@ -339,7 +343,7 @@ impl Vm<'_> {
 
     fn drv_check_args(&mut self, id: usize) -> Result<()> {
         let attrs = self.drv_builds[id].attrs;
-        if let Some(&v) = self.sets[attrs].get("args") {
+        if let Some(&v) = self.set_attrs(attrs).get("args") {
             self.drv_builds[id].phase = DrvPhase::GotArgsList;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
@@ -351,8 +355,8 @@ impl Vm<'_> {
 
     fn drv_next_arg(&mut self, id: usize) -> Result<()> {
         let (list_id, idx) = self.drv_builds[id].pending_list.unwrap();
-        if idx < self.lists[list_id].len() {
-            let item = self.lists[list_id][idx];
+        if idx < self.list_items(list_id).len() {
+            let item = self.list_items(list_id)[idx];
             self.drv_builds[id].pending_list = Some((list_id, idx + 1));
             self.drv_builds[id].phase = DrvPhase::ArgsItem;
             self.stack.push(item);
@@ -367,7 +371,7 @@ impl Vm<'_> {
 
     fn drv_check_output_hash(&mut self, id: usize) -> Result<()> {
         let attrs = self.drv_builds[id].attrs;
-        if let Some(&v) = self.sets[attrs].get("outputHash") {
+        if let Some(&v) = self.set_attrs(attrs).get("outputHash") {
             self.drv_builds[id].phase = DrvPhase::GotOutputHash;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
@@ -379,7 +383,7 @@ impl Vm<'_> {
 
     fn drv_check_output_hash_mode(&mut self, id: usize) -> Result<()> {
         let attrs = self.drv_builds[id].attrs;
-        if let Some(&v) = self.sets[attrs].get("outputHashMode") {
+        if let Some(&v) = self.set_attrs(attrs).get("outputHashMode") {
             self.drv_builds[id].phase = DrvPhase::GotOutputHashMode;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
@@ -395,29 +399,37 @@ impl Vm<'_> {
         let ignore_nulls = self.drv_builds[id].ignore_nulls;
         if structured {
             if ignore_nulls {
-                let mut entries: Vec<_> = self.sets[attrs]
+                let mut entries: Vec<_> = self
+                    .set_attrs(attrs)
                     .iter()
-                    .filter(|(k, _)| !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls"))
+                    .filter(|(k, _)| {
+                        !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls")
+                    })
                     .map(|(k, &v)| (k.clone(), v))
                     .collect();
                 entries.reverse();
                 self.drv_builds[id].pending_env = entries;
                 self.drv_next_structured_filter(id);
             } else {
-                let filtered: Attrs = self.sets[attrs]
+                let filtered: Attrs = self
+                    .set_attrs(attrs)
                     .iter()
-                    .filter(|(k, _)| !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls"))
+                    .filter(|(k, _)| {
+                        !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls")
+                    })
                     .map(|(k, &v)| (k.clone(), v))
                     .collect();
-                let set_id = self.sets.len();
-                self.sets.push(filtered);
+                let set_id = self.alloc_set(filtered);
                 self.drv_builds[id].phase = DrvPhase::GotStructuredJson;
                 self.start_json_render(Value::Set(set_id), Task::DrvStrictStep(id));
             }
         } else {
-            let mut entries: Vec<_> = self.sets[attrs]
+            let mut entries: Vec<_> = self
+                .set_attrs(attrs)
                 .iter()
-                .filter(|(k, _)| !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls"))
+                .filter(|(k, _)| {
+                    !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls")
+                })
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
             entries.reverse();
@@ -435,8 +447,7 @@ impl Vm<'_> {
             self.work.push(Task::DrvStrictStep(id));
         } else {
             let filtered = std::mem::take(&mut self.drv_builds[id].structured_filtered);
-            let set_id = self.sets.len();
-            self.sets.push(filtered);
+            let set_id = self.alloc_set(filtered);
             self.drv_builds[id].phase = DrvPhase::GotStructuredJson;
             self.start_json_render(Value::Set(set_id), Task::DrvStrictStep(id));
         }
@@ -462,7 +473,7 @@ impl Vm<'_> {
     }
 
     fn load_drv(&self, path: &StorePath) -> Result<Derivation> {
-        if let Some(drv) = self.derivations.get(path) {
+        if let Some(drv) = self.shared.heap.derivations.read().unwrap().get(path) {
             return Ok(drv.clone());
         }
         let bytes = std::fs::read(path.as_str())
@@ -599,7 +610,12 @@ impl Vm<'_> {
             make_text_path(DEFAULT_STORE_DIR, &format!("{name}.drv"), &aterm, &refs)
                 .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
 
-        self.derivations.insert(drv_path.clone(), drv);
+        self.shared
+            .heap
+            .derivations
+            .write()
+            .unwrap()
+            .insert(drv_path.clone(), drv);
 
         let mut result = Attrs::new();
         let drv_path_str = self.alloc_string(NixString::with_context(
@@ -621,8 +637,8 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn start_derivation_wrapper(&mut self, drv_attrs: usize) -> Result<()> {
-        if let Some(&outputs_val) = self.sets[drv_attrs].get("outputs") {
+    pub(super) fn start_derivation_wrapper(&mut self, drv_attrs: ArenaId) -> Result<()> {
+        if let Some(&outputs_val) = self.set_attrs(drv_attrs).get("outputs") {
             let id = self.drv_wrappers.len();
             self.drv_wrappers.push(DrvWrapperState {
                 drv_attrs,
@@ -652,8 +668,8 @@ impl Vm<'_> {
             self.drv_wrappers[id].outputs.push(out);
         }
         let (list_id, idx) = self.drv_wrappers[id].list.unwrap();
-        if idx < self.lists[list_id].len() {
-            let item = self.lists[list_id][idx];
+        if idx < self.list_items(list_id).len() {
+            let item = self.list_items(list_id)[idx];
             self.drv_wrappers[id].list = Some((list_id, idx + 1));
             self.stack.push(item);
             self.work.push(Task::DrvWrapperOutputs(id));
@@ -667,31 +683,28 @@ impl Vm<'_> {
 
     fn finish_derivation_wrapper(
         &mut self,
-        drv_attrs: usize,
+        drv_attrs: ArenaId,
         outputs: Vec<String>,
     ) -> Result<()> {
         if outputs.is_empty() {
             return Err("derivation outputs list cannot be empty".into());
         }
-        let strict_thunk = self.thunk(Thunk::Apply(
+        let strict_thunk = self.thunk(ThunkExpr::Apply(
             Value::Builtin(Builtin::DerivationStrict),
             Value::Set(drv_attrs),
         ));
         let drv_path_key = self.alloc_string(NixString::plain("drvPath"));
-        let drv_path_thunk = self.thunk(Thunk::Select(strict_thunk, drv_path_key));
+        let drv_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, drv_path_key));
         let type_str = self.alloc_string(NixString::plain("derivation"));
 
         let mut set_ids = Vec::with_capacity(outputs.len());
         for _ in &outputs {
-            let sid = self.sets.len();
-            self.sets.push(Attrs::new());
-            set_ids.push(sid);
+            set_ids.push(self.alloc_set(Attrs::new()));
         }
         let all_values: Vec<Value> = set_ids.iter().map(|&sid| Value::Set(sid)).collect();
-        let all_list = Value::List(self.lists.len());
-        self.lists.push(all_values);
+        let all_list = Value::List(self.alloc_list(all_values));
 
-        let mut common = self.sets[drv_attrs].clone();
+        let mut common = self.set_attrs(drv_attrs).clone();
         // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
         let mut seen = BTreeSet::new();
         for (out_name, &sid) in outputs.iter().zip(&set_ids) {
@@ -705,12 +718,15 @@ impl Vm<'_> {
         for (out_name, &sid) in outputs.iter().zip(&set_ids) {
             let mut set = common.clone();
             let out_key = self.alloc_string(NixString::plain(out_name.as_str()));
-            let out_path_thunk = self.thunk(Thunk::Select(strict_thunk, out_key));
+            let out_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, out_key));
             set.insert("outPath".into(), out_path_thunk);
             set.insert("drvPath".into(), drv_path_thunk);
             set.insert("type".into(), Value::String(type_str));
             set.insert("outputName".into(), Value::String(out_key));
-            self.sets[sid] = set;
+            // SAFETY: None of `set_ids` have been published to any other thread yet.
+            unsafe {
+                *self.set_attrs_mut_unshared(sid) = set;
+            }
         }
         self.stack.push(Value::Set(set_ids[0]));
         Ok(())

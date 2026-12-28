@@ -1,19 +1,22 @@
 use super::{
     context::{ContextElement, NixString, StringContext},
-    Attrs, CoerceMode, Result, Task, Thunk, Value, Vm,
+    heap::{ArenaId, SetSlot, SharedHeap, ThunkExpr},
+    pool::BatchKind,
+    Attrs, CoerceMode, Result, Task, Value, WorkerVm,
 };
 use crate::bytecode::ChunkKind;
 use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath, DEFAULT_STORE_DIR};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
     // Core evaluation & lists
-    ToString,
+    ToString = 0,
     Map,
     GenList,
     Foldl,
@@ -25,6 +28,8 @@ pub(super) enum Builtin {
     ConcatLists,
     ConcatStringsSep,
     Seq,
+    DeepSeq,
+    Parallel,
     Throw,
     Abort,
     // Attribute sets
@@ -69,8 +74,8 @@ pub(super) enum Builtin {
 
 use Builtin::*;
 
-const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
-    // (variant, name, arity, is_top_level_global)
+pub(super) const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
+    // (variant, name, arity, is_top_level_global) — MUST match #[repr(u8)] order!
     (ToString, "toString", 1, true),
     (Map, "map", 2, true),
     (GenList, "genList", 2, false),
@@ -83,6 +88,8 @@ const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
     (ConcatLists, "concatLists", 1, false),
     (ConcatStringsSep, "concatStringsSep", 2, false),
     (Seq, "seq", 2, false),
+    (DeepSeq, "deepSeq", 2, false),
+    (Parallel, "parallel", 2, false),
     (Throw, "throw", 1, true),
     (Abort, "abort", 1, true),
     (AttrNames, "attrNames", 1, false),
@@ -126,48 +133,93 @@ const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
 ];
 
 impl Builtin {
-    pub(super) fn name(self) -> &'static str {
-        BUILTINS.iter().find(|(b, _, _, _)| *b == self).unwrap().1
+    #[inline]
+    pub(super) fn from_u8(code: u8) -> Self {
+        BUILTINS[code as usize].0
     }
 
-    pub(super) fn arity(self) -> usize {
-        BUILTINS.iter().find(|(b, _, _, _)| *b == self).unwrap().2
+    #[inline]
+    pub(super) fn name(self) -> &'static str {
+        BUILTINS[self as usize].1
     }
+
+    #[inline]
+    pub(super) fn arity(self) -> usize {
+        BUILTINS[self as usize].2
+    }
+}
+
+pub(super) fn build_globals(heap: &SharedHeap) -> Attrs {
+    let store_dir = heap.strings.push(0, NixString::plain(DEFAULT_STORE_DIR));
+    let mut builtins = Attrs::from([
+        ("true".into(), Value::Bool(true)),
+        ("false".into(), Value::Bool(false)),
+        ("null".into(), Value::Null),
+    ]);
+    let mut globals = builtins.clone();
+    builtins.insert("storeDir".into(), Value::String(store_dir));
+    globals.insert("__storeDir".into(), Value::String(store_dir));
+    for &(builtin, name, _, is_global) in BUILTINS {
+        builtins.insert(name.into(), Value::Builtin(builtin));
+        let global = if is_global {
+            name.to_owned()
+        } else {
+            format!("__{name}")
+        };
+        globals.insert(global.into(), Value::Builtin(builtin));
+    }
+    let set_id = heap.sets.push(0, SetSlot::new(Attrs::new()));
+    let set = Value::Set(set_id);
+    builtins.insert("builtins".into(), set);
+    globals.insert("builtins".into(), set);
+    // SAFETY: `SharedHeap` is still being constructed exclusively on the main
+    // thread before any worker threads exist.
+    unsafe {
+        *heap.sets.get(set_id).as_mut_unshared() = builtins;
+    }
+    globals
 }
 
 pub(super) struct FilterState {
     pub(super) pred: Value,
-    pub(super) list: usize,
+    pub(super) list: ArenaId,
+    pub(super) index: usize,
+    pub(super) kept: Vec<Value>,
+}
+
+pub(super) struct ParallelFilterState {
+    pub(super) list: ArenaId,
+    pub(super) checks: Vec<Value>,
     pub(super) index: usize,
     pub(super) kept: Vec<Value>,
 }
 
 pub(super) struct ListToAttrsState {
-    pub(super) list: usize,
+    pub(super) list: ArenaId,
     pub(super) index: usize,
     pub(super) attrs: Attrs,
 }
 
 pub(super) struct ConcatListsState {
-    pub(super) list: usize,
+    pub(super) list: ArenaId,
     pub(super) index: usize,
     pub(super) items: Vec<Value>,
 }
 
 pub(super) struct RemoveAttrsState {
-    pub(super) set: usize,
-    pub(super) list: usize,
+    pub(super) set: ArenaId,
+    pub(super) list: ArenaId,
     pub(super) index: usize,
     pub(super) remove: Vec<Arc<str>>,
 }
 
 pub(super) struct AppendContextState {
-    pub(super) base_str: usize,
+    pub(super) base_str: ArenaId,
     pub(super) entries: Vec<(StorePath, Value)>,
     pub(super) current_path: Option<StorePath>,
-    pub(super) current_attrs: Option<usize>,
+    pub(super) current_attrs: Option<ArenaId>,
     pub(super) sub_phase: AppendSubPhase,
-    pub(super) outputs_list: Option<(usize, usize)>,
+    pub(super) outputs_list: Option<(ArenaId, usize)>,
     pub(super) context: StringContext,
 }
 
@@ -180,33 +232,7 @@ pub(super) enum AppendSubPhase {
     OutputItem,
 }
 
-impl Vm<'_> {
-    pub(super) fn install_builtins(&mut self) {
-        let store_dir = self.alloc_string(NixString::plain(DEFAULT_STORE_DIR));
-        let mut builtins = Attrs::from([
-            ("true".into(), Value::Bool(true)),
-            ("false".into(), Value::Bool(false)),
-            ("null".into(), Value::Null),
-        ]);
-        self.globals = builtins.clone();
-        builtins.insert("storeDir".into(), Value::String(store_dir));
-        self.globals
-            .insert("__storeDir".into(), Value::String(store_dir));
-        for &(builtin, name, _, is_global) in BUILTINS {
-            builtins.insert(name.into(), Value::Builtin(builtin));
-            let global = if is_global {
-                name.to_owned()
-            } else {
-                format!("__{name}")
-            };
-            self.globals.insert(global.into(), Value::Builtin(builtin));
-        }
-        let set = Value::Set(self.sets.len());
-        builtins.insert("builtins".into(), set);
-        self.globals.insert("builtins".into(), set);
-        self.sets.push(builtins);
-    }
-
+impl WorkerVm<'_, '_> {
     pub(super) fn call(&mut self) -> Result<()> {
         let n = self.stack.len();
         if !self.ready(n - 2, Task::Call)? {
@@ -214,25 +240,29 @@ impl Vm<'_> {
         }
         match self.stack[n - 2] {
             Value::Closure(id) => {
-                let (closure, _) = self.closures[id];
-                let kind = &self.program.chunks[closure.chunk].kind;
+                let (closure, _) = *self.shared.heap.closures.get(id);
+                let kind = &self.program().chunks[closure.chunk].kind;
                 if matches!(kind, ChunkKind::Pattern { .. }) && !self.ready(n - 1, Task::Call)? {
                     return Ok(());
                 }
                 let arg = self.pop();
                 self.pop();
                 let base = self.enter(closure);
-                self.cells[base] = Some(arg);
+                self.shared.heap.cells.get(base).write(arg);
                 if let ChunkKind::Pattern {
                     formals, ellipsis, ..
                 } = kind
                 {
-                    let attrs = &self.sets[arg.set()?];
+                    let attrs = self.set_attrs(arg.set()?);
                     let mut matched = 0;
                     for (i, formal) in formals.iter().enumerate() {
-                        let name = self.program.string(formal.name);
+                        let name = self.program().string(formal.name);
                         if let Some(value) = attrs.get(name) {
-                            self.cells[base + 1 + i] = Some(*value);
+                            self.shared
+                                .heap
+                                .cells
+                                .get(base.offset(1 + i))
+                                .write(*value);
                             matched += 1;
                         } else if !formal.optional {
                             return Err(format!("missing required argument '{name}'"));
@@ -244,7 +274,8 @@ impl Vm<'_> {
                 }
             }
             Value::Set(id) => {
-                let functor = *self.sets[id]
+                let functor = *self
+                    .set_attrs(id)
                     .get("__functor")
                     .ok_or("expected a function")?;
                 let arg = self.pop();
@@ -257,8 +288,7 @@ impl Vm<'_> {
                 let arg = self.pop();
                 self.pop();
                 if b.arity() > 1 {
-                    let id = self.partials.len();
-                    self.partials.push(vec![arg]);
+                    let id = self.shared.heap.partials.push(self.worker_id, vec![arg]);
                     self.stack.push(Value::Partial(b, id));
                 } else {
                     self.stack.push(arg);
@@ -268,15 +298,14 @@ impl Vm<'_> {
             Value::Partial(b, pid) => {
                 let arg = self.pop();
                 self.pop();
-                let collected = self.partials[pid].len();
-                if collected + 1 < b.arity() {
-                    let mut next = self.partials[pid].clone();
+                let prev = self.shared.heap.partials.get(pid);
+                if prev.len() + 1 < b.arity() {
+                    let mut next = prev.clone();
                     next.push(arg);
-                    let id = self.partials.len();
-                    self.partials.push(next);
+                    let id = self.shared.heap.partials.push(self.worker_id, next);
                     self.stack.push(Value::Partial(b, id));
                 } else {
-                    self.stack.extend_from_slice(&self.partials[pid]);
+                    self.stack.extend_from_slice(prev);
                     self.stack.push(arg);
                     self.work.push(Task::Builtin(b));
                 }
@@ -289,7 +318,7 @@ impl Vm<'_> {
     fn is_callable(&self, value: Value) -> bool {
         match value {
             Value::Closure(_) | Value::Builtin(_) | Value::Partial(..) => true,
-            Value::Set(id) => self.sets[id].contains_key("__functor"),
+            Value::Set(id) => self.set_attrs(id).contains_key("__functor"),
             _ => false,
         }
     }
@@ -326,11 +355,14 @@ impl Vm<'_> {
                 let Value::List(id) = self.pop() else {
                     return Err("expected a list".into());
                 };
-                let list = &self.lists[id];
+                let list = self.list_items(id);
                 match b {
                     Length => self.stack.push(Value::Int(list.len() as i64)),
                     Head => self.stack.push(*list.first().ok_or("head of empty list")?),
-                    Tail => self.push_list(list.get(1..).ok_or("tail of empty list")?.to_vec()),
+                    Tail => {
+                        let tail = list.get(1..).ok_or("tail of empty list")?.to_vec();
+                        self.push_list(tail);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -339,7 +371,7 @@ impl Vm<'_> {
                     return Ok(());
                 }
                 let set = self.pop().set()?;
-                let keys: Vec<Arc<str>> = self.sets[set].keys().cloned().collect();
+                let keys: Vec<Arc<str>> = self.set_attrs(set).keys().cloned().collect();
                 let mut items = Vec::with_capacity(keys.len());
                 for k in keys {
                     let sid = self.alloc_string(NixString::plain(k));
@@ -352,7 +384,7 @@ impl Vm<'_> {
                     return Ok(());
                 }
                 let set = self.pop().set()?;
-                let vals: Vec<Value> = self.sets[set].values().copied().collect();
+                let vals: Vec<Value> = self.set_attrs(set).values().copied().collect();
                 self.push_list(vals);
             }
             ListToAttrs => {
@@ -362,6 +394,8 @@ impl Vm<'_> {
                 let Value::List(list) = self.pop() else {
                     return Err("expected a list".into());
                 };
+                let items = self.list_items(list).to_vec();
+                self.pre_force_parallel_values(&items, 64, BatchKind::ForceListToAttrs);
                 let id = self.list_to_attrs.len();
                 self.list_to_attrs.push(ListToAttrsState {
                     list,
@@ -377,6 +411,8 @@ impl Vm<'_> {
                 let Value::List(list) = self.pop() else {
                     return Err("expected a list".into());
                 };
+                let items = self.list_items(list).to_vec();
+                self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
                 let id = self.concat_lists.len();
                 self.concat_lists.push(ConcatListsState {
                     list,
@@ -435,7 +471,7 @@ impl Vm<'_> {
                                     format!("file '{}' is not valid UTF-8: {e}", path.display())
                                 })?;
                                 let ctx = match arg {
-                                    Value::String(id) => self.strings[id].context.clone(),
+                                    Value::String(id) => self.string_entry(id).context.clone(),
                                     _ => StringContext::default(),
                                 };
                                 self.push_nix_string(NixString::with_context(text, ctx));
@@ -455,9 +491,9 @@ impl Vm<'_> {
                                             path.display()
                                         )
                                     })?;
-                                    let ft = entry.file_type().map_err(|e| {
-                                        format!("cannot stat '{name}': {e}")
-                                    })?;
+                                    let ft = entry
+                                        .file_type()
+                                        .map_err(|e| format!("cannot stat '{name}': {e}"))?;
                                     let kind = if ft.is_file() {
                                         "regular"
                                     } else if ft.is_dir() {
@@ -493,7 +529,7 @@ impl Vm<'_> {
                 let val = self.pop();
                 match val {
                     Value::Path(id) => {
-                        let p = &self.paths[id];
+                        let p = self.path_entry(id);
                         if b == BaseNameOf {
                             let name = p
                                 .file_name()
@@ -506,8 +542,8 @@ impl Vm<'_> {
                         }
                     }
                     Value::String(id) => {
-                        let text = self.strings[id].text.clone();
-                        let ctx = self.strings[id].context.clone();
+                        let text = self.string_entry(id).text.clone();
+                        let ctx = self.string_entry(id).context.clone();
                         let trimmed = text.trim_end_matches('/');
                         let out = if b == BaseNameOf {
                             trimmed.rsplit('/').next().unwrap_or("").to_string()
@@ -582,12 +618,10 @@ impl Vm<'_> {
                             let sid = self.alloc_string(NixString::plain(o));
                             list.push(Value::String(sid));
                         }
-                        let lid = self.lists.len();
-                        self.lists.push(list);
+                        let lid = self.alloc_list(list);
                         inner.insert("outputs".into(), Value::List(lid));
                     }
-                    let inner_id = self.sets.len();
-                    self.sets.push(inner);
+                    let inner_id = self.alloc_set(inner);
                     outer.insert(path.as_str().into(), Value::Set(inner_id));
                 }
                 self.push_set(outer);
@@ -598,7 +632,7 @@ impl Vm<'_> {
                 }
                 let val = self.pop();
                 let has = match val {
-                    Value::String(id) => !self.strings[id].context.is_empty(),
+                    Value::String(id) => !self.string_entry(id).context.is_empty(),
                     _ => false,
                 };
                 self.stack.push(Value::Bool(has));
@@ -651,6 +685,46 @@ impl Vm<'_> {
                 self.pop();
                 self.stack.push(second);
             }
+            DeepSeq => {
+                let second = self.pop();
+                let first = self.pop();
+                self.stack.push(second);
+                self.deep_seen.push(HashSet::new());
+                self.work.push(Task::EndDeepForce);
+                self.stack.push(first);
+                self.work.push(Task::DeepForce);
+            }
+            Parallel => {
+                if !self.ready(n - 2, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let result = self.pop();
+                let list_val = self.pop();
+                let Value::List(list_id) = list_val else {
+                    return Err("expected a list in builtins.parallel".into());
+                };
+                let mut work_items = Vec::new();
+                for &item in self.list_items(list_id) {
+                    if let Value::Thunk(tid) = item {
+                        if self.shared.heap.thunks.get(tid).is_unevaluated() {
+                            work_items.push(item);
+                        }
+                    }
+                }
+                if let Value::Thunk(tid) = result {
+                    if self.shared.heap.thunks.get(tid).is_unevaluated()
+                        && !work_items.contains(&result)
+                    {
+                        work_items.push(result);
+                    }
+                }
+                if !work_items.is_empty() {
+                    self.shared
+                        .pool
+                        .submit_and_wait(self, work_items, BatchKind::ForceWhnf);
+                }
+                self.stack.push(result);
+            }
             ElemAt => {
                 if !self.ready(n - 1, Task::Builtin(b))? || !self.ready(n - 2, Task::Builtin(b))? {
                     return Ok(());
@@ -659,11 +733,11 @@ impl Vm<'_> {
                 let list = self.pop();
                 match (list, idx) {
                     (Value::List(id), Value::Int(i)) if i >= 0 => {
-                        self.stack.push(
-                            *self.lists[id]
-                                .get(i as usize)
-                                .ok_or("list index out of bounds")?,
-                        );
+                        let item = *self
+                            .list_items(id)
+                            .get(i as usize)
+                            .ok_or("list index out of bounds")?;
+                        self.stack.push(item);
                     }
                     _ => return Err("invalid arguments to builtins.elemAt".into()),
                 }
@@ -672,7 +746,8 @@ impl Vm<'_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let empty = matches!(self.stack[n - 1], Value::List(i) if self.lists[i].is_empty());
+                let empty =
+                    matches!(self.stack[n - 1], Value::List(i) if self.list_items(i).is_empty());
                 if !empty && !self.ready(n - 2, Task::Builtin(b))? {
                     return Ok(());
                 }
@@ -684,10 +759,10 @@ impl Vm<'_> {
                 if !empty && !self.is_callable(f) {
                     return Err("expected a function".into());
                 }
-                let mut items = Vec::with_capacity(self.lists[id].len());
-                for i in 0..self.lists[id].len() {
-                    let value = self.lists[id][i];
-                    items.push(self.thunk(Thunk::Apply(f, value)));
+                let src = self.list_items(id);
+                let mut items = Vec::with_capacity(src.len());
+                for &value in src {
+                    items.push(self.thunk(ThunkExpr::Apply(f, value)));
                 }
                 self.push_list(items);
             }
@@ -709,11 +784,8 @@ impl Vm<'_> {
                 }
                 let mut items = Vec::new();
                 items.try_reserve(count).map_err(|_| "list too large")?;
-                self.thunks
-                    .try_reserve(count)
-                    .map_err(|_| "list too large")?;
                 for i in 0..count {
-                    items.push(self.thunk(Thunk::Apply(f, Value::Int(i as i64))));
+                    items.push(self.thunk(ThunkExpr::Apply(f, Value::Int(i as i64))));
                 }
                 self.push_list(items);
             }
@@ -726,8 +798,28 @@ impl Vm<'_> {
                 let Value::List(list) = arg else {
                     return Err("expected a list in builtins.filter".into());
                 };
-                if self.lists[list].is_empty() {
+                let len = self.list_items(list).len();
+                if len == 0 {
                     self.push_list(Vec::new());
+                    return Ok(());
+                }
+                if len >= 64 && self.shared.pool.num_workers() > 1 {
+                    let checks: Vec<Value> = self
+                        .list_items(list)
+                        .iter()
+                        .map(|&elem| self.thunk(ThunkExpr::Apply(pred, elem)))
+                        .collect();
+                    self.shared
+                        .pool
+                        .submit_and_wait(self, checks.clone(), BatchKind::ForceWhnf);
+                    let id = self.parallel_filters.len();
+                    self.parallel_filters.push(ParallelFilterState {
+                        list,
+                        checks,
+                        index: 0,
+                        kept: Vec::new(),
+                    });
+                    self.work.push(Task::ParallelFilterCollect(id));
                     return Ok(());
                 }
                 let id = self.filters.len();
@@ -785,10 +877,11 @@ impl Vm<'_> {
                 let key = self.string_no_context(key_val)?.to_string();
                 let set = set_val.set()?;
                 if b == HasAttr {
-                    self.stack
-                        .push(Value::Bool(self.sets[set].contains_key(key.as_str())));
+                    let has = self.set_attrs(set).contains_key(key.as_str());
+                    self.stack.push(Value::Bool(has));
                 } else {
-                    let val = *self.sets[set]
+                    let val = *self
+                        .set_attrs(set)
                         .get(key.as_str())
                         .ok_or_else(|| format!("attribute '{key}' missing"))?;
                     self.stack.push(val);
@@ -825,11 +918,12 @@ impl Vm<'_> {
                 let Value::List(list_id) = list_val else {
                     return Err("expected a list in builtins.concatStringsSep".into());
                 };
-                let items = self.lists[list_id].clone();
+                let items = self.list_items(list_id).to_vec();
                 if items.is_empty() {
                     self.push_string(String::new());
                     return Ok(());
                 }
+                self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
                 self.work.push(Task::JoinSep(items.len(), sep_id));
                 self.work
                     .extend(items.into_iter().rev().map(|v| Task::Stringify(v, CoerceMode::INTERPOLATE)));
@@ -868,14 +962,15 @@ impl Vm<'_> {
                     return Err("expected a string in builtins.appendContext".into());
                 };
                 let ctx_set = ctx_val.set()?;
-                let mut entries = Vec::with_capacity(self.sets[ctx_set].len());
-                for (k, &v) in &self.sets[ctx_set] {
+                let attrs = self.set_attrs(ctx_set);
+                let mut entries = Vec::with_capacity(attrs.len());
+                for (k, &v) in attrs {
                     let path = StorePath::parse(k)
                         .map_err(|e| format!("invalid store path '{k}' in appendContext: {e}"))?;
                     entries.push((path, v));
                 }
                 entries.reverse();
-                let existing = self.strings[base_str].context.clone();
+                let existing = self.string_entry(base_str).context.clone();
                 let id = self.append_contexts.len();
                 self.append_contexts.push(AppendContextState {
                     base_str,
@@ -901,7 +996,7 @@ impl Vm<'_> {
                     return Err("expected a list in builtins.foldl'".into());
                 };
                 self.stack.push(nul);
-                if !self.lists[list].is_empty() {
+                if !self.list_items(list).is_empty() {
                     self.work.push(Task::FoldlStep {
                         op,
                         list,
@@ -913,16 +1008,16 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn foldl_step(&mut self, op: Value, list: usize, index: usize) -> Result<()> {
+    pub(super) fn foldl_step(&mut self, op: Value, list: ArenaId, index: usize) -> Result<()> {
         let n = self.stack.len();
         if !self.ready(n - 1, Task::FoldlStep { op, list, index })? {
             return Ok(());
         }
-        if index >= self.lists[list].len() {
+        if index >= self.list_items(list).len() {
             return Ok(());
         }
         let acc = self.pop();
-        let elem = self.lists[list][index];
+        let elem = self.list_items(list)[index];
         self.work.push(Task::FoldlStep {
             op,
             list,
@@ -935,14 +1030,15 @@ impl Vm<'_> {
     }
 
     pub(super) fn filter_next(&mut self, id: usize) -> Result<()> {
-        let st = &self.filters[id];
-        if st.index >= self.lists[st.list].len() {
+        let list = self.filters[id].list;
+        let index = self.filters[id].index;
+        if index >= self.list_items(list).len() {
             let kept = std::mem::take(&mut self.filters[id].kept);
             self.push_list(kept);
             return Ok(());
         }
-        let elem = self.lists[st.list][st.index];
-        let pred = st.pred;
+        let elem = self.list_items(list)[index];
+        let pred = self.filters[id].pred;
         self.work.push(Task::FilterCheck(id));
         self.stack.extend([pred, elem]);
         self.work.push(Task::Call);
@@ -954,23 +1050,73 @@ impl Vm<'_> {
             return Ok(());
         }
         let keep = self.pop().boolean()?;
-        let st = &mut self.filters[id];
+        let list = self.filters[id].list;
+        let index = self.filters[id].index;
         if keep {
-            st.kept.push(self.lists[st.list][st.index]);
+            let elem = self.list_items(list)[index];
+            self.filters[id].kept.push(elem);
         }
-        st.index += 1;
+        self.filters[id].index += 1;
         self.work.push(Task::FilterNext(id));
         Ok(())
     }
 
+    pub(super) fn parallel_filter_collect(&mut self, id: usize) -> Result<()> {
+        let idx = self.parallel_filters[id].index;
+        if idx > 0 {
+            if !self.ready(self.stack.len() - 1, Task::ParallelFilterCollect(id))? {
+                return Ok(());
+            }
+            let keep = self.pop().boolean()?;
+            if keep {
+                let list = self.parallel_filters[id].list;
+                let elem = self.list_items(list)[idx - 1];
+                self.parallel_filters[id].kept.push(elem);
+            }
+        }
+        loop {
+            let cur = self.parallel_filters[id].index;
+            if cur >= self.parallel_filters[id].checks.len() {
+                let kept = std::mem::take(&mut self.parallel_filters[id].kept);
+                self.push_list(kept);
+                return Ok(());
+            }
+            let check = self.parallel_filters[id].checks[cur];
+            self.parallel_filters[id].index = cur + 1;
+            // Fast path: check is already evaluated on the parallel pool.
+            if let Value::Thunk(tid) = check {
+                if let Some(done) = self.shared.heap.thunks.get(tid).try_read_finished() {
+                    match done {
+                        Ok(val) => {
+                            if val.boolean()? {
+                                let list = self.parallel_filters[id].list;
+                                let elem = self.list_items(list)[cur];
+                                self.parallel_filters[id].kept.push(elem);
+                            }
+                            continue;
+                        }
+                        Err((offset, msg)) => {
+                            self.offset = offset;
+                            return Err(msg.to_string());
+                        }
+                    }
+                }
+            }
+            self.stack.push(check);
+            self.work.push(Task::ParallelFilterCollect(id));
+            return Ok(());
+        }
+    }
+
     pub(super) fn list_to_attrs_elem(&mut self, id: usize) -> Result<()> {
-        let st = &self.list_to_attrs[id];
-        if st.index >= self.lists[st.list].len() {
+        let list = self.list_to_attrs[id].list;
+        let index = self.list_to_attrs[id].index;
+        if index >= self.list_items(list).len() {
             let attrs = std::mem::take(&mut self.list_to_attrs[id].attrs);
             self.push_set(attrs);
             return Ok(());
         }
-        let elem = self.lists[st.list][st.index];
+        let elem = self.list_items(list)[index];
         self.list_to_attrs[id].index += 1;
         self.stack.push(elem);
         self.work.push(Task::ListToAttrsName(id));
@@ -982,10 +1128,11 @@ impl Vm<'_> {
             return Ok(());
         }
         let set = self.pop().set()?;
-        let name = *self.sets[set]
+        let attrs = self.set_attrs(set);
+        let name = *attrs
             .get("name")
             .ok_or("attribute 'name' missing in builtins.listToAttrs")?;
-        let value = *self.sets[set]
+        let value = *attrs
             .get("value")
             .ok_or("attribute 'value' missing in builtins.listToAttrs")?;
         self.stack.push(name);
@@ -1005,28 +1152,29 @@ impl Vm<'_> {
     }
 
     pub(super) fn concat_lists_step(&mut self, id: usize) -> Result<()> {
-        let st = &self.concat_lists[id];
-        if st.index == 0 && self.lists[st.list].is_empty() {
+        let list = self.concat_lists[id].list;
+        let index = self.concat_lists[id].index;
+        if index == 0 && self.list_items(list).is_empty() {
             self.push_list(Vec::new());
             return Ok(());
         }
-        if st.index > 0 {
+        if index > 0 {
             if !self.ready(self.stack.len() - 1, Task::ConcatListsStep(id))? {
                 return Ok(());
             }
             let Value::List(sub) = self.pop() else {
                 return Err("expected a list element in builtins.concatLists".into());
             };
-            let elems = self.lists[sub].clone();
+            let elems = self.list_items(sub).to_vec();
             self.concat_lists[id].items.extend(elems);
         }
-        let st = &self.concat_lists[id];
-        if st.index >= self.lists[st.list].len() {
+        let index = self.concat_lists[id].index;
+        if index >= self.list_items(list).len() {
             let items = std::mem::take(&mut self.concat_lists[id].items);
             self.push_list(items);
             return Ok(());
         }
-        let next = self.lists[st.list][st.index];
+        let next = self.list_items(list)[index];
         self.concat_lists[id].index += 1;
         self.stack.push(next);
         self.work.push(Task::ConcatListsStep(id));
@@ -1034,8 +1182,9 @@ impl Vm<'_> {
     }
 
     pub(super) fn remove_attrs_step(&mut self, id: usize) -> Result<()> {
-        let st = &self.remove_attrs[id];
-        if st.index > 0 {
+        let list = self.remove_attrs[id].list;
+        let index = self.remove_attrs[id].index;
+        if index > 0 {
             if !self.ready(self.stack.len() - 1, Task::RemoveAttrsStep(id))? {
                 return Ok(());
             }
@@ -1043,16 +1192,17 @@ impl Vm<'_> {
             let key: Arc<str> = self.string_no_context(val)?.into();
             self.remove_attrs[id].remove.push(key);
         }
-        let st = &self.remove_attrs[id];
-        if st.index >= self.lists[st.list].len() {
-            let mut attrs = self.sets[st.set].clone();
+        let index = self.remove_attrs[id].index;
+        if index >= self.list_items(list).len() {
+            let set = self.remove_attrs[id].set;
+            let mut attrs = self.set_attrs(set).clone();
             for key in &self.remove_attrs[id].remove {
                 attrs.remove(key);
             }
             self.push_set(attrs);
             return Ok(());
         }
-        let next = self.lists[st.list][st.index];
+        let next = self.list_items(list)[index];
         self.remove_attrs[id].index += 1;
         self.stack.push(next);
         self.work.push(Task::RemoveAttrsStep(id));
@@ -1067,7 +1217,7 @@ impl Vm<'_> {
             self.work.push(Task::AppendContextStep(id));
         } else {
             let base = self.append_contexts[id].base_str;
-            let text = self.strings[base].text.clone();
+            let text = self.string_entry(base).text.clone();
             let ctx = std::mem::take(&mut self.append_contexts[id].context);
             self.push_nix_string(NixString::with_context(text, ctx));
         }
@@ -1083,7 +1233,7 @@ impl Vm<'_> {
             AppendSubPhase::EntrySet => {
                 let set = val.set()?;
                 self.append_contexts[id].current_attrs = Some(set);
-                if let Some(&v) = self.sets[set].get("path") {
+                if let Some(&v) = self.set_attrs(set).get("path") {
                     self.append_contexts[id].sub_phase = AppendSubPhase::CheckPath;
                     self.stack.push(v);
                     self.work.push(Task::AppendContextStep(id));
@@ -1133,7 +1283,7 @@ impl Vm<'_> {
 
     fn append_context_check_all_outputs(&mut self, id: usize) {
         let set = self.append_contexts[id].current_attrs.unwrap();
-        if let Some(&v) = self.sets[set].get("allOutputs") {
+        if let Some(&v) = self.set_attrs(set).get("allOutputs") {
             self.append_contexts[id].sub_phase = AppendSubPhase::CheckAllOutputs;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
@@ -1144,7 +1294,7 @@ impl Vm<'_> {
 
     fn append_context_check_outputs(&mut self, id: usize) {
         let set = self.append_contexts[id].current_attrs.unwrap();
-        if let Some(&v) = self.sets[set].get("outputs") {
+        if let Some(&v) = self.set_attrs(set).get("outputs") {
             self.append_contexts[id].sub_phase = AppendSubPhase::CheckOutputsList;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
@@ -1155,8 +1305,8 @@ impl Vm<'_> {
 
     fn append_context_next_output(&mut self, id: usize) {
         let (list_id, idx) = self.append_contexts[id].outputs_list.unwrap();
-        if idx < self.lists[list_id].len() {
-            let item = self.lists[list_id][idx];
+        if idx < self.list_items(list_id).len() {
+            let item = self.list_items(list_id)[idx];
             self.append_contexts[id].outputs_list = Some((list_id, idx + 1));
             self.append_contexts[id].sub_phase = AppendSubPhase::OutputItem;
             self.stack.push(item);
@@ -1203,8 +1353,7 @@ impl Vm<'_> {
                 }
                 serde_json::Value::Array(mut elems) => {
                     if elems.is_empty() {
-                        let id = self.lists.len();
-                        self.lists.push(Vec::new());
+                        let id = self.alloc_list(Vec::new());
                         Some(Value::List(id))
                     } else {
                         elems.reverse();
@@ -1216,8 +1365,7 @@ impl Vm<'_> {
                 }
                 serde_json::Value::Object(map) => {
                     if map.is_empty() {
-                        let id = self.sets.len();
-                        self.sets.push(Attrs::new());
+                        let id = self.alloc_set(Attrs::new());
                         Some(Value::Set(id))
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
@@ -1246,8 +1394,7 @@ impl Vm<'_> {
                             current = Some(next);
                             break;
                         } else {
-                            let id = self.lists.len();
-                            self.lists.push(out);
+                            let id = self.alloc_list(out);
                             val = Value::List(id);
                         }
                     }
@@ -1261,8 +1408,7 @@ impl Vm<'_> {
                             current = Some(next_v);
                             break;
                         } else {
-                            let id = self.sets.len();
-                            self.sets.push(out);
+                            let id = self.alloc_set(out);
                             val = Value::Set(id);
                         }
                     }

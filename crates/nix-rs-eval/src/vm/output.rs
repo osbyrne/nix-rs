@@ -1,6 +1,8 @@
 use super::{
     context::{clean_path, path_to_store_string, NixString, StringContext},
-    CoerceMode, RenderState, Result, Task, Value, Vm,
+    heap::ArenaId,
+    pool::BatchKind,
+    CoerceMode, RenderState, Result, Task, Value, WorkerVm,
 };
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -12,7 +14,7 @@ pub enum Output {
     Raw,
 }
 
-impl Vm<'_> {
+impl WorkerVm<'_, '_> {
     pub(super) fn join(&mut self, count: usize, separator: &str) -> Result<()> {
         let start = self.stack.len() - count;
         let mut text = String::new();
@@ -30,12 +32,12 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn join_with_sep(&mut self, count: usize, sep_id: usize) -> Result<()> {
+    pub(super) fn join_with_sep(&mut self, count: usize, sep_id: ArenaId) -> Result<()> {
         let start = self.stack.len() - count;
         let mut text = String::new();
         let mut context = StringContext::default();
-        let sep_text = self.strings[sep_id].text.clone();
-        let sep_ctx = self.strings[sep_id].context.clone();
+        let sep_text = self.string_entry(sep_id).text.clone();
+        let sep_ctx = self.string_entry(sep_id).context.clone();
         for (i, &part) in self.stack[start..].iter().enumerate() {
             if i != 0 {
                 text.push_str(&sep_text);
@@ -56,19 +58,20 @@ impl Vm<'_> {
         for &part in &self.stack[start..] {
             match part {
                 Value::String(id) => {
-                    if !self.strings[id].context.is_empty() {
+                    let s = self.string_entry(id);
+                    if !s.context.is_empty() {
                         return Err("path cannot refer to a store path context".into());
                     }
-                    raw.push_str(&self.strings[id].text);
+                    raw.push_str(&s.text);
                 }
                 Value::Path(id) => {
-                    raw.push_str(&self.paths[id].to_string_lossy());
+                    raw.push_str(&self.path_entry(id).to_string_lossy());
                 }
                 _ => return Err("cannot coerce value to a path part".into()),
             }
         }
         self.stack.truncate(start);
-        let path = super::context::normalize_path(&self.base_dir, &raw)?;
+        let path = super::context::normalize_path(&self.shared.base_dir, &raw)?;
         self.push_path(path);
         Ok(())
     }
@@ -86,31 +89,35 @@ impl Vm<'_> {
             Value::String(_) => self.stack.push(value),
             Value::Path(id) => {
                 if mode.copy_to_store {
-                    let ns = path_to_store_string(&self.paths[id])?;
+                    let ns = path_to_store_string(self.path_entry(id))?;
                     self.push_nix_string(ns);
                 } else {
-                    let text = self.paths[id].to_string_lossy().into_owned();
+                    let text = self.path_entry(id).to_string_lossy().into_owned();
                     self.push_string(text);
                 }
             }
             Value::Int(i) if mode.coerce_more => self.push_string(i.to_string()),
             Value::Float(f) if mode.coerce_more => self.push_string(format!("{f:.6}")),
             Value::Bool(true) if mode.coerce_more => self.push_string("1".into()),
-            Value::Bool(false) | Value::Null if mode.coerce_more => self.push_string(String::new()),
+            Value::Bool(false) | Value::Null if mode.coerce_more => {
+                self.push_string(String::new())
+            }
             Value::List(id) if mode.coerce_more => {
-                let items = &self.lists[id];
+                let items = self.list_items(id).to_vec();
+                self.pre_force_parallel_values(&items, 16, BatchKind::ForceWhnf);
                 self.work.push(Task::Join(items.len(), " "));
                 self.work
-                    .extend(items.iter().rev().copied().map(|v| Task::Stringify(v, mode)));
+                    .extend(items.into_iter().rev().map(|v| Task::Stringify(v, mode)));
             }
             Value::Set(id) => {
                 self.work.push(Task::Coerce(mode));
-                if let Some(&function) = self.sets[id].get("__toString") {
+                let attrs = self.set_attrs(id);
+                if let Some(&function) = attrs.get("__toString") {
                     self.stack.extend([function, value]);
                     self.work.push(Task::Call);
                 } else {
                     self.stack.push(
-                        *self.sets[id]
+                        *attrs
                             .get("outPath")
                             .ok_or("cannot coerce a set to a string")?,
                     );
@@ -127,12 +134,13 @@ impl Vm<'_> {
             Value::Path(_) | Value::String(_) => self.stack.push(value),
             Value::Set(id) => {
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
-                if let Some(&function) = self.sets[id].get("__toString") {
+                let attrs = self.set_attrs(id);
+                if let Some(&function) = attrs.get("__toString") {
                     self.stack.extend([function, value]);
                     self.work.push(Task::Call);
                 } else {
                     self.stack.push(
-                        *self.sets[id]
+                        *attrs
                             .get("outPath")
                             .ok_or("cannot coerce a set to a path")?,
                     );
@@ -145,9 +153,9 @@ impl Vm<'_> {
 
     pub(super) fn value_to_fs_path(&self, value: Value) -> Result<PathBuf> {
         match value {
-            Value::Path(id) => Ok(self.paths[id].clone()),
+            Value::Path(id) => Ok(self.path_entry(id).clone()),
             Value::String(id) => {
-                let s = &self.strings[id].text;
+                let s = &self.string_entry(id).text;
                 if s.contains('\0') {
                     return Err("path cannot contain NUL bytes".into());
                 }
@@ -167,6 +175,45 @@ impl Vm<'_> {
         self.work.push(Task::Render);
     }
 
+    /// Pre-force unevaluated children of a Set or List across the thread pool
+    /// before sequential rendering walks them in canonical deterministic order.
+    fn pre_force_render_children(&mut self, values: &[Value], json: bool) {
+        if self.shared.pool.num_workers() <= 1 || values.len() < 2 {
+            return;
+        }
+        let mut to_eval = Vec::new();
+        let mut has_drv_sets = false;
+        for &v in values {
+            match v {
+                Value::Thunk(tid) => {
+                    if self.shared.heap.thunks.get(tid).is_unevaluated() {
+                        to_eval.push(v);
+                    }
+                }
+                Value::Set(sid) if json => {
+                    let attrs = self.set_attrs(sid);
+                    if !attrs.contains_key("__toString") {
+                        if let Some(&Value::Thunk(out_tid)) = attrs.get("outPath") {
+                            if self.shared.heap.thunks.get(out_tid).is_unevaluated() {
+                                has_drv_sets = true;
+                                to_eval.push(Value::Thunk(out_tid));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let min_threshold = if has_drv_sets { 2 } else { 16 };
+        if to_eval.len() >= min_threshold {
+            self.shared.pool.submit_and_wait(
+                self,
+                to_eval,
+                BatchKind::ForceDeepRender { json, max_depth: 2 },
+            );
+        }
+    }
+
     pub(super) fn render(&mut self) -> Result<()> {
         let json = self.renders.last().unwrap().output == Output::Json;
         let value = self.pop();
@@ -181,7 +228,11 @@ impl Vm<'_> {
             }
             Value::Int(i) => write!(self.renders.last_mut().unwrap().text, "{i}").unwrap(),
             Value::Float(f) if json => {
-                self.renders.last_mut().unwrap().text.push_str(&json_float(f));
+                self.renders
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(&json_float(f));
             }
             Value::Float(f) => {
                 self.renders
@@ -191,7 +242,7 @@ impl Vm<'_> {
                     .push_str(&format_float(f));
             }
             Value::String(i) => {
-                let s = &self.strings[i];
+                let s = self.shared.heap.strings.get(i);
                 let state = self.renders.last_mut().unwrap();
                 quote(&mut state.text, &s.text, json);
                 if json {
@@ -200,22 +251,22 @@ impl Vm<'_> {
             }
             Value::Path(i) => {
                 if json {
-                    let ns = path_to_store_string(&self.paths[i])?;
+                    let ns = path_to_store_string(self.path_entry(i))?;
                     let state = self.renders.last_mut().unwrap();
                     quote(&mut state.text, &ns.text, true);
                     state.context.extend_from(&ns.context);
                 } else {
-                    let display = self.paths[i].to_string_lossy();
+                    let display = self.shared.heap.paths.get(i).to_string_lossy();
                     self.renders.last_mut().unwrap().text.push_str(&display);
                 }
             }
             Value::List(id) | Value::Set(id) => {
                 let set = matches!(value, Value::Set(_));
+                let is_empty_list = !set && self.list_items(id).is_empty();
                 let state = self.renders.last_mut().unwrap();
                 // The plain printer treats the outer list as a copy and
                 // prints empty lists in full at every occurrence.
-                let track =
-                    json || set || (!state.text.is_empty() && !self.lists[id].is_empty());
+                let track = json || set || (!state.text.is_empty() && !is_empty_list);
                 if track && !state.seen.insert((set, id)) {
                     if json {
                         return Err("infinite recursion while converting to JSON".into());
@@ -227,8 +278,9 @@ impl Vm<'_> {
                     self.work.push(Task::Unmark(set, id));
                 }
                 if set {
-                    let attrs = &self.sets[id];
-                    if json && (attrs.contains_key("__toString") || attrs.contains_key("outPath")) {
+                    let attrs = self.set_attrs(id);
+                    if json && (attrs.contains_key("__toString") || attrs.contains_key("outPath"))
+                    {
                         if attrs.contains_key("__toString") {
                             self.stack.push(value);
                             self.work.push(Task::Render);
@@ -238,16 +290,16 @@ impl Vm<'_> {
                         }
                         return Ok(());
                     }
+                    let entries: Vec<_> = attrs.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                    let values: Vec<Value> = entries.iter().map(|&(_, v)| v).collect();
+                    self.pre_force_render_children(&values, json);
+
                     self.work.push(Task::Emit("}"));
                     self.renders
                         .last_mut()
                         .unwrap()
                         .text
                         .push_str(if json { "{" } else { "{ " });
-                    let entries: Vec<_> = attrs
-                        .iter()
-                        .map(|(k, &v)| (k.clone(), v))
-                        .collect();
                     for (i, (name, item)) in entries.into_iter().enumerate().rev() {
                         if !json {
                             self.work.push(Task::Emit("; "));
@@ -260,13 +312,16 @@ impl Vm<'_> {
                         }
                     }
                 } else {
+                    let items = self.list_items(id).to_vec();
+                    self.pre_force_render_children(&items, json);
+
                     self.work.push(Task::Emit("]"));
                     self.renders
                         .last_mut()
                         .unwrap()
                         .text
                         .push_str(if json { "[" } else { "[ " });
-                    for (i, &item) in self.lists[id].iter().enumerate().rev() {
+                    for (i, item) in items.into_iter().enumerate().rev() {
                         if !json {
                             self.work.push(Task::Emit(" "));
                         }
@@ -278,13 +333,13 @@ impl Vm<'_> {
                 }
             }
             Value::Closure(id) if !json => {
-                let offset = self.closures[id].1;
+                let offset = self.shared.heap.closures.get(id).1;
                 let (line, col) = self.position(offset);
                 let name = self
-                    .program
+                    .program()
                     .lambda_names
                     .get(&offset)
-                    .map(|&s| self.program.string(s));
+                    .map(|&s| self.program().string(s));
                 let text = &mut self.renders.last_mut().unwrap().text;
                 text.push_str("«lambda");
                 if let Some(name) = name {
@@ -314,8 +369,8 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn key(&mut self, id: usize) {
-        let name = &self.strings[id].text;
+    pub(super) fn key(&mut self, id: ArenaId) {
+        let name = &self.shared.heap.strings.get(id).text;
         let state = self.renders.last_mut().unwrap();
         let json = state.output == Output::Json;
         if !json && identifier(name) {

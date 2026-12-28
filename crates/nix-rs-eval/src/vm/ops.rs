@@ -1,4 +1,4 @@
-use super::{context::clean_path, CoerceMode, Result, Task, Value, Vm};
+use super::{context::clean_path, heap::ArenaId, CoerceMode, Result, Task, Value, WorkerVm};
 use crate::ast::{BinaryOp, UnaryOp};
 use std::path::PathBuf;
 use BinaryOp::*;
@@ -9,17 +9,17 @@ use Value::*;
 #[derive(Default)]
 pub(super) struct Comparison {
     negate: bool,
-    active: std::collections::HashSet<(bool, usize, usize)>,
+    active: std::collections::HashSet<(bool, ArenaId, ArenaId)>,
     pending: Vec<Pair>,
 }
 
 enum Pair {
     Visit(Value, Value),
-    Leave(bool, usize, usize),
+    Leave(bool, ArenaId, ArenaId),
 }
 
 impl Comparison {
-    fn enter(&mut self, set: bool, i: usize, j: usize) -> Result<()> {
+    fn enter(&mut self, set: bool, i: ArenaId, j: ArenaId) -> Result<()> {
         if !self.active.insert((set, i, j)) {
             return Err("infinite recursion comparing values".into());
         }
@@ -28,7 +28,7 @@ impl Comparison {
     }
 }
 
-impl Vm<'_> {
+impl WorkerVm<'_, '_> {
     pub(super) fn unary(&mut self, op: UnaryOp) -> Result<()> {
         let value = self.pop();
         self.stack.push(match (op, value) {
@@ -53,13 +53,13 @@ impl Vm<'_> {
         let left = self.pop();
         match (op, left, right) {
             (Concat, List(a), List(b)) => {
-                let mut items = self.lists[a].clone();
-                items.extend_from_slice(&self.lists[b]);
+                let mut items = self.list_items(a).to_vec();
+                items.extend_from_slice(self.list_items(b));
                 self.push_list(items);
             }
             (Update, Set(a), Set(b)) => {
-                let mut attrs = self.sets[a].clone();
-                attrs.extend(self.sets[b].clone());
+                let mut attrs = self.set_attrs(a).clone();
+                attrs.extend(self.set_attrs(b).clone());
                 self.push_set(attrs);
             }
             (Add, String(_), _) => {
@@ -70,22 +70,28 @@ impl Vm<'_> {
             (Add, Path(a), Path(b)) => {
                 let joined = format!(
                     "{}/{}",
-                    self.paths[a].to_string_lossy(),
-                    self.paths[b].to_string_lossy()
+                    self.path_entry(a).to_string_lossy(),
+                    self.path_entry(b).to_string_lossy()
                 );
                 self.push_path(clean_path(&PathBuf::from(joined)));
             }
             (Add, Path(a), String(b)) => {
-                if !self.strings[b].context.is_empty() {
-                    return Err("a string that refers to a store path cannot be appended to a path".into());
+                if !self.string_entry(b).context.is_empty() {
+                    return Err(
+                        "a string that refers to a store path cannot be appended to a path".into(),
+                    );
                 }
-                let joined = format!("{}{}", self.paths[a].to_string_lossy(), self.strings[b].text);
+                let joined = format!(
+                    "{}{}",
+                    self.path_entry(a).to_string_lossy(),
+                    self.string_entry(b).text
+                );
                 self.push_path(clean_path(&PathBuf::from(joined)));
             }
             (Less | LessEqual | Greater | GreaterEqual, _, _) => {
                 let order = match (left, right) {
-                    (String(a), String(b)) => self.strings[a].text.cmp(&self.strings[b].text),
-                    (Path(a), Path(b)) => self.paths[a].cmp(&self.paths[b]),
+                    (String(a), String(b)) => self.string_entry(a).text.cmp(&self.string_entry(b).text),
+                    (Path(a), Path(b)) => self.path_entry(a).cmp(self.path_entry(b)),
                     (Int(a), Int(b)) => a.cmp(&b),
                     _ => left
                         .float()?
@@ -137,19 +143,36 @@ impl Vm<'_> {
             // Nested values are forced before taking the identity shortcut.
             // At the root Nix always inspects the fields, even for s == s.
             _ if !test.active.is_empty() && a == b => true,
-            (String(i), String(j)) => self.strings[i].text == self.strings[j].text,
-            (Path(i), Path(j)) => self.paths[i] == self.paths[j],
+            (String(i), String(j)) => {
+                self.shared.heap.strings.get(i).text == self.shared.heap.strings.get(j).text
+            }
+            (Path(i), Path(j)) => self.shared.heap.paths.get(i) == self.shared.heap.paths.get(j),
             (Int(_), Float(_)) | (Float(_), Int(_)) => a.float()? == b.float()?,
-            (List(i), List(j)) if self.lists[i].len() == self.lists[j].len() => {
+            (List(i), List(j))
+                if self.shared.heap.lists.get(i).len() == self.shared.heap.lists.get(j).len() =>
+            {
                 test.enter(false, i, j)?;
-                for (&x, &y) in self.lists[i].iter().zip(&self.lists[j]).rev() {
+                let li = self.shared.heap.lists.get(i);
+                let lj = self.shared.heap.lists.get(j);
+                for (&x, &y) in li.iter().zip(lj).rev() {
                     test.pending.push(Pair::Visit(x, y));
                 }
                 true
             }
-            (Set(i), Set(j)) if self.sets[i].keys().eq(self.sets[j].keys()) => {
+            (Set(i), Set(j))
+                if self
+                    .shared
+                    .heap
+                    .sets
+                    .get(i)
+                    .as_ref()
+                    .keys()
+                    .eq(self.shared.heap.sets.get(j).as_ref().keys()) =>
+            {
                 test.enter(true, i, j)?;
-                for (&x, &y) in self.sets[i].values().zip(self.sets[j].values()).rev() {
+                let si = self.shared.heap.sets.get(i).as_ref();
+                let sj = self.shared.heap.sets.get(j).as_ref();
+                for (&x, &y) in si.values().zip(sj.values()).rev() {
                     test.pending.push(Pair::Visit(x, y));
                 }
                 true

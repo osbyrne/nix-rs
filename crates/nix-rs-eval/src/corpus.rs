@@ -7,6 +7,7 @@ macro_rules! valid {
         #[test]
         fn $name() {
             let ast = parse($input).unwrap();
+            crate::compiler_tests::check_program(&ast);
             assert!(!ast[ast.root].span.text($input).is_empty());
         }
     )* };

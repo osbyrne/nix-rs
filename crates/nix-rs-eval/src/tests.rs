@@ -236,6 +236,7 @@ fn long_chains_and_nested_input() {
     for prefix in ["assert true; ", "x: ", "f <| ", "x |> ", "f ", "1 + "] {
         let s = prefix.repeat(2000) + "x";
         let t = parse(&s).unwrap();
+        crate::compiler_tests::check_program(&t);
         assert_eq!(&t[t[t.root].span], s);
     }
     for prefix in ["(", "{ a = ", "\"${", "a.${", "[", "x: (", "x ++ "] {

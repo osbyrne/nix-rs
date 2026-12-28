@@ -20,6 +20,8 @@ pub use parser::parse;
 pub const STATUS: &str = "passthrough";
 
 #[cfg(test)]
+mod compiler_tests;
+#[cfg(test)]
 mod corpus;
 #[cfg(test)]
 mod tests;

@@ -8,7 +8,9 @@
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
 | `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
-| `eval` (`--expr`, `--file`, `--impure`, `-I`) | Native | Pure and `--impure` `--expr` and `--file`/`-f` evaluations in plain, `--json`, or `--raw` output with file `import`/`scopedImport`, `NIX_PATH`/`-I`/`<nixpkgs>` lookup, full `nixpkgs/lib` builtins, string contexts, and derivation instantiation. Flake installables and `search` remain Passthrough. |
+| `eval` (`--expr`, `--file`, `--impure`, `-I`) | Native | Pure and `--impure` `--expr` and `--file`/`-f` evaluations in plain, `--json`, or `--raw` output with file `import`/`scopedImport`, `NIX_PATH`/`-I`/`<nixpkgs>` lookup, full `nixpkgs/lib` builtins, string contexts, and derivation instantiation. Registry installables and `search` remain Passthrough. |
+| `eval .#attr` | Native | Explicit local, path, Git and GitHub references, v7 locks, follows and non-flake inputs. Plain, JSON, raw and `--apply`. |
+| `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
 | `build` (`.drv` targets) | Passthrough | Opt in with `NIX_RS_NATIVE=build` or `NIX_RS_SHADOW=build` for pure local `.drv` builds via the parallel DAG scheduler and Linux namespace sandbox. Flake installables, `--expr`, and `--file` remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
@@ -98,7 +100,32 @@ unchanged. Large attribute sets, derivation lists, `builtins.parallel`, and
 natively. Set `NIX_RS_SHADOW=eval` (without `eval` in `NIX_RS_NATIVE`) to
 compare native stdout and exit status against bootstrap Nix, including
 derivations. Native mode reports unsupported operations locally without retrying
-bootstrap Nix. Flake installables and `search` remain passthrough.
+bootstrap Nix. Registry installables and `search` remain passthrough.
+
+## Native flakes
+
+```sh
+nix-rs eval --json .#lib.example
+NIX_RS_SHADOW=eval nix-rs eval --no-write-lock-file --raw .#default.drvPath
+NIX_RS_NATIVE=fetcher nix-rs flake show --json
+NIX_RS_SHADOW=fetcher nix-rs flake check --no-build --no-write-lock-file
+```
+
+Installable lookup tries the host system's packages, defaultPackage and
+legacyPackages before top-level outputs. Use `.#.attr` to select the top
+level directly. Quoted segments can contain dots. The source driver
+supports recursive self references, nested locks, root-relative follows,
+`flake = false` directory inputs and `?dir=`. With `--offline`, use local
+sources or previously cached pinned remote inputs.
+
+Show and check inspect packages, checks, development shells, apps,
+formatters, templates, overlays, Hydra jobs, NixOS modules and
+configurations. Use `--all-systems` to inspect other systems. Unknown
+outputs are listed without forcing them. JSON uses the Determinate
+inventory format when the metadata detector sees a `lazy-trees` setting,
+and a classic output tree otherwise. Native check skips builds. See
+[limitations and migration](BREAKING_CHANGES.md) and
+[ADR 0017](ADRs/0017-flake-evaluation.md).
 
 ## Local derivation builds
 

@@ -8,6 +8,37 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Explicit flake installables and read-only flake commands
+
+Previously all flake installables went to bootstrap Nix. The native evaluator
+now handles explicit references such as `nix-rs eval .#answer`, `path:./app#lib`,
+`git+file:///repo?rev=…#value` and `github:owner/repo/rev#value`. Registry names
+such as `nixpkgs#hello` still use passthrough. Use `NIX_RS_SHADOW=eval` to
+compare against bootstrap Nix.
+
+`flake show` and `flake check` keep the fetcher subsystem's passthrough
+default. Set `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` to opt in.
+**Native check evaluates output schemas and derivation paths only.** It
+does not build checks, even when invoked without `--no-build`. It reports
+this on stderr. Unknown schemas are unchecked. Use `--no-build` for shadow
+comparisons. Leave the fetcher in passthrough for build-backed checks.
+
+Native evaluation treats a v7 lock as authoritative and never updates it.
+Without one it resolves explicit input URLs and follows in memory. Keep the
+lock current with upstream Nix, especially for registry inputs or nested
+overrides. Shadow mode runs the original arguments through upstream Nix,
+which can write a lock unless given `--no-write-lock-file`.
+
+The fetcher supports directory inputs, Git transports over file, HTTP(S)
+or Git protocol, and public GitHub repositories. Git must be on PATH for
+Git operations. Pinned GitHub downloads use `curl` and `tar`. SSH, submodules,
+custom fetcher settings, custom flake schemas and lock editing require
+upstream Nix. Unsupported options fail locally. Native evaluation uses a
+stable checkout, with Git index filtering for source hashing and manifest
+discovery. Other file reads can see untracked files. Logical paths are
+content-addressed and may differ from temporary paths printed by lazy Nix
+implementations. No source or derivation is registered in the daemon store.
+
 ### Native `--impure`, `-I`, and `--file` evaluation in `nix-rs eval`
 
 Previously `nix-rs eval` routed `--impure` and `--file`/`-f` invocations to
@@ -19,8 +50,8 @@ for callable attribute sets (`{ __functor = ...; }`).
 file `import`, `scopedImport`, `<searchPath>` / `NIX_PATH` lookup (including
 local `flake:` registry path entries), and the full `nixpkgs/lib` builtins
 suite. `builtins.isFunction` now returns `false` for `{ __functor = ...; }`
-sets to match upstream Nix exactly (`lib.isFunction` handles functors). Flake
-installables (e.g. `nixpkgs#hello`, `.#attr`) and `nix search` remain
+sets to match upstream Nix exactly (`lib.isFunction` handles functors). Registry
+installables (e.g. `nixpkgs#hello`) and `nix search` remain
 `Passthrough`.
 
 To verify `--impure` or `--file` evaluations against bootstrap Nix, set

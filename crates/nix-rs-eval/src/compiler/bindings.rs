@@ -154,7 +154,17 @@ impl<'a> Compiler<'a> {
         // thunks can capture forward references without reading empty cells.
         for (name, key_span, value) in fields.named {
             let value_span = match &value {
-                Body::Expr(id) => self.ast[*id].span,
+                Body::Expr(id) => {
+                    // Nix prints the binding name on every curried parameter.
+                    let mut lambda = self.ast.ungroup(*id);
+                    while let Expr::Lambda { body, .. } = self.ast[lambda].expr {
+                        self.program
+                            .lambda_names
+                            .insert(self.ast[lambda].span.start, name);
+                        lambda = self.ast.ungroup(body);
+                    }
+                    self.ast[*id].span
+                }
                 _ => key_span,
             };
             self.work.push(Task::Lazy(value, value_span));

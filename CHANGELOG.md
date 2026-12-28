@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- A heap-backed Nix VM with lazy, memoized thunks and cycle detection. See [ADR 0012](docs/ADRs/0012-lazy-stack-vm.md).
 - Native Nix bytecode compiler and disassembler in `nix-rs-eval`, with lazy bindings, closure captures, dynamic scopes and source maps. See [ADR 0011](docs/ADRs/0011-eval-bytecode.md).
 - Native Nix lexer and arena-backed expression parser in `nix-rs-eval`, with byte spans, source diagnostics and lazy string decoding. See [ADR 0010](docs/ADRs/0010-nix-syntax.md).
 - Verified, streaming zstd and xz NAR imports in `nix-rs-store` with concurrent file writes, optional hardlinks or reflinks, and atomic publication. See [ADR 0009](docs/ADRs/0009-streaming-nar-import.md).
@@ -22,6 +23,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- Rust literals for `bytecode::Program` now require `lambda_names` for named function output. See the [migration notes](docs/BREAKING_CHANGES.md).
 - The `store` subsystem now defaults to Native for `path-info` after passing `ShadowVerify` against live upstream Nix store paths. Other `store` and `copy` operations remain Passthrough. See the [migration notes](docs/BREAKING_CHANGES.md) for flake installables and remote stores.
 - `derivation show` now reads local `.drv` files by default. See the [migration notes](docs/BREAKING_CHANGES.md) for flake, expression and store-backed workflows.
 - The `hash` and `nar` subsystems now default to Native for `hash file`, `hash path`, `nar pack` and its `dump-path` alias. Native hashing supports SHA-256 and SHA-512. See the [migration notes](docs/BREAKING_CHANGES.md) for other algorithms and options.

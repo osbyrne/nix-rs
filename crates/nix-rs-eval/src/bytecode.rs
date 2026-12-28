@@ -23,6 +23,8 @@ pub struct Program {
     pub chunks: Vec<Chunk>,
     pub strings: Vec<Arc<str>>,
     pub numbers: Vec<Number>,
+    /// Static binding names for printing lambdas, keyed by source byte offset.
+    pub lambda_names: std::collections::BTreeMap<u32, Symbol>,
     /// Byte offset of each line, including offset zero.
     pub line_starts: Vec<u32>,
 }

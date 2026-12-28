@@ -69,6 +69,11 @@ impl NarInfo {
             let (field, value) = line.split_once(':').ok_or("malformed narinfo line")?;
             let value = value.trim();
             if field == "Sig" {
+                // Bound verification work even if a peer fills a response
+                // with thousands of bogus signatures for a trusted name.
+                if signatures.len() >= 64 {
+                    return Err("too many narinfo signatures".into());
+                }
                 signatures.push(value);
             } else if fields.insert(field, value).is_some() {
                 return Err(format!("duplicate narinfo field '{field}'"));

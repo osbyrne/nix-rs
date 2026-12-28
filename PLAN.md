@@ -10,6 +10,8 @@ This document is the authoritative, AI-executable engineering plan for rewriting
 4. **Immutable verification harness:** Autonomous agents must not weaken or modify `oracle/` or `bench/run_bench.py` without explicit human review.
 5. **Forge-first compilation:** Use `forge build` and `forge test` (`github:0xtlt/forge`) as the primary compiler frontend/backend to minimize CPU and RAM load on the always-on NixOS host (`air`), while remaining 100% standard Cargo-compatible.
 6. **Pragmatic 98% compatibility:** We explicitly allow dropping obscure Nix 1.x legacy flags, deprecated channel quirks, and esoteric bug-for-bug language edge cases if doing so unlocks major gains in speed, memory, disk, or CPU. Every intentional divergence must be documented in `docs/BREAKING_CHANGES.md` and tracked in `docs/COMPAT_MATRIX.md`.
+7. **Zero C++ long-term target & minimal `unsafe`:** Long-term, `nix-rs` must run completely standalone with zero C++ `nix` dependency (`NIX_RS_NO_BOOTSTRAP=1`). Prefer safe Rust everywhere: enforce `#![forbid(unsafe_code)]` in pure-logic crates (`nix-rs-core`, `nix-rs-fetcher`, `nix-rs-cli`, and wherever feasible in `nix-rs-eval` / `nix-rs-store`). Any unavoidable OS syscall `unsafe` (e.g., Linux namespaces/seccomp in `nix-rs-build`) must be isolated in a small audited module with `// SAFETY:` comments and tracked in `docs/UNSAFE_AUDIT.md`.
+8. **Reproducible speed AND compatibility benchmarks:** Every release tracks both performance (wall time, CPU, peak RSS, disk) and real-world compatibility (`compat_pct` across `nixpkgs/lib`, real `nixpkgs` `.drv` hashes, `direnv`, NixOS, and `nix-darwin`) in `bench/HISTORY.md` and `docs/COMPAT_MATRIX.md`.
 
 ---
 
@@ -74,6 +76,23 @@ A subsystem only flips its default from `Passthrough` to `Native` after passing 
   - `P5-01`: Build dependency DAG scheduler with work stealing and optimal core utilization.
   - `P5-02`: Linux namespace/seccomp build sandbox (and macOS Seatbelt support).
   - `P5-03`: Content-Addressed (CA) derivations early-cutoff support and self-hosting verification (`stage1` builds `stage2`).
+
+### Phase 6: Safe-Rust Audit, Real-World `nixpkgs` / `direnv` / Flakes & Compatibility Benchmarks (`v0.6.x`)
+- **Goal:** Eliminate unnecessary `unsafe`, achieve real-world compatibility with `nixpkgs`, `flake.nix`, and `nix-direnv`, and measure both speed and compatibility reproducibly across versions.
+- **Milestones:**
+  - `P6-01`: Audit and eliminate unnecessary `unsafe` across the workspace; enforce `#![forbid(unsafe_code)]` in `nix-rs-core`, `nix-rs-fetcher`, `nix-rs-cli`, and pure `nix-rs-eval` modules; document any remaining OS syscall `unsafe` in `docs/UNSAFE_AUDIT.md`.
+  - `P6-02`: Complete `nixpkgs/lib` builtins tail and file `import` / `NIX_PATH` support in `nix-rs-eval` so real `nixpkgs/lib` evaluates natively.
+  - `P6-03`: Native `flake.nix` evaluation + `github:`/`git:`/`path:` input fetching (`nix-rs eval .#attr`, `nix-rs flake show`, `nix-rs flake check`).
+  - `P6-04`: Reproducible real-world speed + compatibility benchmark suite (`bench/compat_bench.py` tracking `nixpkgs` `.drv` hash match `%`, wall time, and peak RSS vs upstream Nix).
+  - `P6-05`: Native `nix-rs print-dev-env` and `nix-rs develop` fast-path for `direnv` / `nix-direnv`.
+  - `P6-06`: End-to-end native `nix-rs build .#pkg` pipeline (`nix-rs-eval` -> `nix-rs-store` substitution -> `nix-rs-build` sandbox -> `result` symlink).
+  - `P6-07`: Native `nix-rs shell`, `nix-rs run`, `nix-rs copy`, and `nix-rs store gc`.
+
+### Phase 7: Zero-C++ Standalone Mode & Cross-Platform (`nix-darwin`) (`v0.7.x`)
+- **Goal:** Run completely without C++ `nix` on both NixOS (`air`) and macOS (`water`).
+- **Milestones:**
+  - `P7-01`: macOS (`darwin`) Seatbelt sandbox + APFS clonefile unpacker for `water` (`nix-darwin`).
+  - `P7-02`: Standalone `nix-rs-daemon` multi-user socket server + `NIX_RS_NO_BOOTSTRAP=1` zero-C++ mode + self-hosting `stage1 -> stage2` verification.
 
 ---
 

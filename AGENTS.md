@@ -21,9 +21,10 @@ The orchestrator enforces a hard merge gate rejecting any unapproved edits to:
 
 If you believe an oracle test has a genuine bug, **do not edit it**; report it in your structured JSON output under `blockers` so a human can review and update the oracle.
 
-## 3. Anti-Cheating & Honesty Rules
+## 3. Safe Rust, Anti-Cheating & Honesty Rules
 
-- **No fake native implementations:** When a task asks for a native Rust implementation of a command or subsystem, you must NOT satisfy it by shelling out to `nix` (or `nix-*`). Passthrough is only permitted for subsystems explicitly still in `Passthrough` mode.
+- **Prefer safe Rust; avoid `unsafe`:** Never introduce `unsafe` unless strictly required for an OS syscall or FFI boundary that has no safe Rust alternative. Pure-logic crates (`nix-rs-core`, `nix-rs-fetcher`, `nix-rs-cli`, and pure `nix-rs-eval` modules) must remain `#![forbid(unsafe_code)]`. Any unavoidable `unsafe` block must have a `// SAFETY:` comment and be listed in `docs/UNSAFE_AUDIT.md`.
+- **Zero C++ long-term goal:** Never add C++ dependencies. When a task asks for a native Rust implementation of a command or subsystem, you must NOT satisfy it by shelling out to `nix` (or `nix-*`). Passthrough is only permitted for subsystems explicitly still in `Passthrough` mode.
 - **Bit-for-bit `.drv` equivalence:** Any change touching hashing, NAR encoding, store paths, `.drv` serialization, or evaluation semantics must be verified against upstream `nix` via `python3 oracle/differential.py`.
 - **Never disable or delete tests** to make a build green.
 

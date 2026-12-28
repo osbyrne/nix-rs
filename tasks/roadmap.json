@@ -310,6 +310,177 @@
         "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
       ],
       "status": "pending"
+    },
+    {
+      "id": "P6-01",
+      "phase": 6,
+      "title": "Audit unsafe code across workspace and enforce forbid(unsafe_code) in pure crates",
+      "role": "reviewer",
+      "depends_on": ["P5-01"],
+      "target_crates": ["nix-rs-core", "nix-rs-fetcher", "nix-rs-cli", "nix-rs-eval", "nix-rs-store", "nix-rs-build"],
+      "description": "Audit every `unsafe` block across all 6 crates. Eliminate unnecessary `unsafe` (prefer safe Rust abstractions), add `#![forbid(unsafe_code)]` to `nix-rs-core`, `nix-rs-fetcher`, and `nix-rs-cli` (and minimize/isolate any remaining OS syscall `unsafe` in `nix-rs-build` / `nix-rs-store` / `nix-rs-eval`), add `// SAFETY:` comments to every remaining block, and record the complete inventory in `docs/UNSAFE_AUDIT.md`.",
+      "acceptance_criteria": [
+        "`nix-rs-core`, `nix-rs-fetcher`, and `nix-rs-cli` compile cleanly with `#![forbid(unsafe_code)]`",
+        "Every remaining `unsafe` block in the workspace has a `// SAFETY:` justification and is documented in `docs/UNSAFE_AUDIT.md`",
+        "Zero performance regression and all workspace tests + differential oracle pass"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-02",
+      "phase": 6,
+      "title": "Implement full nixpkgs/lib builtins tail and file import/NIX_PATH in nix-rs-eval",
+      "role": "implementer",
+      "depends_on": ["P6-01"],
+      "target_crates": ["nix-rs-eval", "nix-rs-cli"],
+      "description": "Implement file `import`, `<nixpkgs>` / `NIX_PATH` lookup, and the remaining builtins required to evaluate real `nixpkgs/lib` natively (including `match`, `split`, `replaceStrings`, `fromTOML`, `parseDrvName`, `compareVersions`, `splitVersion`, `tryEval`, `throw`, `abort`, `trace`, `elem`, `concatMap`, `groupBy`, `zipAttrsWith`, `functionArgs`, `intersectAttrs`, `catAttrs`, `partition`, `sort`, `genericClosure`, `baseNameOf`, `dirOf`, `stringLength`, `substring`, `isAttrs`/`isList`/`isString`/`isInt`/`isFloat`/`isBool`/`isFunction`/`isPath`/`isNull`, `typeOf`, `bitAnd`/`bitOr`/`bitXor`, `ceil`/`floor`). Verify against real `nixpkgs/lib` expressions.",
+      "acceptance_criteria": [
+        "Real `nixpkgs/lib` expressions (attrsets, lists, strings, versions, trivial, fixedPoints) evaluate natively in `nix-rs-eval`",
+        "Matches upstream `nix eval --json` byte-for-byte on a comprehensive `nixpkgs/lib` differential test suite",
+        "Zero new unnecessary `unsafe` blocks"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-03",
+      "phase": 6,
+      "title": "Implement native flake.nix evaluation and github/git/path input fetching",
+      "role": "architect",
+      "depends_on": ["P6-02"],
+      "target_crates": ["nix-rs-fetcher", "nix-rs-eval", "nix-rs-cli"],
+      "description": "Connect `nix-rs-fetcher` (`LazyTree`, `flake.lock` v7, `github:`/`git:`/`path:` fetchers with local cache) to `nix-rs-eval` so `flake.nix` outputs evaluate natively without shelling out to C++ `nix`. Wire native `nix-rs eval .#attr`, `nix-rs flake show`, and `nix-rs flake check` with ShadowVerify and Native modes.",
+      "acceptance_criteria": [
+        "Evaluates local `flake.nix` files with `inputs` and `outputs` natively using `LazyTree`",
+        "`nix-rs eval .#...` matches upstream `nix eval .#...` on test flakes (including locked `github:` inputs)",
+        "Documents any intentional flake CLI differences in `docs/BREAKING_CHANGES.md`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-04",
+      "phase": 6,
+      "title": "Add reproducible real-world speed and compatibility benchmark suite (nixpkgs + flakes)",
+      "role": "implementer",
+      "depends_on": ["P6-03"],
+      "target_crates": ["nix-rs-cli"],
+      "description": "Add `bench/compat_bench.py` (without modifying protected `bench/run_bench.py` or `oracle/`) that reproducibly benchmarks both speed (median wall time, CPU, peak RSS) and compatibility (`compat_pct` of exact `.drv` hash and JSON eval matches) across real-world Nix expressions, `nixpkgs/lib`, and flake fixtures, writing versioned reports to `docs/COMPAT_MATRIX.md`.",
+      "acceptance_criteria": [
+        "`python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs` runs reproducibly and emits structured JSON + updates `docs/COMPAT_MATRIX.md`",
+        "Reports both speedup/RAM ratios AND exact compatibility percentage against upstream Nix",
+        "Does not touch protected paths `oracle/` or `bench/run_bench.py`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-05",
+      "phase": 6,
+      "title": "Implement native nix-rs print-dev-env and develop fast-path for direnv",
+      "role": "implementer",
+      "depends_on": ["P6-03"],
+      "target_crates": ["nix-rs-eval", "nix-rs-store", "nix-rs-cli"],
+      "description": "Implement native `nix-rs print-dev-env` (used by `nix-direnv`) and `nix-rs develop` by evaluating devShell derivations natively, realizing/substituting their inputs, and emitting the shell environment script compatible with `direnv`.",
+      "acceptance_criteria": [
+        "`nix-rs print-dev-env` produces a working shell environment script for test `flake.nix` devShells",
+        "Significantly faster cold/warm devShell evaluation than upstream Nix",
+        "Verified against `direnv` / shell sourcing in integration tests"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-06",
+      "phase": 6,
+      "title": "Wire end-to-end native nix-rs build pipeline (eval -> substituter -> sandbox -> result)",
+      "role": "architect",
+      "depends_on": ["P6-03", "P5-01"],
+      "target_crates": ["nix-rs-cli", "nix-rs-eval", "nix-rs-store", "nix-rs-build"],
+      "description": "Connect `nix-rs-eval` (installable -> `.drv`), `nix-rs-store` (binary cache `.narinfo` + streaming NAR substitution), and `nix-rs-build` (local Linux sandbox realization) into a unified native `nix-rs build` command that creates the `result` symlink with zero C++ `nix` calls.",
+      "acceptance_criteria": [
+        "`NIX_RS_NATIVE=eval,fetcher,store,build nix-rs build` builds pure flake derivations and creates exact `result` symlinks",
+        "Substitutes cache hits from binary caches before falling back to local sandbox builds",
+        "Output store paths match upstream `nix build` bit-for-bit"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P6-07",
+      "phase": 6,
+      "title": "Implement native nix-rs shell, run, copy, and store gc",
+      "role": "implementer",
+      "depends_on": ["P6-06"],
+      "target_crates": ["nix-rs-store", "nix-rs-cli"],
+      "description": "Implement native Rust paths for the remaining daily-driver CLI commands: `nix-rs shell`, `nix-rs run`, `nix-rs copy` (including SSH/HTTP binary cache copy), and `nix-rs store gc` (GC root traversal + safe unreferenced path deletion).",
+      "acceptance_criteria": [
+        "`nix-rs shell`, `nix-rs run`, `nix-rs copy`, and `nix-rs store gc` work natively on test stores",
+        "GC never deletes live GC roots or referenced closure paths (verified by integration tests)",
+        "Updated `docs/BREAKING_CHANGES.md` and `docs/COMPAT_MATRIX.md`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P7-01",
+      "phase": 7,
+      "title": "Add macOS Seatbelt sandbox and APFS clonefile unpacker for nix-darwin",
+      "role": "architect",
+      "depends_on": ["P6-06"],
+      "target_crates": ["nix-rs-build", "nix-rs-store"],
+      "description": "Implement macOS (`aarch64-darwin`) build sandboxing (`sandbox-exec` Seatbelt profiles) in `nix-rs-build` and APFS `clonefile` fast-path deduplication in `nix-rs-store` so `nix-rs` runs natively on Apple Silicon (`water`) as well as Linux (`air`).",
+      "acceptance_criteria": [
+        "Clean conditional compilation (`#[cfg(target_os = \"macos\")]` and `#[cfg(target_os = \"linux\")]`) with minimal, audited `unsafe`",
+        "Seatbelt profile generator and unit tests pass on Linux and macOS",
+        "Documents macOS sandbox behavior in `docs/ADRs/` and `docs/UNSAFE_AUDIT.md`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P7-02",
+      "phase": 7,
+      "title": "Implement standalone nix-rs-daemon and NIX_RS_NO_BOOTSTRAP=1 zero-C++ mode",
+      "role": "architect",
+      "depends_on": ["P6-07", "P7-01"],
+      "target_crates": ["nix-rs-store", "nix-rs-build", "nix-rs-cli"],
+      "description": "Implement a standalone multi-user Unix-socket daemon (`nix-rs daemon`) and add `NIX_RS_NO_BOOTSTRAP=1` mode that refuses any fallback to C++ `nix`, proving standalone zero-C++ operation across eval, flake, store, and build workflows.",
+      "acceptance_criteria": [
+        "`NIX_RS_NO_BOOTSTRAP=1` runs core eval, hash, nar, derivation, path-info, flake, and build commands with zero C++ `nix` binary present",
+        "Standalone daemon handles concurrent client connections without SQLite lock contention",
+        "All workspace tests and differential oracle pass cleanly"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
     }
   ]
 }

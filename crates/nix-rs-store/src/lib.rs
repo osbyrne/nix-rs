@@ -1,10 +1,11 @@
 //! Local Nix store SQLite reader (WAL-friendly, read-only), store path
-//! metadata types, closure traversal, and signed binary cache queries.
+//! metadata types, closure traversal, signed cache queries and verified NAR imports.
 
 pub mod db;
 pub mod narinfo;
 pub mod path_info;
 pub mod substituter;
+pub mod unpack;
 
 pub use db::{
     LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR,
@@ -15,5 +16,6 @@ pub use path_info::{
     ValidPathInfo,
 };
 pub use substituter::{LookupResult, NarInfoClient, NarInfoConfig, NarInfoHit};
+pub use unpack::{unpack_nar, Deduplication};
 
 pub const STATUS: &str = "native-reader";

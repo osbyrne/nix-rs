@@ -1,4 +1,5 @@
 mod derivation;
+mod eval;
 mod metadata;
 mod native;
 mod path_info;
@@ -297,13 +298,15 @@ fn main() -> ExitCode {
     }
 
     let subsystem = classify_subcommand(&args);
-    let native = native::Command::identify(&args);
-    // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
-    let mode = match (native, subsystem) {
-        (Some(_), Some(sub)) => cfg.mode_for(sub),
-        _ => DispatchMode::Passthrough,
-    };
     let start = Instant::now();
+    let requested = subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub));
+    let native = native::Command::identify(&args, requested);
+    // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
+    let mode = if native.is_some() {
+        requested
+    } else {
+        DispatchMode::Passthrough
+    };
     let subcommand = first_subcommand(&args).unwrap_or("none");
     let result = match (native, mode) {
         (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {

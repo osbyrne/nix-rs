@@ -6,4 +6,5 @@ license.workspace = true
 description = "Parallel bytecode VM Nix evaluator without Boehm GC"
 
 [dependencies]
+serde_json = "1"
 nix-rs-core = { workspace = true }

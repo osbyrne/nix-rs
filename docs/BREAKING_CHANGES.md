@@ -8,6 +8,23 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Opt-in expression evaluation
+
+Previously `eval --expr` always used bootstrap Nix, even when `eval` was in
+`NIX_RS_NATIVE` or `NIX_RS_SHADOW`. These settings now select the Rust VM or
+byte-for-byte shadow verification for expressions. Native errors are local,
+including unsupported flags and builtins. Remove `eval` from both variables
+to retain full bootstrap behavior. Default dispatch is unchanged.
+See the [compatibility matrix](COMPAT_MATRIX.md#expression-evaluation).
+
+### Bytecode program metadata
+
+Previously a Rust struct literal for `nix_rs_eval::bytecode::Program` only
+specified chunks, strings, numbers and line starts. The VM also needs the
+binding names of lambdas for plain output. Add `lambda_names: Default::default()`
+to existing literals, or construct programs with `compile` to populate names
+automatically. Existing callers of `compile` require no changes.
+
 ### Native local `path-info` and store DB reader
 
 Previously `path-info` ran through bootstrap Nix, which could evaluate flake

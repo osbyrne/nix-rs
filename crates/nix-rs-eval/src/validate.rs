@@ -4,14 +4,14 @@ use crate::{ast::*, Fragment, Span, SyntaxError};
 use std::{borrow::Cow, collections::HashMap};
 
 impl<'s> Ast<'s> {
-    fn ungroup(&self, mut id: NodeId) -> NodeId {
+    pub(crate) fn ungroup(&self, mut id: NodeId) -> NodeId {
         while let Expr::Group(inner) = self[id].expr {
             id = inner;
         }
         id
     }
 
-    fn name(&self, attr: Attr) -> (Span, Option<Cow<'s, str>>) {
+    pub(crate) fn name(&self, attr: Attr) -> (Span, Option<Cow<'s, str>>) {
         let (span, value) = match attr {
             Attr::Ident(span) => return (span, Some(Cow::Borrowed(span.text(self.source)))),
             Attr::Quoted(id) => (self[id].span, id),

@@ -3,8 +3,10 @@
 use crate::{ContentAddress, StoreHash};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nix_rs_core::StorePath;
-use ring::signature::{UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 /// Default trusted-public-keys entry from the Nix configuration manual.
 pub const NIXOS_CACHE_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -32,6 +34,83 @@ impl TrustedKey {
             bytes,
         })
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// A Nix Ed25519 signing key (`<name>:<base64(64 bytes)>`) used to sign
+/// binary cache `.narinfo` records on push.
+pub struct SecretKey {
+    name: String,
+    keypair: Ed25519KeyPair,
+}
+
+impl SecretKey {
+    /// Parse a Nix secret key string (`<name>:<base64(64-byte seed+pubkey)>`).
+    pub fn parse(key: &str) -> Result<Self, String> {
+        let key = key.trim();
+        let (name, data) = key
+            .split_once(':')
+            .filter(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace))
+            .ok_or("expected a named secret key")?;
+        let raw = STANDARD
+            .decode(data)
+            .map_err(|_| "invalid secret key base64 encoding")?;
+        let keypair = match raw.len() {
+            64 => Ed25519KeyPair::from_seed_and_public_key(&raw[..32], &raw[32..64])
+                .map_err(|_| "invalid Ed25519 secret/public key bytes")?,
+            32 => Ed25519KeyPair::from_seed_unchecked(&raw[..32])
+                .map_err(|_| "invalid Ed25519 seed bytes")?,
+            _ => return Err("expected a 64-byte Nix Ed25519 secret key".into()),
+        };
+        Ok(Self {
+            name: name.into(),
+            keypair,
+        })
+    }
+
+    /// Load a Nix secret key from a file on disk.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("reading secret key '{}': {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    /// Sign a canonical Nix store path fingerprint and return `<name>:<base64>`.
+    pub fn sign_fingerprint(&self, fingerprint: &str) -> String {
+        let sig = self.keypair.sign(fingerprint.as_bytes());
+        format!("{}:{}", self.name, STANDARD.encode(sig.as_ref()))
+    }
+
+    /// Return the corresponding Nix public key string (`<name>:<base64>`).
+    pub fn public_key_string(&self) -> String {
+        format!(
+            "{}:{}",
+            self.name,
+            STANDARD.encode(self.keypair.public_key().as_ref())
+        )
+    }
+}
+
+/// Compute the canonical Nix `ValidPathInfo::fingerprint` string.
+pub fn compute_fingerprint(
+    path: &StorePath,
+    nar_hash: &StoreHash,
+    nar_size: u64,
+    references: &BTreeSet<StorePath>,
+) -> String {
+    let refs = references
+        .iter()
+        .map(StorePath::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "1;{path};{}:{};{nar_size};{refs}",
+        nar_hash.algorithm(),
+        nar_hash.to_base32()
+    )
 }
 
 /// A verified Nix fingerprint and associated transport metadata.
@@ -56,6 +135,62 @@ pub struct NarInfo {
 }
 
 impl NarInfo {
+    /// Compute the canonical Nix fingerprint string for this `NarInfo`.
+    pub fn fingerprint(&self) -> String {
+        compute_fingerprint(&self.path, &self.nar_hash, self.nar_size, &self.references)
+    }
+
+    /// Format this record as canonical Nix `.narinfo` text.
+    pub fn to_narinfo_string(&self, extra_sigs: &[String]) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("StorePath: {}\n", self.path.as_str()));
+        out.push_str(&format!("URL: {}\n", self.url));
+        out.push_str(&format!("Compression: {}\n", self.compression));
+        if let Some(fh) = &self.file_hash {
+            out.push_str(&format!("FileHash: {}:{}\n", fh.algorithm(), fh.to_base32()));
+        }
+        if let Some(fs) = self.file_size {
+            out.push_str(&format!("FileSize: {fs}\n"));
+        }
+        out.push_str(&format!(
+            "NarHash: {}:{}\n",
+            self.nar_hash.algorithm(),
+            self.nar_hash.to_base32()
+        ));
+        out.push_str(&format!("NarSize: {}\n", self.nar_size));
+        if !self.references.is_empty() {
+            let refs = self
+                .references
+                .iter()
+                .map(StorePath::base_name)
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!("References: {refs}\n"));
+        }
+        if let Some(drv) = &self.deriver {
+            out.push_str(&format!("Deriver: {}\n", drv.base_name()));
+        }
+        if let Some(ca) = &self.ca {
+            out.push_str(&format!("CA: {}\n", ca.as_raw()));
+        }
+        let mut emitted = BTreeSet::new();
+        if !self.signature.is_empty() && emitted.insert(self.signature.as_str()) {
+            out.push_str(&format!("Sig: {}\n", self.signature));
+        }
+        for sig in extra_sigs {
+            if !sig.is_empty() && emitted.insert(sig.as_str()) {
+                out.push_str(&format!("Sig: {sig}\n"));
+            }
+        }
+        out
+    }
+
+    /// Parse a `.narinfo` record without verifying Ed25519 signatures.
+    /// Only call this when the user explicitly requests `--no-check-sigs`.
+    pub fn parse_unverified(input: &str, expected: &StorePath) -> Result<Self, String> {
+        Self::parse_inner(input, expected, None)
+    }
+
     /// Check the full requested path, including the name omitted from the
     /// request URL. At least one signature must verify, even for CA paths.
     pub fn parse_and_verify(
@@ -63,9 +198,21 @@ impl NarInfo {
         expected: &StorePath,
         keys: &[TrustedKey],
     ) -> Result<Self, String> {
+        Self::parse_inner(input, expected, Some(keys))
+    }
+
+    fn parse_inner(
+        input: &str,
+        expected: &StorePath,
+        keys: Option<&[TrustedKey]>,
+    ) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
         let mut signatures = Vec::new();
         for line in input.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
             let (field, value) = line.split_once(':').ok_or("malformed narinfo line")?;
             let value = value.trim();
             if field == "Sig" {
@@ -108,35 +255,29 @@ impl NarInfo {
             return Err("zero NarSize".into());
         }
 
-        // Nix ValidPathInfo::fingerprint uses sorted absolute paths, including
-        // self-references, and a trailing semicolon for an empty reference set.
-        let refs = references
-            .iter()
-            .map(StorePath::as_str)
-            .collect::<Vec<_>>()
-            .join(",");
-        let fingerprint = format!(
-            "1;{expected};{}:{};{nar_size};{refs}",
-            nar_hash.algorithm(),
-            nar_hash.to_base32()
-        );
-        let signature = signatures
-            .into_iter()
-            .find(|sig| {
-                let Some((name, data)) = sig.split_once(':') else {
-                    return false;
-                };
-                let Ok(bytes) = STANDARD.decode(data) else {
-                    return false;
-                };
-                keys.iter().any(|key| {
-                    key.name == name
-                        && UnparsedPublicKey::new(&ED25519, key.bytes)
-                            .verify(fingerprint.as_bytes(), &bytes)
-                            .is_ok()
+        let signature = if let Some(keys) = keys {
+            let fingerprint = compute_fingerprint(expected, &nar_hash, nar_size, &references);
+            signatures
+                .into_iter()
+                .find(|sig| {
+                    let Some((name, data)) = sig.split_once(':') else {
+                        return false;
+                    };
+                    let Ok(bytes) = STANDARD.decode(data) else {
+                        return false;
+                    };
+                    keys.iter().any(|key| {
+                        key.name == name
+                            && UnparsedPublicKey::new(&ED25519, key.bytes)
+                                .verify(fingerprint.as_bytes(), &bytes)
+                                .is_ok()
+                    })
                 })
-            })
-            .ok_or("no valid trusted narinfo signature")?;
+                .ok_or("no valid trusted narinfo signature")?
+                .to_owned()
+        } else {
+            signatures.into_iter().next().unwrap_or_default().to_owned()
+        };
 
         Ok(Self {
             path: expected.clone(),
@@ -163,7 +304,7 @@ impl NarInfo {
                 .get("CA")
                 .map(|v| ContentAddress::parse(v))
                 .transpose()?,
-            signature: signature.into(),
+            signature,
         })
     }
 }

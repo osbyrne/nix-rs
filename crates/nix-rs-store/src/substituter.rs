@@ -36,6 +36,8 @@ pub struct NarInfoConfig {
     pub substituters: Vec<String>,
     /// Trusted for all configured substituters.
     pub trusted_keys: Vec<TrustedKey>,
+    /// Verify Ed25519 `.narinfo` signatures against `trusted_keys` (default `true`).
+    pub check_sigs: bool,
     pub connect_timeout: Duration,
     /// End-to-end deadline per substituter, including DNS, TLS and response body.
     pub request_timeout: Duration,
@@ -52,6 +54,7 @@ impl Default for NarInfoConfig {
         Self {
             substituters: vec!["https://cache.nixos.org".into()],
             trusted_keys: vec![TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()],
+            check_sigs: true,
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(15),
             concurrency: 32,
@@ -87,7 +90,7 @@ pub struct NarInfoClient {
 
 impl NarInfoClient {
     pub fn new(mut config: NarInfoConfig) -> Result<Self, String> {
-        if config.substituters.is_empty() || config.trusted_keys.is_empty() {
+        if config.substituters.is_empty() || (config.check_sigs && config.trusted_keys.is_empty()) {
             return Err("at least one substituter and trusted key are required".into());
         }
         if !(1..=Semaphore::MAX_PERMITS).contains(&config.concurrency) {
@@ -213,8 +216,12 @@ impl NarInfoClient {
             .map_err(|e| e.to_string())?
             .to_bytes();
         let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-        NarInfo::parse_and_verify(text, path, &self.config.trusted_keys)
-            .map(|info| Some(Arc::new(info)))
+        let parsed = if self.config.check_sigs {
+            NarInfo::parse_and_verify(text, path, &self.config.trusted_keys)
+        } else {
+            NarInfo::parse_unverified(text, path)
+        };
+        parsed.map(|info| Some(Arc::new(info)))
     }
 
     /// Download a verified NAR from `hit.substituter` and stream it directly

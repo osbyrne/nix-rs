@@ -5,10 +5,13 @@
 #![forbid(unsafe_code)]
 
 pub mod cas;
+pub mod copy;
 pub mod db;
+pub mod gc;
 pub mod narinfo;
 pub mod path_info;
 pub mod realize;
+pub mod ssh_serve;
 pub mod substituter;
 pub mod unpack;
 
@@ -17,10 +20,14 @@ pub use cas::{
     ChunkStoreConfig, ChunkingConfig, DeltaSyncReport, DirEntry, DirEntryKind, DirectoryNode,
     FileManifest, FileRef, IngestReport, Normalization, StorageStats, StoreObjectRoot,
 };
+pub use copy::{
+    copy_paths, query_all_local_paths, CopyCompression, CopyConfig, CopyReport, StoreEndpoint,
+};
 pub use db::{
     LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR,
 };
-pub use narinfo::{NarInfo, TrustedKey, NIXOS_CACHE_KEY};
+pub use gc::{collect_garbage, discover_gc_roots, parse_size, remove_path_force, GcConfig, GcReport};
+pub use narinfo::{NarInfo, SecretKey, TrustedKey, NIXOS_CACHE_KEY};
 pub use path_info::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, ContentAddress, StoreHash,
     ValidPathInfo,
@@ -29,6 +36,7 @@ pub use realize::{
     exists_in_store, narinfo_config_from_nix_conf, parse_nix_conf_substituters, realize_paths,
     realize_paths_async, RealizeConfig, RealizeReport,
 };
+pub use ssh_serve::{serve_local_store, ServeClient, SshOptions, SshServeSession};
 pub use substituter::{LookupResult, NarInfoClient, NarInfoConfig, NarInfoHit};
 pub use unpack::{unpack_nar, Deduplication};
 

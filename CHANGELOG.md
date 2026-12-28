@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Native Nix bytecode compiler and disassembler in `nix-rs-eval`, with lazy bindings, closure captures, dynamic scopes and source maps. See [ADR 0011](docs/ADRs/0011-eval-bytecode.md).
 - Native Nix lexer and arena-backed expression parser in `nix-rs-eval`, with byte spans, source diagnostics and lazy string decoding. See [ADR 0010](docs/ADRs/0010-nix-syntax.md).
 - Verified, streaming zstd and xz NAR imports in `nix-rs-store` with concurrent file writes, optional hardlinks or reflinks, and atomic publication. See [ADR 0009](docs/ADRs/0009-streaming-nar-import.md).
 - Async HTTP/2 binary cache lookups in `nix-rs-store` with Ed25519 verification, streaming closure traversal, ordered substituter fallback, configurable timeouts and a bounded in-memory cache for hits and misses.

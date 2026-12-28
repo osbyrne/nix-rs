@@ -299,16 +299,70 @@ impl LocalBuildStore {
 
     /// Register a verified output in memory and (if configured) in the local SQLite store DB.
     pub fn register_output(&self, info: BuiltPathInfo) -> BuildResult<()> {
+        self.register_outputs_with_meta(&[(info, true, None)])
+    }
+
+    /// Register a batch of verified local outputs in a single SQLite transaction,
+    /// handling arbitrary reference graphs (including self-references and
+    /// references to backing-store paths) cleanly.
+    pub fn register_outputs(&self, infos: &[BuiltPathInfo]) -> BuildResult<()> {
+        let entries: Vec<(BuiltPathInfo, bool, Option<String>)> = infos
+            .iter()
+            .cloned()
+            .map(|info| (info, true, None))
+            .collect();
+        self.register_outputs_with_meta(&entries)
+    }
+
+    /// Register verified binary-cache-substituted store paths (including their
+    /// signed `NarHash`, `NarSize`, `References`, `Deriver`, `CA`, and `Sig`)
+    /// in a single SQLite transaction and in memory.
+    pub fn register_substituted_from_narinfo(
+        &self,
+        narinfos: &[nix_rs_store::NarInfo],
+    ) -> BuildResult<()> {
+        if narinfos.is_empty() {
+            return Ok(());
+        }
+        let mut entries = Vec::with_capacity(narinfos.len());
+        for ni in narinfos {
+            let nar_hash =
+                Hash::parse_nix(None, &ni.nar_hash.to_sri()).map_err(BuildError::Store)?;
+            let info = BuiltPathInfo {
+                path: ni.path.clone(),
+                nar_hash,
+                nar_size: ni.nar_size,
+                references: ni.references.clone(),
+                deriver: ni.deriver.clone(),
+                ca: ni.ca.as_ref().map(|c| c.as_raw().to_owned()),
+            };
+            let sig = if ni.signature.is_empty() {
+                None
+            } else {
+                Some(ni.signature.clone())
+            };
+            entries.push((info, false, sig));
+        }
+        self.register_outputs_with_meta(&entries)
+    }
+
+    fn register_outputs_with_meta(
+        &self,
+        entries: &[(BuiltPathInfo, bool, Option<String>)],
+    ) -> BuildResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         {
             let mut db_guard = self.db_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(conn) = db_guard.as_mut() {
-                register_in_sqlite(conn, &info)?;
+                register_batch_in_sqlite(conn, entries)?;
             }
         }
-        self.registered
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(info.path.clone(), info);
+        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
+        for (info, _, _) in entries {
+            reg.insert(info.path.clone(), info.clone());
+        }
         Ok(())
     }
 
@@ -456,6 +510,24 @@ impl LocalBuildStore {
         }
         drop(ref_stmt);
 
+        // Also restore references pointing into read-only backing stores (e.g. host `/nix/store`).
+        if let Ok(mut ext_stmt) =
+            conn.prepare("SELECT referrer, reference_path FROM ExternalRefs")
+        {
+            if let Ok(ext_rows) = ext_stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            {
+                for row in ext_rows.flatten() {
+                    let (referrer, ref_str) = row;
+                    if let Ok(ref_path) = StorePath::parse_in(&self.store_dir, &ref_str) {
+                        if let Some(info) = by_id.get_mut(&referrer) {
+                            info.references.insert(ref_path);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
         for info in by_id.into_values() {
             reg.insert(info.path.clone(), info);
@@ -495,13 +567,22 @@ fn open_or_init_db(db_path: &Path) -> BuildResult<Connection> {
              foreign key (reference) references ValidPaths(id) on delete restrict
          );
          CREATE INDEX IF NOT EXISTS IndexReferrer on Refs(referrer);
-         CREATE INDEX IF NOT EXISTS IndexReference on Refs(reference);",
+         CREATE INDEX IF NOT EXISTS IndexReference on Refs(reference);
+         CREATE TABLE IF NOT EXISTS ExternalRefs (
+             referrer       integer not null,
+             reference_path text not null,
+             primary key (referrer, reference_path),
+             foreign key (referrer) references ValidPaths(id) on delete cascade
+         );",
     )
     .map_err(|e| BuildError::Store(format!("initializing Nix SQLite schema: {e}")))?;
     Ok(conn)
 }
 
-fn register_in_sqlite(conn: &mut Connection, info: &BuiltPathInfo) -> BuildResult<()> {
+fn register_batch_in_sqlite(
+    conn: &mut Connection,
+    entries: &[(BuiltPathInfo, bool, Option<String>)],
+) -> BuildResult<()> {
     let tx = conn
         .transaction()
         .map_err(|e| BuildError::Store(format!("starting registration tx: {e}")))?;
@@ -509,53 +590,79 @@ fn register_in_sqlite(conn: &mut Connection, info: &BuiltPathInfo) -> BuildResul
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let hash_field = format!("{}:{}", info.nar_hash.algorithm(), info.nar_hash.to_hex());
-    let deriver_field = info.deriver.as_ref().map(|d| d.as_str().to_owned());
 
-    tx.execute(
-        "INSERT OR REPLACE INTO ValidPaths
-            (id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca)
-         VALUES (
-            (SELECT id FROM ValidPaths WHERE path = ?1),
-            ?1, ?2, ?3, ?4, ?5, 1, NULL, ?6
-         )",
-        params![
-            info.path.as_str(),
-            hash_field,
-            now,
-            deriver_field,
-            info.nar_size as i64,
-            info.ca.as_deref(),
-        ],
-    )
-    .map_err(|e| BuildError::Store(format!("inserting ValidPaths '{}': {e}", info.path)))?;
+    // Pass 1: insert or update all ValidPaths rows so cross-references within
+    // the batch (and self-references) resolve in Pass 2 regardless of ordering.
+    let mut ids = Vec::with_capacity(entries.len());
+    for (info, ultimate, sigs) in entries {
+        let hash_field = format!("{}:{}", info.nar_hash.algorithm(), info.nar_hash.to_hex());
+        let deriver_field = info.deriver.as_ref().map(|d| d.as_str().to_owned());
+        let ultimate_int: i64 = if *ultimate { 1 } else { 0 };
 
-    let referrer_id: i64 = tx
-        .query_row(
-            "SELECT id FROM ValidPaths WHERE path = ?1",
-            [info.path.as_str()],
-            |r| r.get(0),
+        tx.execute(
+            "INSERT INTO ValidPaths
+                (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path) DO UPDATE SET
+                hash = excluded.hash,
+                registrationTime = excluded.registrationTime,
+                deriver = COALESCE(excluded.deriver, ValidPaths.deriver),
+                narSize = excluded.narSize,
+                ultimate = MAX(ValidPaths.ultimate, excluded.ultimate),
+                sigs = COALESCE(excluded.sigs, ValidPaths.sigs),
+                ca = COALESCE(excluded.ca, ValidPaths.ca)",
+            params![
+                info.path.as_str(),
+                hash_field,
+                now,
+                deriver_field,
+                info.nar_size as i64,
+                ultimate_int,
+                sigs.as_deref(),
+                info.ca.as_deref(),
+            ],
         )
-        .map_err(|e| BuildError::Store(format!("fetching ValidPaths id: {e}")))?;
+        .map_err(|e| BuildError::Store(format!("inserting ValidPaths '{}': {e}", info.path)))?;
 
-    tx.execute("DELETE FROM Refs WHERE referrer = ?1", [referrer_id])
-        .map_err(|e| BuildError::Store(format!("clearing old Refs: {e}")))?;
-
-    for ref_path in &info.references {
-        let ref_id: Option<i64> = tx
+        let referrer_id: i64 = tx
             .query_row(
                 "SELECT id FROM ValidPaths WHERE path = ?1",
-                [ref_path.as_str()],
+                [info.path.as_str()],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(|e| BuildError::Store(format!("looking up reference '{ref_path}': {e}")))?;
-        if let Some(ref_id) = ref_id {
-            tx.execute(
-                "INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)",
-                params![referrer_id, ref_id],
-            )
-            .map_err(|e| BuildError::Store(format!("inserting Ref: {e}")))?;
+            .map_err(|e| BuildError::Store(format!("fetching ValidPaths id: {e}")))?;
+        ids.push(referrer_id);
+    }
+
+    // Pass 2: record local Refs and backing-store ExternalRefs.
+    for ((info, _, _), referrer_id) in entries.iter().zip(ids) {
+        tx.execute("DELETE FROM Refs WHERE referrer = ?1", [referrer_id])
+            .map_err(|e| BuildError::Store(format!("clearing old Refs: {e}")))?;
+        tx.execute("DELETE FROM ExternalRefs WHERE referrer = ?1", [referrer_id])
+            .map_err(|e| BuildError::Store(format!("clearing old ExternalRefs: {e}")))?;
+
+        for ref_path in &info.references {
+            let ref_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM ValidPaths WHERE path = ?1",
+                    [ref_path.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| BuildError::Store(format!("looking up reference '{ref_path}': {e}")))?;
+            if let Some(ref_id) = ref_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                    params![referrer_id, ref_id],
+                )
+                .map_err(|e| BuildError::Store(format!("inserting Ref: {e}")))?;
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO ExternalRefs (referrer, reference_path) VALUES (?1, ?2)",
+                    params![referrer_id, ref_path.as_str()],
+                )
+                .map_err(|e| BuildError::Store(format!("inserting ExternalRef: {e}")))?;
+            }
         }
     }
 
@@ -602,5 +709,83 @@ fn make_tree_writable(root: &Path) {
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix_rs_core::make_text_path;
+    use nix_rs_store::{NarInfo, StoreHash};
+
+    #[test]
+    fn batch_substituted_registration_preserves_internal_and_external_refs_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store-root");
+        let backing_dir = tmp.path().join("backing-store");
+        fs::create_dir_all(&backing_dir).unwrap();
+
+        let ext_sp = make_text_path(DEFAULT_STORE_DIR, "host-lib", b"host", &[]).unwrap();
+        fs::write(backing_dir.join(ext_sp.base_name()), b"host").unwrap();
+
+        let dep_sp = make_text_path(DEFAULT_STORE_DIR, "sub-dep", b"dep", &[]).unwrap();
+        let top_sp = make_text_path(DEFAULT_STORE_DIR, "sub-top", b"top", &[]).unwrap();
+
+        let nar_hash = StoreHash::parse(
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+        .unwrap();
+
+        let top_ni = NarInfo {
+            path: top_sp.clone(),
+            nar_hash: nar_hash.clone(),
+            nar_size: 128,
+            references: BTreeSet::from([dep_sp.clone(), ext_sp.clone(), top_sp.clone()]),
+            url: "nar/top.nar.zst".into(),
+            compression: "zstd".into(),
+            file_hash: None,
+            file_size: None,
+            deriver: None,
+            ca: None,
+            signature: "test-key:AAAA".into(),
+        };
+        let dep_ni = NarInfo {
+            path: dep_sp.clone(),
+            nar_hash,
+            nar_size: 64,
+            references: BTreeSet::from([ext_sp.clone()]),
+            url: "nar/dep.nar.zst".into(),
+            compression: "zstd".into(),
+            file_hash: None,
+            file_size: None,
+            deriver: None,
+            ca: None,
+            signature: "test-key:BBBB".into(),
+        };
+
+        // Pass `top` BEFORE `dep` to verify two-pass registration handles reverse order + self-ref.
+        {
+            let store = LocalBuildStore::open_local_root(&root).unwrap();
+            fs::write(store.local_physical_path(&top_sp), b"top").unwrap();
+            fs::write(store.local_physical_path(&dep_sp), b"dep").unwrap();
+            store.register_substituted_from_narinfo(&[top_ni, dep_ni]).unwrap();
+            assert!(store.is_valid_path(&top_sp));
+            assert!(store.is_valid_path(&dep_sp));
+        }
+
+        // Reopen from SQLite DB in a fresh LocalBuildStore with the read-only backing store.
+        let reopened = LocalBuildStore::open_local_root(&root)
+            .unwrap()
+            .with_backing_store(&backing_dir, None);
+        assert!(reopened.is_valid_path(&top_sp));
+        let info = reopened.query_built_info(&top_sp).unwrap();
+        assert!(info.references.contains(&dep_sp));
+        assert!(info.references.contains(&ext_sp));
+        assert!(info.references.contains(&top_sp));
+
+        let closure = reopened.compute_closure([top_sp.clone()]).unwrap();
+        assert!(closure.contains_key(&top_sp));
+        assert!(closure.contains_key(&dep_sp));
+        assert!(closure.contains_key(&ext_sp));
     }
 }

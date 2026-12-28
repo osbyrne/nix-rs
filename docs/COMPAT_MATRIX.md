@@ -12,7 +12,7 @@
 | `eval .#attr` | Native | Explicit local, path, Git and GitHub references, v7 locks, follows and non-flake inputs. Plain, JSON, raw and `--apply`. |
 | `print-dev-env`, `develop` | Native | Native devShell evaluation, local/substituter/sandbox input realization, content-addressed `dev-env` cache, `direnv`-compatible bash and `--json` output, `--profile` generations, `-c`/`--command`, build phases, and `-i`/`-k`/`-u` env filtering. Registry installables remain Passthrough. |
 | `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
-| `build` (`.drv` targets) | Passthrough | Opt in with `NIX_RS_NATIVE=build` or `NIX_RS_SHADOW=build` for pure local `.drv` builds via the parallel DAG scheduler and Linux namespace sandbox. Flake installables, `--expr`, and `--file` remain Passthrough. |
+| `build` (`.drv`, explicit flakes, `-f`, `--expr`) | Passthrough | Opt in with `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or `NIX_RS_SHADOW=build` for end-to-end native evaluation, top-down HTTP/2 binary cache substitution, parallel Linux sandbox builds, and atomic `result` symlinks. Registry installables (e.g. `nixpkgs#hello`) and remote `--store` URLs remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
@@ -160,28 +160,39 @@ cached by `(drvPath, input remaps)` hash under `$XDG_CACHE_HOME/nix-rs/dev-env/`
 
 ## Local derivation builds
 
-Run pure `.drv` builds natively inside isolated Linux namespaces (`CLONE_NEWUSER`,
-`CLONE_NEWNS`, `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWUTS`, `CLONE_NEWIPC`)
-using a local chroot store root:
+Run end-to-end native builds (evaluation -> binary cache substitution ->
+isolated Linux namespace sandbox -> atomic `result` symlink) with zero C++
+`nix` calls:
 
 ```sh
-NIX_RS_NATIVE=build nix-rs build --store local?root=/tmp/nix-rs-store --print-out-paths /nix/store/...-pkg.drv^out
+NIX_RS_NATIVE=eval,fetcher,store,build nix-rs build
+NIX_RS_NATIVE=eval,fetcher,store,build nix-rs build .#pkg^out,dev
+NIX_RS_NATIVE=eval,fetcher,store,build nix-rs build --store local?root=/tmp/nix-rs-store --substituters https://cache.nixos.org .#pkg
+NIX_RS_NATIVE=eval,fetcher,store,build nix-rs build -f default.nix --argstr foo bar
 ```
 
-Supported flags include `--store local?root=DIR`, `-j`/`--max-jobs`, `--cores`,
+Supported targets include default `.`, explicit flake installables (`.#pkg`,
+`path:`, `git+`, `github:`), `-f`/`--file`, `--expr`, and direct `.drv` paths
+(with optional `^out`/`^*` output selectors). Supported flags include
+`--store local?root=DIR`, `--system`, `--impure`, `--offline`,
+`--no-substitute`, `--substituters`, `--extra-substituters`,
+`--trusted-public-keys`, `--extra-trusted-public-keys`, `--option`, `-I`,
+`--arg`, `--argstr`, `--apply`, `-j`/`--max-jobs`, `--cores`,
 `-k`/`--keep-going`, `--timeout`/`--max-build-time`, `--max-silent-time`,
 `--no-link`, `-o`/`--out-link`, `--print-out-paths`, `--json`,
 `-L`/`--print-build-logs`, `--rebuild`, `--no-sandbox`, `--keep-failed`, and
 `--sandbox-path TARGET=SOURCE`.
 
-Built outputs are canonicalized (`0o444`/`0o555`, mtime `1`), verified for NAR
-SHA-256, fixed-output digests, and reference policies (`allowedReferences` /
-`disallowedReferences`), published atomically via `renameat2(RENAME_NOREPLACE)`,
-and registered in the local store's SQLite database (`db.sqlite`). Host
-`/nix/store` inputs and their transitive runtime closures are automatically
-resolved and bind-mounted read-only inside the sandbox. Flake installables,
-`--expr`, and `--file` builds remain passthrough. See
-[ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md).
+Binary caches are queried top-down across the derivation DAG before falling back
+to local Linux namespace sandbox builds (`CLONE_NEWUSER`, `CLONE_NEWNS`,
+`CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWUTS`, `CLONE_NEWIPC`). Substituted
+closures and built outputs are verified, canonicalized (`0o444`/`0o555`, mtime
+`1`), published atomically, and registered in the local store's SQLite database
+(`db.sqlite`, defaulting to `$XDG_CACHE_HOME/nix-rs/local-store` with read-only
+host `/nix/store` backing when `--store` is omitted). Registry installables
+(e.g. `nixpkgs#hello`) and remote `--store` URLs remain passthrough. See
+[ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md) and
+[ADR 0019](ADRs/0019-end-to-end-native-build-pipeline.md).
 
 ## Evaluation benchmark history
 

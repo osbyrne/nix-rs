@@ -42,7 +42,7 @@ impl Command {
             return super::dev::identify(args, group, super::dev::Mode::Develop, mode);
         }
         if args[group] == "build" {
-            return super::build::identify(&args[group + 1..], mode);
+            return super::build::identify(args, group, mode);
         }
         if args[group].to_str()? == "path-info" {
             return Some(Self::PathInfo);

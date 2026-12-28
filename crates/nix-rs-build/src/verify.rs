@@ -236,14 +236,17 @@ pub fn verify_and_publish_outputs(
         return Err(err);
     }
 
-    // 3. Atomically publish every verified output and register in the store.
+    // 3. Atomically publish every verified output and register all outputs in one transaction
+    //    so cross-output references (e.g. `out` referencing `lib`) resolve cleanly.
     let mut published = BTreeMap::new();
+    let mut to_register = Vec::with_capacity(staged_outputs.len());
     for out in staged_outputs {
         let dest = store.local_physical_path(&out.info.path);
         publish_atomic(&out.staged_path, &dest)?;
-        store.register_output(out.info.clone())?;
+        to_register.push(out.info.clone());
         published.insert(out.name, out.info);
     }
+    store.register_outputs(&to_register)?;
     Ok(published)
 }
 

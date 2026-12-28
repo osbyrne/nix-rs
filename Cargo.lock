@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-build"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nix-rs-core",
@@ -566,21 +566,24 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "base64",
  "nix-rs-build",
  "nix-rs-core",
  "nix-rs-eval",
  "nix-rs-fetcher",
  "nix-rs-store",
+ "ring",
  "rnix",
  "serde_json",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
 name = "nix-rs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "sha2",
@@ -588,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-eval"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nix-rs-core",
  "nix-rs-fetcher",
@@ -598,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-fetcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "ignore",
@@ -610,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "futures-util",

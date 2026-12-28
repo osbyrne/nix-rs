@@ -642,7 +642,17 @@ pub fn evaluate_with_options(
 pub struct EvalArtifacts {
     pub derivations: BTreeMap<nix_rs_core::StorePath, nix_rs_core::derivation::Derivation>,
     pub copied_paths: BTreeMap<nix_rs_core::StorePath, PathBuf>,
+    pub git_filtered_paths: std::collections::BTreeSet<nix_rs_core::StorePath>,
     pub text_files: BTreeMap<nix_rs_core::StorePath, Vec<u8>>,
+}
+
+impl EvalArtifacts {
+    pub fn extend(&mut self, other: Self) {
+        self.derivations.extend(other.derivations);
+        self.copied_paths.extend(other.copied_paths);
+        self.git_filtered_paths.extend(other.git_filtered_paths);
+        self.text_files.extend(other.text_files);
+    }
 }
 
 /// Rendered evaluation result paired with the in-memory store artifacts
@@ -759,9 +769,14 @@ fn run_program_with_artifacts(
 
     let derivations = std::mem::take(&mut *shared.heap.derivations.write().unwrap());
     let mut copied_paths = std::mem::take(&mut *shared.heap.copied_paths.write().unwrap());
+    let mut git_filtered_paths =
+        std::mem::take(&mut *shared.heap.git_filtered_paths.write().unwrap());
     if let Some(sources) = &shared.flakes {
-        for (sp, root) in sources.mounted_store_paths() {
-            copied_paths.entry(sp).or_insert(root);
+        for (sp, root, is_git) in sources.mounted_store_paths() {
+            copied_paths.entry(sp.clone()).or_insert(root);
+            if is_git {
+                git_filtered_paths.insert(sp);
+            }
         }
     }
     let text_files = std::mem::take(&mut *shared.heap.text_files.write().unwrap());
@@ -771,6 +786,7 @@ fn run_program_with_artifacts(
         artifacts: EvalArtifacts {
             derivations,
             copied_paths,
+            git_filtered_paths,
             text_files,
         },
     })

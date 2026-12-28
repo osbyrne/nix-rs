@@ -19,5 +19,10 @@ nix-rs-store = { workspace = true }
 nix-rs-eval = { workspace = true }
 nix-rs-build = { workspace = true }
 
+[dev-dependencies]
+base64 = "0.22"
+ring = "0.17"
+zstd = { version = "0.13", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"

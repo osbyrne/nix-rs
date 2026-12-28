@@ -104,6 +104,10 @@ impl Source {
         Ok(*self.digest.get_or_init(|| hash))
     }
 
+    pub fn is_git(&self) -> bool {
+        self.git
+    }
+
     fn verify(&self, attrs: &Value) -> io::Result<()> {
         if let Some(expected) = attrs["narHash"].as_str() {
             let actual = self.hash()?.to_sri();

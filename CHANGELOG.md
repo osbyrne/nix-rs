@@ -6,6 +6,8 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Lock-contention-free, read-only WAL-friendly SQLite store database reader (`LocalStoreReader`) in `nix-rs-store` with `busy_timeout`, exponential backoff retry on `SQLITE_BUSY`/`SQLITE_LOCKED`, recursive closure queries, topological sorting, and closure-size computation.
+- Native `nix-rs path-info` supporting `--json`, `--json-format 1|2|3`, `--pretty`/`--no-pretty`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--all`, `--stdin`, symlink resolution, and local `--store` roots.
 - Version 7 flake lock validation, resolved input graphs and duplicate nixpkgs hints in `nix-rs-fetcher`.
 - Opt-in native and shadow verification modes for `flake metadata --json` on locked local path and Git flakes. See the [compatibility matrix](docs/COMPAT_MATRIX.md).
 - `LazyTree` in `nix-rs-fetcher` tracks evaluation requests and streams selected files or subtrees into a local Nix binary cache on demand.
@@ -16,6 +18,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- The `store` subsystem now defaults to Native for `path-info` after passing `ShadowVerify` against live upstream Nix store paths. Other `store` and `copy` operations remain Passthrough. See the [migration notes](docs/BREAKING_CHANGES.md) for flake installables and remote stores.
 - `derivation show` now reads local `.drv` files by default. See the [migration notes](docs/BREAKING_CHANGES.md) for flake, expression and store-backed workflows.
 - The `hash` and `nar` subsystems now default to Native for `hash file`, `hash path`, `nar pack` and its `dump-path` alias. Native hashing supports SHA-256 and SHA-512. See the [migration notes](docs/BREAKING_CHANGES.md) for other algorithms and options.
 

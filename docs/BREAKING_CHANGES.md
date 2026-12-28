@@ -8,6 +8,29 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native local `path-info` and store DB reader
+
+Previously `path-info` ran through bootstrap Nix, which could evaluate flake
+installables, expressions, `--derivation` lookups, and remote binary cache
+stores (`--store https://...`). The `store` subsystem now defaults to `Native`
+for `path-info`, reading `/nix/var/nix/db/db.sqlite` directly via a read-only
+WAL-friendly SQLite reader in `nix-rs-store`.
+
+Local store paths, symlinks resolving into the store (such as
+`/run/current-system`), `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`,
+`-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`,
+`--json-format 1|2|3`, `--pretty`/`--no-pretty`, and local stores
+(`--store auto|daemon|local|local?root=...`) are handled natively without
+invoking bootstrap Nix. Flake installables (`nixpkgs#hello`), evaluation flags
+(`--expr`, `--file`, `--derivation`), and remote store URLs return a local
+error. Help, version, and diagnostic messages are local, and `--json` omits
+upstream's deprecation warning when `--json-format` is unspecified.
+
+For flake installables or remote binary cache queries, invoke bootstrap `nix
+path-info` directly. To verify local store queries byte-for-byte against
+bootstrap Nix, set `NIX_RS_SHADOW=store` (or `NIX_RS_SHADOW=path-info`) and
+ensure `store` / `path-info` is not set in `NIX_RS_NATIVE`.
+
 ### Opt-in local flake metadata
 
 Previously `flake metadata --json` always ran through bootstrap Nix, even

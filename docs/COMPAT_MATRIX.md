@@ -6,7 +6,9 @@
 | `hash path` | Native | NAR by default, or file bytes via `--mode flat`. Accepts `--type` or `--algo` and `--format sri\|base16\|nix32\|base64`. |
 | `nar pack`, `nar dump-path` | Native | One path, binary NAR on stdout. The alias omits the upstream deprecation warning. |
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
+| `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
+| Other store operations | Passthrough | Bootstrap Nix handles `store ...` and `copy`. |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
 | Other hash and NAR operations | Passthrough | Bootstrap Nix handles commands such as `hash convert` and `nar ls`. |
 
@@ -20,6 +22,12 @@ Derivation inspection uses the default `/nix/store` for references. It does
 not evaluate installables or resolve output paths via the store database.
 The ATerm codec preserves byte strings. JSON printing requires UTF-8.
 Dynamic input nesting is limited to 64 levels.
+
+Native `path-info` opens the local Nix SQLite database read-only (`mode=ro`,
+`PRAGMA query_only = ON`, `busy_timeout`, and exponential backoff retry on
+`SQLITE_BUSY`/`SQLITE_LOCKED`) and detects Determinate Nix's `provenance`
+column automatically. Flake installables, `--derivation`, and remote `--store`
+URLs return a local error; use bootstrap `nix` directly for those workflows.
 
 Shadow verification compares stdout and exit status. It excludes stderr.
 See [migration notes](BREAKING_CHANGES.md) for workflows using other options.

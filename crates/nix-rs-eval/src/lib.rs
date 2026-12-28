@@ -19,7 +19,7 @@ pub use literal::Fragment;
 pub use parser::parse;
 pub use vm::{evaluate, Output};
 
-pub const STATUS: &str = "passthrough";
+pub const STATUS: &str = "native";
 
 #[cfg(test)]
 mod compiler_tests;

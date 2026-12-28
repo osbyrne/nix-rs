@@ -1,3 +1,13 @@
-//! Phase 2 & 4 target: Lock-free/WAL store reader, pipelined substituter, and chunked CAS.
+//! Local Nix store SQLite reader (WAL-friendly, read-only), store path
+//! metadata types, closure traversal, and topological sorting.
 
-pub const STATUS: &str = "passthrough";
+pub mod db;
+pub mod path_info;
+
+pub use db::{LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR};
+pub use path_info::{
+    compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, ContentAddress, StoreHash,
+    ValidPathInfo,
+};
+
+pub const STATUS: &str = "native-reader";

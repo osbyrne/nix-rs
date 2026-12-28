@@ -6,4 +6,6 @@ license.workspace = true
 description = "High-throughput Nix store DB, pipelined substituter, and chunked CAS"
 
 [dependencies]
+base64 = "0.22"
 nix-rs-core = { workspace = true }
+rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }

@@ -9,6 +9,7 @@ use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
 
 pub enum Command {
     Build,
+    Develop,
     Eval(Result<Box<super::eval::Expression>, String>),
     HashFile,
     HashPath,
@@ -17,6 +18,7 @@ pub enum Command {
     FlakeMetadata,
     Flake(super::flake::Op),
     PathInfo,
+    PrintDevEnv,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +34,12 @@ impl Command {
         let group = super::command_index(args)?;
         if args[group] == "eval" {
             return super::eval::identify(args, group, mode);
+        }
+        if args[group] == "print-dev-env" {
+            return super::dev::identify(args, group, super::dev::Mode::PrintDevEnv, mode);
+        }
+        if args[group] == "develop" {
+            return super::dev::identify(args, group, super::dev::Mode::Develop, mode);
         }
         if args[group] == "build" {
             return super::build::identify(&args[group + 1..], mode);
@@ -64,6 +72,17 @@ impl Command {
     ) -> Result<(), String> {
         if matches!(self, Self::Build) {
             return super::build::run(args, out);
+        }
+        if matches!(self, Self::PrintDevEnv) {
+            return super::dev::run_print_dev_env(args, out, terminal);
+        }
+        if matches!(self, Self::Develop) {
+            let code = super::dev::run_develop(args)?;
+            return if code == 0 {
+                Ok(())
+            } else {
+                Err(format!("develop exited with status {code}"))
+            };
         }
         if let Self::Eval(expr) = self {
             return expr?.run(out);
@@ -114,7 +133,13 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
-                        Self::Build | Self::Eval(_) | Self::Flake(_) | Self::FlakeMetadata | Self::PathInfo => {
+                        Self::Build
+                        | Self::Develop
+                        | Self::Eval(_)
+                        | Self::Flake(_)
+                        | Self::FlakeMetadata
+                        | Self::PathInfo
+                        | Self::PrintDevEnv => {
                             unreachable!()
                         }
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",

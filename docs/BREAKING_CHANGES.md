@@ -8,6 +8,44 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native `print-dev-env` and `develop` fast-path for `direnv`
+
+Previously `nix-rs print-dev-env` and `nix-rs develop` always delegated to
+bootstrap `nix` (`Passthrough`), and `develop` was classified under the `build`
+subsystem.
+
+Both `print-dev-env` and `develop` are now classified under the `eval` subsystem
+and default to `Native` dispatch for default `.`, explicit flake references
+(`.#attr`, `path:`, `git+`, `github:`), `--file`/`-f`, `--expr`, local `.drv`
+paths, and saved `--profile` files. Registry installables (such as
+`nixpkgs#hello`) and remote `--store` URLs remain `Passthrough`.
+
+Intentional divergences from upstream Nix:
+- **Direct scrubbed `bash` / zero-subprocess fast path**: Instead of submitting
+  a `-env.drv` build to `nix-daemon` and registering an output in SQLite, native
+  `print-dev-env` and `develop` compute environments directly (skipping `bash`
+  entirely when `stdenv`, `__structuredAttrs`, and `passAsFile` are absent, and
+  running an embedded `get-env.sh` in a clean temporary directory when present)
+  and cache captured environments under `$XDG_CACHE_HOME/nix-rs/dev-env/`
+  (bypassed with `--no-eval-cache` or `--refresh`).
+- **Non-`bash` pure derivations allowed**: Pure devShell derivations using
+  `/bin/sh` without `stdenv` succeed natively instead of failing with
+  `'nix develop' only works on derivations that use 'bash' as their builder`.
+- **Clean `PATH` and unprivileged local materialization**: Sentinel
+  `/path-not-set` entries are stripped from emitted `PATH` scripts and unchanged
+  `PATH` / `XDG_DATA_DIRS` values are not duplicated on repeated sourcing. When
+  inputs are materialized, substituted, or locally built outside a read-only
+  `/nix/store`, they live under `$XDG_CACHE_HOME/nix-rs/local-store` (or
+  `--store local?root=DIR`) and are remapped in the emitted environment.
+- **Numbered `--profile` symlinks**: `--profile PATH` writes a Nix-compatible
+  numbered symlink generation pointing to a cached JSON profile artifact in
+  `$XDG_CACHE_HOME/nix-rs/profiles/` rather than registering a daemon GC root.
+
+Use `nix-rs` with registry installables or invoke bootstrap `nix` directly if
+you require daemon-registered `-env` outputs or `nix-daemon` GC roots. See
+[COMPAT_MATRIX.md](COMPAT_MATRIX.md#development-shells-print-dev-env--develop)
+and [ADR 0018](ADRs/0018-native-dev-env-and-develop.md).
+
 ### Explicit flake installables and read-only flake commands
 
 Previously all flake installables went to bootstrap Nix. The native evaluator

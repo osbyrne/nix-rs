@@ -635,12 +635,40 @@ pub fn evaluate_with_options(
     evaluate_with_config(program, &EvalConfig::from(options))
 }
 
+/// Store artifacts synthesized in memory during evaluation (derivations,
+/// copied local paths, and `builtins.toFile` files) without requiring write
+/// access to `/nix/store`.
+#[derive(Clone, Debug, Default)]
+pub struct EvalArtifacts {
+    pub derivations: BTreeMap<nix_rs_core::StorePath, nix_rs_core::derivation::Derivation>,
+    pub copied_paths: BTreeMap<nix_rs_core::StorePath, PathBuf>,
+    pub text_files: BTreeMap<nix_rs_core::StorePath, Vec<u8>>,
+}
+
+/// Rendered evaluation result paired with the in-memory store artifacts
+/// produced while computing it.
+#[derive(Clone, Debug)]
+pub struct EvalOutput {
+    pub rendered: String,
+    pub artifacts: EvalArtifacts,
+}
+
 /// Parse, compile, and evaluate a `.nix` file (or directory containing
 /// `default.nix`) with explicit [EvalConfig].
 pub fn evaluate_file(
     path: &Path,
     config: &EvalConfig,
 ) -> std::result::Result<String, String> {
+    evaluate_file_with_artifacts(path, config).map(|out| out.rendered)
+}
+
+/// Parse, compile, and evaluate a `.nix` file (or directory containing
+/// `default.nix`), returning both the rendered value and synthesized store
+/// artifacts.
+pub fn evaluate_file_with_artifacts(
+    path: &Path,
+    config: &EvalConfig,
+) -> std::result::Result<EvalOutput, String> {
     let mut target = path.to_path_buf();
     if target.is_dir() {
         target = target.join("default.nix");
@@ -660,7 +688,7 @@ pub fn evaluate_file(
     );
     file_cfg.source_name = Some(canon.to_string_lossy().into_owned());
     file_cfg.is_file = true;
-    evaluate_with_config(&program, &file_cfg)
+    evaluate_with_config_and_artifacts(&program, &file_cfg)
 }
 
 /// Execute a program produced by [crate::compile] with full [EvalConfig].
@@ -668,20 +696,29 @@ pub fn evaluate_with_config(
     program: &Program,
     config: &EvalConfig,
 ) -> std::result::Result<String, String> {
-    run_program(program, config, None)
+    run_program_with_artifacts(program, config, None).map(|out| out.rendered)
 }
 
-fn run_program(
+/// Execute a program produced by [crate::compile] with full [EvalConfig],
+/// returning both the rendered output and synthesized store artifacts.
+pub fn evaluate_with_config_and_artifacts(
+    program: &Program,
+    config: &EvalConfig,
+) -> std::result::Result<EvalOutput, String> {
+    run_program_with_artifacts(program, config, None)
+}
+
+fn run_program_with_artifacts(
     program: &Program,
     config: &EvalConfig,
     flakes: Option<flake::Sources>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<EvalOutput, String> {
     let num_workers = resolve_threads(config.threads);
     // Keep SharedState heap-allocated so evaluate() stays safe on small thread stacks (e.g. 256 KiB).
     let mut shared = Box::new(SharedState::new(program, config, num_workers));
     shared.flakes = flakes;
 
-    std::thread::scope(|scope| {
+    let rendered = std::thread::scope(|scope| {
         let _shutdown = PoolShutdownGuard(&shared.pool);
         let mut vm = WorkerVm::new_main(&shared, scope, config.output);
         if let Some(sources) = &shared.flakes {
@@ -718,6 +755,24 @@ fn run_program(
                 .to_string());
         }
         Ok(vm.renders.pop().unwrap().text)
+    })?;
+
+    let derivations = std::mem::take(&mut *shared.heap.derivations.write().unwrap());
+    let mut copied_paths = std::mem::take(&mut *shared.heap.copied_paths.write().unwrap());
+    if let Some(sources) = &shared.flakes {
+        for (sp, root) in sources.mounted_store_paths() {
+            copied_paths.entry(sp).or_insert(root);
+        }
+    }
+    let text_files = std::mem::take(&mut *shared.heap.text_files.write().unwrap());
+
+    Ok(EvalOutput {
+        rendered,
+        artifacts: EvalArtifacts {
+            derivations,
+            copied_paths,
+            text_files,
+        },
     })
 }
 
@@ -1480,6 +1535,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             SearchPath(sym) => {
                 let name = self.module(prog_id).program().string(sym).to_owned();
+                if let Some(corepkg) = search_path::resolve_corepkg(&name) {
+                    self.push_path(corepkg);
+                    self.work.push(Task::Run(frame));
+                    return Ok(());
+                }
                 if !self.shared.impure && self.shared.nix_path.is_empty() {
                     return Err(format!(
                         "cannot look up '<{name}>' in pure evaluation mode (use '--impure' to override)"

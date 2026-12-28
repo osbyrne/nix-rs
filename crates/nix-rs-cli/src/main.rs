@@ -2,6 +2,7 @@
 
 mod build;
 mod derivation;
+mod dev;
 mod eval;
 mod flake;
 mod metadata;
@@ -90,9 +91,27 @@ fn global_arity(arg: &str) -> Option<usize> {
         | "--eval-store"
         | "--log-format"
         | "-I"
-        | "--include" => Some(1),
-        "--offline" | "--refresh" | "--quiet" | "--verbose" | "-v" | "--debug" | "-L"
-        | "--print-build-logs" => Some(0),
+        | "--include"
+        | "--tarball-ttl"
+        | "--substituters"
+        | "--extra-substituters"
+        | "--trusted-public-keys"
+        | "--extra-trusted-public-keys" => Some(1),
+        "--offline"
+        | "--refresh"
+        | "--quiet"
+        | "--verbose"
+        | "-v"
+        | "--debug"
+        | "-L"
+        | "--print-build-logs"
+        | "--no-warn-dirty"
+        | "--warn-dirty"
+        | "--show-trace"
+        | "--accept-flake-config"
+        | "--no-accept-flake-config"
+        | "--no-eval-cache"
+        | "--eval-cache" => Some(0),
         _ => None,
     }
 }
@@ -124,8 +143,8 @@ fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
         "derivation" => Some(Subsystem::Derivation),
         "flake" => Some(Subsystem::Fetcher),
         "path-info" | "store" | "copy" => Some(Subsystem::Store),
-        "eval" | "search" => Some(Subsystem::Eval),
-        "build" | "develop" | "shell" | "run" => Some(Subsystem::Build),
+        "eval" | "search" | "print-dev-env" | "develop" => Some(Subsystem::Eval),
+        "build" | "shell" | "run" => Some(Subsystem::Build),
         _ => None,
     }
 }
@@ -314,6 +333,11 @@ fn main() -> ExitCode {
     };
     let subcommand = first_subcommand(&args).unwrap_or("none");
     let result = match (native, mode) {
+        (Some(native::Command::Develop), DispatchMode::Native | DispatchMode::ShadowVerify) => {
+            // Interactive/scripted `develop` inherits stdio directly and returns
+            // the child process's exact exit code without holding stdout's lock.
+            dev::run_develop(&args)
+        }
         (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             let result = if mode == DispatchMode::Native {
@@ -372,6 +396,14 @@ mod tests {
         assert_eq!(
             classify_subcommand(&["path-info".into(), "/nix/store/foo".into()]),
             Some(Subsystem::Store)
+        );
+        assert_eq!(
+            classify_subcommand(&["--no-warn-dirty".into(), "print-dev-env".into(), ".".into()]),
+            Some(Subsystem::Eval)
+        );
+        assert_eq!(
+            classify_subcommand(&["develop".into(), ".".into(), "-c".into(), "true".into()]),
+            Some(Subsystem::Eval)
         );
     }
 

@@ -90,7 +90,17 @@ impl WorkerVm<'_, '_> {
             Value::String(_) => self.stack.push(value),
             Value::Path(id) => {
                 if mode.copy_to_store {
-                    let ns = path_to_store_string(&self.resolve_source_path(self.path_entry(id))?)?;
+                    let resolved = self.resolve_source_path(self.path_entry(id))?;
+                    let ns = path_to_store_string(&resolved)?;
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                        self.shared
+                            .heap
+                            .copied_paths
+                            .write()
+                            .unwrap()
+                            .entry(sp.clone())
+                            .or_insert(resolved);
+                    }
                     self.push_nix_string(ns);
                 } else {
                     let text = self.logical_path(self.path_entry(id))?.to_string_lossy().into_owned();

@@ -25,10 +25,11 @@ pub use compiler::compile;
 pub use diagnostic::{Span, SyntaxError};
 pub use literal::Fragment;
 pub use parser::parse;
-pub use vm::flake::evaluate_flake;
+pub use vm::flake::{evaluate_flake, evaluate_flake_with_artifacts};
 pub use vm::{
-    evaluate, evaluate_file, evaluate_with_config, evaluate_with_options, host_system,
-    parse_nix_path, EvalConfig, EvalOptions, Output, SearchPathEntry,
+    evaluate, evaluate_file, evaluate_file_with_artifacts, evaluate_with_config,
+    evaluate_with_config_and_artifacts, evaluate_with_options, host_system, parse_nix_path,
+    EvalArtifacts, EvalConfig, EvalOptions, EvalOutput, Output, SearchPathEntry,
 };
 
 pub const STATUS: &str = "native";

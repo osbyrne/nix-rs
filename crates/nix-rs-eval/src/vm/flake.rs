@@ -23,6 +23,19 @@ pub fn evaluate_flake(
     request: Json,
     projection: &str,
 ) -> std::result::Result<String, String> {
+    evaluate_flake_with_artifacts(root, config, offline, request, projection).map(|o| o.rendered)
+}
+
+/// Apply a Nix function `request: outputs: ...` to a flake's outputs and
+/// return both the rendered output and any synthesized store artifacts
+/// (derivations, copied paths, `builtins.toFile` files).
+pub fn evaluate_flake_with_artifacts(
+    root: Source,
+    config: &EvalConfig,
+    offline: bool,
+    request: Json,
+    projection: &str,
+) -> std::result::Result<EvalOutput, String> {
     let source = format!(
         "let project = ({projection}); in fetch: request: project request (({}) fetch request)",
         include_str!("flake.nix")
@@ -34,11 +47,31 @@ pub fn evaluate_flake(
         trees: RwLock::new(vec![Arc::new(root)]),
         mounts: RwLock::default(),
     };
-    run_program(&crate::compile(&ast), config, Some(sources))
+    run_program_with_artifacts(&crate::compile(&ast), config, Some(sources))
 }
 
 impl Sources {
+    pub(super) fn mounted_store_paths(&self) -> Vec<(StorePath, PathBuf)> {
+        self.mounts
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|(store, root)| {
+                StorePath::parse(store.to_str()?)
+                    .ok()
+                    .map(|sp| (sp, root.clone()))
+            })
+            .collect()
+    }
+
     fn mount(&self, tree: &Source) -> Result<StorePath> {
+        if let Some(store) = tree.root.to_str().and_then(|s| StorePath::parse(s).ok()) {
+            self.mounts
+                .write()
+                .unwrap()
+                .insert(store.as_str().into(), tree.root.clone());
+            return Ok(store);
+        }
         let hash = tree.hash().map_err(|e| e.to_string())?;
         let store = store_path(&hash).map_err(|e| e.to_string())?;
         self.mounts
@@ -159,6 +192,9 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn resolve_source_path(&self, path: &Path) -> Result<PathBuf> {
+        if search_path::corepkg_source(path).is_some() {
+            return Ok(path.to_owned());
+        }
         let Some(sources) = &self.shared.flakes else {
             return Ok(path.to_owned());
         };
@@ -178,6 +214,9 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn read_source(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if let Some(src) = search_path::corepkg_source(path) {
+            return Ok(src.as_bytes().to_vec());
+        }
         if let Some(sources) = &self.shared.flakes {
             let trees = sources.trees.read().unwrap();
             for tree in trees.iter() {
@@ -242,5 +281,79 @@ mod tests {
         }}).to_string()).unwrap();
         evaluate();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn evaluate_flake_with_artifacts_collects_derivations_paths_and_to_file() {
+        let root = std::env::temp_dir().join(format!(
+            "nix-rs-flake-artifacts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("stdenv")).unwrap();
+        fs::write(root.join("stdenv/setup"), "export SETUP_OK=1\n").unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+              outputs = { self }: {
+                devShells.x86_64-linux.default = derivation {
+                  name = "artifact-shell";
+                  system = "x86_64-linux";
+                  builder = "/bin/bash";
+                  stdenv = ./stdenv;
+                  note = builtins.toFile "note.txt" "hello artifact";
+                };
+              };
+            }"#,
+        )
+        .unwrap();
+        let source = Source::local(root.clone(), String::new(), false, json!({})).unwrap();
+        let out = evaluate_flake_with_artifacts(
+            source,
+            &EvalConfig::default().with_output(Output::Raw),
+            true,
+            json!({"readLock": false, "noUpdate": false}),
+            "request: outputs: outputs.devShells.x86_64-linux.default.drvPath",
+        )
+        .unwrap();
+        let drv_path = StorePath::parse(&out.rendered).unwrap();
+        let drv = out
+            .artifacts
+            .derivations
+            .get(&drv_path)
+            .expect("devShell derivation should be captured");
+        assert_eq!(drv.env.get(b"name".as_slice()), Some(&b"artifact-shell".to_vec()));
+        let stdenv_sp = StorePath::parse(
+            std::str::from_utf8(drv.env.get(b"stdenv".as_slice()).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.artifacts.copied_paths.get(&stdenv_sp),
+            Some(&root.join("stdenv"))
+        );
+        let note_sp = StorePath::parse(
+            std::str::from_utf8(drv.env.get(b"note".as_slice()).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.artifacts.text_files.get(&note_sp).map(Vec::as_slice),
+            Some(b"hello artifact".as_slice())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corepkg_fetchurl_resolves_in_pure_mode() {
+        let ast = crate::parse(
+            r#"(import <nix/fetchurl.nix> {
+                url = "https://example.com/file.txt";
+                sha256 = "0000000000000000000000000000000000000000000000000000";
+            }).builder"#,
+        )
+        .unwrap();
+        let prog = crate::compile(&ast);
+        let out = evaluate_with_config(&prog, &EvalConfig::default().with_output(Output::Raw))
+            .unwrap();
+        assert_eq!(out, "builtin:fetchurl");
     }
 }

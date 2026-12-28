@@ -1,6 +1,7 @@
 mod derivation;
 mod metadata;
 mod native;
+mod path_info;
 mod shadow;
 
 use std::collections::HashMap;
@@ -27,7 +28,10 @@ impl RouterConfig {
         let mut modes = HashMap::new();
         for sub in Subsystem::ALL {
             let default = match sub {
-                Subsystem::Hash | Subsystem::Nar | Subsystem::Derivation => DispatchMode::Native,
+                Subsystem::Hash
+                | Subsystem::Nar
+                | Subsystem::Derivation
+                | Subsystem::Store => DispatchMode::Native,
                 _ => DispatchMode::Passthrough,
             };
             modes.insert(sub, default);

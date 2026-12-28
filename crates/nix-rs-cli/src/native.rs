@@ -14,6 +14,7 @@ pub enum Command {
     Pack,
     DerivationShow,
     FlakeMetadata,
+    PathInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,9 @@ enum Format {
 impl Command {
     pub fn identify(args: &[OsString]) -> Option<Self> {
         let group = super::command_index(args)?;
+        if args[group].to_str()? == "path-info" {
+            return Some(Self::PathInfo);
+        }
         let tail = &args[group + 1..];
         let op = super::command_index(tail)?;
         match (args[group].to_str()?, tail[op].to_str()?) {
@@ -50,6 +54,9 @@ impl Command {
     ) -> Result<(), String> {
         if self == Self::FlakeMetadata {
             return super::metadata::run(args, out, terminal);
+        }
+        if self == Self::PathInfo {
+            return super::path_info::run(args, out, terminal, shadow_stdin);
         }
         let show = self == Self::DerivationShow;
         let hash = matches!(self, Self::HashFile | Self::HashPath);
@@ -88,7 +95,7 @@ impl Command {
             match flag {
                 "--help" => {
                     let usage = match self {
-                        Self::FlakeMetadata => unreachable!(),
+                        Self::FlakeMetadata | Self::PathInfo => unreachable!(),
                         Self::HashFile => "hash file [--type sha256|sha512] [--sri|--base16|--base32|--base64] paths...",
                         Self::HashPath => "hash path [--algo sha256|sha512] [--mode nar|flat] [--format sri|base16|nix32|base64] paths...",
                         Self::DerivationShow => "derivation show [-r|--recursive] [--pretty|--no-pretty] [--stdin] paths...",

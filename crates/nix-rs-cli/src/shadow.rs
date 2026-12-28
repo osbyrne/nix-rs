@@ -44,7 +44,10 @@ pub fn verify(
     let mut child = Command::new(nix)
         .args(args)
         // The native reader relays --stdin installables to the reference.
-        .stdin(if command == native::Command::DerivationShow {
+        .stdin(if matches!(
+            command,
+            native::Command::DerivationShow | native::Command::PathInfo
+        ) {
             Stdio::piped()
         } else {
             Stdio::inherit()

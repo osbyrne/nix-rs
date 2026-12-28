@@ -8,4 +8,5 @@ description = "High-throughput Nix store DB, pipelined substituter, and chunked 
 [dependencies]
 base64 = "0.22"
 nix-rs-core = { workspace = true }
+ring = "0.17"
 rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }

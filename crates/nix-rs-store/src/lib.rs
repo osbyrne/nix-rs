@@ -2,9 +2,11 @@
 //! metadata types, closure traversal, and topological sorting.
 
 pub mod db;
+pub mod narinfo;
 pub mod path_info;
 
 pub use db::{LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR};
+pub use narinfo::{NarInfo, TrustedKey, NIXOS_CACHE_KEY};
 pub use path_info::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, ContentAddress, StoreHash,
     ValidPathInfo,

@@ -1,14 +1,18 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod copy;
 mod derivation;
 mod dev;
 mod eval;
 mod flake;
+mod gc;
 mod metadata;
 mod native;
 mod path_info;
+mod run;
 mod shadow;
+mod shell;
 
 use std::collections::HashMap;
 use std::env;
@@ -246,9 +250,77 @@ fn handle_internal(args: &[OsString], cfg: &RouterConfig) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "serve" => handle_internal_serve(&args[1..]),
         other => {
-            eprintln!("nix-rs internal: unknown subcommand '{other}' (expected: status, version)");
+            eprintln!(
+                "nix-rs internal: unknown subcommand '{other}' (expected: status, version, serve)"
+            );
             ExitCode::from(2)
+        }
+    }
+}
+
+fn handle_internal_serve(args: &[OsString]) -> ExitCode {
+    let mut store_spec: Option<String> = None;
+    let mut allow_write = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            eprintln!("nix-rs internal serve: invalid UTF-8 argument");
+            return ExitCode::from(2);
+        };
+        match s {
+            "--write" => allow_write = true,
+            "--store" => {
+                i += 1;
+                let Some(val) = args.get(i).and_then(|v| v.to_str()) else {
+                    eprintln!("nix-rs internal serve: missing value for --store");
+                    return ExitCode::from(2);
+                };
+                store_spec = Some(val.to_owned());
+            }
+            "--serve" => {}
+            other => {
+                eprintln!("nix-rs internal serve: unknown flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let default_store_dir = env::var("NIX_STORE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| nix_rs_core::DEFAULT_STORE_DIR.to_owned());
+
+    let (root, store_dir) = match store_spec.as_deref() {
+        None | Some("" | "auto" | "local") => (None, default_store_dir),
+        Some(spec) => match nix_rs_store::StoreEndpoint::parse(spec, &default_store_dir) {
+            Ok(nix_rs_store::StoreEndpoint::Local { root, store_dir }) => (root, store_dir),
+            Ok(_) => {
+                eprintln!("nix-rs internal serve: --store must be a local store");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("nix-rs internal serve: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+
+    let mut reader = io::BufReader::new(io::stdin().lock());
+    let mut writer = io::BufWriter::new(io::stdout().lock());
+    match nix_rs_store::serve_local_store(
+        root.as_deref(),
+        &store_dir,
+        allow_write,
+        &mut reader,
+        &mut writer,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nix-rs internal serve error: {e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -337,6 +409,12 @@ fn main() -> ExitCode {
             // Interactive/scripted `develop` inherits stdio directly and returns
             // the child process's exact exit code without holding stdout's lock.
             dev::run_develop(&args)
+        }
+        (Some(native::Command::Shell), DispatchMode::Native | DispatchMode::ShadowVerify) => {
+            shell::run_shell(&args)
+        }
+        (Some(native::Command::Run), DispatchMode::Native | DispatchMode::ShadowVerify) => {
+            run::run_app(&args)
         }
         (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());

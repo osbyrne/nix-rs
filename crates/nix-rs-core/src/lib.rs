@@ -59,9 +59,9 @@ impl Subsystem {
             "nar" => Some(Subsystem::Nar),
             "derivation" | "drv" => Some(Subsystem::Derivation),
             "fetcher" | "flake" => Some(Subsystem::Fetcher),
-            "store" | "path-info" | "copy" => Some(Subsystem::Store),
+            "store" | "path-info" | "copy" | "gc" => Some(Subsystem::Store),
             "eval" => Some(Subsystem::Eval),
-            "build" => Some(Subsystem::Build),
+            "build" | "shell" | "run" => Some(Subsystem::Build),
             _ => None,
         }
     }

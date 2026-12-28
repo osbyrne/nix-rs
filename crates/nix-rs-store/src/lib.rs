@@ -1,13 +1,19 @@
 //! Local Nix store SQLite reader (WAL-friendly, read-only), store path
-//! metadata types, closure traversal, and topological sorting.
+//! metadata types, closure traversal, and signed binary cache queries.
 
 pub mod db;
+pub mod narinfo;
 pub mod path_info;
+pub mod substituter;
 
-pub use db::{LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR};
+pub use db::{
+    LocalStoreReader, RetryPolicy, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR,
+};
+pub use narinfo::{NarInfo, TrustedKey, NIXOS_CACHE_KEY};
 pub use path_info::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, ContentAddress, StoreHash,
     ValidPathInfo,
 };
+pub use substituter::{LookupResult, NarInfoClient, NarInfoConfig, NarInfoHit};
 
 pub const STATUS: &str = "native-reader";

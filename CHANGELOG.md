@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Async HTTP/2 binary cache lookups in `nix-rs-store` with Ed25519 verification, streaming closure traversal, ordered substituter fallback, configurable timeouts and a bounded in-memory cache for hits and misses.
 - Lock-contention-free, read-only WAL-friendly SQLite store database reader (`LocalStoreReader`) in `nix-rs-store` with `busy_timeout`, exponential backoff retry on `SQLITE_BUSY`/`SQLITE_LOCKED`, recursive closure queries, topological sorting, and closure-size computation.
 - Native `nix-rs path-info` supporting `--json`, `--json-format 1|2|3`, `--pretty`/`--no-pretty`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--all`, `--stdin`, symlink resolution, and local `--store` roots.
 - Version 7 flake lock validation, resolved input graphs and duplicate nixpkgs hints in `nix-rs-fetcher`.

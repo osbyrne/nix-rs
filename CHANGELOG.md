@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Verified, streaming zstd and xz NAR imports in `nix-rs-store` with concurrent file writes, optional hardlinks or reflinks, and atomic publication. See [ADR 0009](docs/ADRs/0009-streaming-nar-import.md).
 - Async HTTP/2 binary cache lookups in `nix-rs-store` with Ed25519 verification, streaming closure traversal, ordered substituter fallback, configurable timeouts and a bounded in-memory cache for hits and misses.
 - Lock-contention-free, read-only WAL-friendly SQLite store database reader (`LocalStoreReader`) in `nix-rs-store` with `busy_timeout`, exponential backoff retry on `SQLITE_BUSY`/`SQLITE_LOCKED`, recursive closure queries, topological sorting, and closure-size computation.
 - Native `nix-rs path-info` supporting `--json`, `--json-format 1|2|3`, `--pretty`/`--no-pretty`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--all`, `--stdin`, symlink resolution, and local `--store` roots.

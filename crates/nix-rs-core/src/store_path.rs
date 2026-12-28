@@ -187,6 +187,12 @@ pub fn make_fixed_output_path(
     )
 }
 
+/// Compute `builtins.placeholder` for a derivation output name.
+pub fn placeholder(output: &str) -> String {
+    let digest = Hash::sha256(format!("nix-output:{output}").as_bytes());
+    format!("/{}", digest.to_base32())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +378,18 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "/custom/store/5zwxd8hcc9pyz8rz26n6z6phifwp25kp-example"
+        );
+    }
+
+    #[test]
+    fn upstream_placeholders() {
+        assert_eq!(
+            placeholder("out"),
+            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
+        );
+        assert_eq!(
+            placeholder("dev"),
+            "/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz"
         );
     }
 }

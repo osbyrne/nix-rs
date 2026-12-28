@@ -10,7 +10,6 @@ name = "nix-rs"
 path = "src/main.rs"
 
 [dependencies]
-libc = "0.2"
 serde_json = "1"
 rnix = "0.12"
 nix-rs-core = { workspace = true }
@@ -18,3 +17,6 @@ nix-rs-fetcher = { workspace = true }
 nix-rs-store = { workspace = true }
 nix-rs-eval = { workspace = true }
 nix-rs-build = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -8,3 +8,6 @@ description = "Core Nix primitives: store paths, nixbase32, NAR codec, and .drv 
 [dependencies]
 base64 = "0.22"
 sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

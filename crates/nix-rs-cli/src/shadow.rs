@@ -87,27 +87,10 @@ pub fn verify(
 // The verifier is the only parent of a single bootstrap child. Their wall
 // times overlap, so compare CPU time and peak resident memory after wait().
 pub fn resource_fields() -> Option<String> {
-    fn usage(who: libc::c_int) -> Option<(i64, i64)> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-        // SAFETY: getrusage writes to a valid rusage, read only on success.
-        let usage = unsafe {
-            if libc::getrusage(who, usage.as_mut_ptr()) != 0 {
-                return None;
-            }
-            usage.assume_init()
-        };
-        let micros = |t: libc::timeval| (t.tv_sec as i64) * 1_000_000 + t.tv_usec as i64;
-        let cpu = micros(usage.ru_utime) + micros(usage.ru_stime);
-        let rss = usage.ru_maxrss as i64;
-        #[cfg(target_os = "macos")]
-        let rss = rss / 1024;
-        Some((cpu, rss))
-    }
-    let (native_cpu, native_rss) = usage(libc::RUSAGE_SELF)?;
-    let (bootstrap_cpu, bootstrap_rss) = usage(libc::RUSAGE_CHILDREN)?;
+    let (native, bootstrap) = nix_rs_build::rusage::self_and_children_usage()?;
     Some(format!(
         ",\"cpu_delta_us\":{},\"peak_rss_delta_kib\":{}",
-        native_cpu - bootstrap_cpu,
-        native_rss - bootstrap_rss
+        native.cpu_us - bootstrap.cpu_us,
+        native.peak_rss_kib - bootstrap.peak_rss_kib
     ))
 }

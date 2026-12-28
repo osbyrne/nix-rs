@@ -4,6 +4,8 @@
 //! repository, and [`SourceFilter::Git`] for a local Git flake. As with the core
 //! encoder, keep the input stable between discovery and the last file read.
 
+#![forbid(unsafe_code)]
+
 mod git;
 mod lazy_tree;
 pub mod lock;

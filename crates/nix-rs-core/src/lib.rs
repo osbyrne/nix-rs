@@ -1,5 +1,7 @@
 //! Core Nix data types and codecs (store paths, nixbase32, NAR, `.drv` ATerm).
 
+#![forbid(unsafe_code)]
+
 pub mod derivation;
 pub mod hash;
 mod legacy_hash;

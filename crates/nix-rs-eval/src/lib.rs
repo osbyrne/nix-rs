@@ -1,3 +1,8 @@
-//! Phase 3 target: Parallel Rust bytecode VM Nix evaluator without Boehm GC.
+//! Native Nix syntax front end. Evaluation is still routed through passthrough.
+
+mod diagnostic;
+pub mod lexer;
+
+pub use diagnostic::{Span, SyntaxError};
 
 pub const STATUS: &str = "passthrough";

@@ -1,7 +1,7 @@
 //! Asynchronous Nix binary cache queries. Run on a Tokio runtime with
 //! networking and timers enabled. Reuse one client across closures.
 
-use crate::{NarInfo, TrustedKey, NIXOS_CACHE_KEY};
+use crate::{unpack_nar, Deduplication, NarInfo, TrustedKey, NIXOS_CACHE_KEY};
 use futures_util::{
     stream::{self, FuturesUnordered},
     Stream, StreamExt,
@@ -17,8 +17,10 @@ use lru::LruCache;
 use nix_rs_core::StorePath;
 use std::{
     collections::{HashSet, VecDeque},
+    io::{self, Read},
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -215,6 +217,104 @@ impl NarInfoClient {
             .map(|info| Some(Arc::new(info)))
     }
 
+    /// Download a verified NAR from `hit.substituter` and stream it directly
+    /// into `unpack_nar` inside `target_store_dir`, verifying transport and
+    /// signed NAR hashes on the fly without intermediate temp files.
+    pub async fn download_and_unpack(
+        &self,
+        hit: &NarInfoHit,
+        target_store_dir: &Path,
+        dedup: Deduplication,
+    ) -> Result<PathBuf, String> {
+        let dest = target_store_dir.join(hit.info.path.base_name());
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            return Ok(dest);
+        }
+        let url_str = if hit.info.url.starts_with("http://") || hit.info.url.starts_with("https://")
+        {
+            hit.info.url.clone()
+        } else {
+            format!(
+                "{}/{}",
+                hit.substituter.trim_end_matches('/'),
+                hit.info.url.trim_start_matches('/')
+            )
+        };
+        let uri = url_str
+            .parse::<Uri>()
+            .map_err(|e| format!("invalid NAR URL '{url_str}': {e}"))?;
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .expect("client never closes permits");
+        let response = timeout(self.config.request_timeout, self.http.get(uri))
+            .await
+            .map_err(|_| format!("timed out fetching NAR '{url_str}'"))?
+            .map_err(|e| format!("fetching NAR '{url_str}': {e}"))?;
+        if response.status() != StatusCode::OK {
+            return Err(format!(
+                "fetching NAR '{url_str}': HTTP {}",
+                response.status()
+            ));
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<Result<Bytes, String>>(8);
+        let info = Arc::clone(&hit.info);
+        let store_dir = target_store_dir.to_path_buf();
+        let unpack_task = tokio::task::spawn_blocking(move || {
+            let reader = ChannelReader {
+                rx,
+                buf: Bytes::new(),
+                pos: 0,
+            };
+            unpack_nar(reader, &info, &store_dir, dedup)
+        });
+
+        let mut body = response.into_body();
+        let mut send_err: Option<String> = None;
+        loop {
+            match timeout(self.config.request_timeout, body.frame()).await {
+                Err(_) => {
+                    let msg = format!("timed out streaming NAR '{url_str}'");
+                    let _ = tx.send(Err(msg.clone()));
+                    send_err = Some(msg);
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    let msg = format!("reading NAR stream '{url_str}': {e}");
+                    let _ = tx.send(Err(msg.clone()));
+                    send_err = Some(msg);
+                    break;
+                }
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() && tx.send(Ok(data)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        drop(tx);
+
+        let unpack_res = unpack_task
+            .await
+            .map_err(|e| format!("NAR unpack task panicked: {e}"))?;
+        match unpack_res {
+            Ok(path) => Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(dest),
+            Err(e) => {
+                if let Some(msg) = send_err {
+                    Err(msg)
+                } else {
+                    Err(format!("unpacking NAR for '{}': {e}", hit.info.path))
+                }
+            }
+        }
+    }
+
     /// Stream one result per distinct requested path in completion order.
     pub fn lookup_many(
         &self,
@@ -273,3 +373,29 @@ impl NarInfoClient {
 
 #[cfg(test)]
 mod tests;
+
+struct ChannelReader {
+    rx: mpsc::Receiver<Result<Bytes, String>>,
+    buf: Bytes,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(Ok(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(msg)) => return Err(io::Error::other(msg)),
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = &self.buf[self.pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}

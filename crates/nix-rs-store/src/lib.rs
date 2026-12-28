@@ -8,6 +8,7 @@ pub mod cas;
 pub mod db;
 pub mod narinfo;
 pub mod path_info;
+pub mod realize;
 pub mod substituter;
 pub mod unpack;
 
@@ -23,6 +24,10 @@ pub use narinfo::{NarInfo, TrustedKey, NIXOS_CACHE_KEY};
 pub use path_info::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, ContentAddress, StoreHash,
     ValidPathInfo,
+};
+pub use realize::{
+    exists_in_store, narinfo_config_from_nix_conf, parse_nix_conf_substituters, realize_paths,
+    realize_paths_async, RealizeConfig, RealizeReport,
 };
 pub use substituter::{LookupResult, NarInfoClient, NarInfoConfig, NarInfoHit};
 pub use unpack::{unpack_nar, Deduplication};

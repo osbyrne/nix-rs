@@ -42,8 +42,23 @@ jobs:
           restore-keys: |
             ci-${{ runner.os }}-cargo-
 
+      - name: Enable unprivileged user namespaces for Linux sandbox tests
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Ensure Bash 4+ is available on macOS
+        if: runner.os == 'macOS'
+        run: |
+          if ! bash -c '[ "${BASH_VERSINFO[0]:-0}" -ge 4 ]' 2>/dev/null; then
+            brew install bash
+            echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Verify Cargo.lock is in sync
         run: cargo metadata --locked --format-version=1 >/dev/null
 
       - name: Build and test workspace (--locked)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast

@@ -8,3 +8,5 @@
 .DS_Store
 bench/tmp/
 oracle/tmp/
+/web/node_modules
+/web/dist

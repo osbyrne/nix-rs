@@ -35,6 +35,15 @@
             export NIX_RS_BUILD_TOOL="forge"
           '';
         };
+        website = pkgs.mkShell {
+          name = "nix-rs-website";
+          packages = [
+            pkgs.bun
+            pkgs.typescript
+            pkgs.oxlint
+            pkgs.oxfmt
+          ];
+        };
       });
 
       packages = forAllSystems ({ pkgs, ... }: {

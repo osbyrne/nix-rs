@@ -887,12 +887,7 @@ impl ChunkStore {
                 let key = (*file_ref, *executable);
                 let shared_ok = if dedup != Deduplication::None && *size > 0 {
                     if let Some(existing) = seen.get(&key) {
-                        let linked = match dedup {
-                            Deduplication::Hardlink => fs::hard_link(existing, path),
-                            Deduplication::Reflink => reflink_file(existing, path),
-                            Deduplication::None => unreachable!(),
-                        };
-                        if linked.is_ok() {
+                        if dedup.try_share(existing, path).is_ok() {
                             // Still hash the verified bytes into the NAR SHA-256 context.
                             self.stream_file_bytes(*file_ref, *size, nar_sink)?;
                             true
@@ -1392,22 +1387,4 @@ impl<A: Write, B: Write> Write for DualWriter<A, B> {
         self.a.flush()?;
         self.b.flush()
     }
-}
-
-#[cfg(target_os = "linux")]
-fn reflink_file(source: &Path, path: &Path) -> io::Result<()> {
-    let input = File::open(source)?;
-    let output = File::create_new(path)?;
-    if let Err(err) = rustix::fs::ioctl_ficlone(&output, &input) {
-        let _ = fs::remove_file(path);
-        return Err(err.into());
-    }
-    output.set_permissions(input.metadata()?.permissions())
-}
-
-#[cfg(target_os = "macos")]
-fn reflink_file(source: &Path, path: &Path) -> io::Result<()> {
-    let input = File::open(source)?;
-    rustix::fs::fclonefileat(&input, CWD, path, rustix::fs::CloneFlags::empty())
-        .map_err(io::Error::from)
 }

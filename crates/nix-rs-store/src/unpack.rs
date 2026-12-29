@@ -2,6 +2,7 @@
 //! tree until the decoder, NAR parser, hash checks and all disk jobs succeed.
 
 mod files;
+mod share;
 
 use crate::NarInfo;
 use files::{write_files, FileJob};
@@ -24,6 +25,7 @@ const BLOCK: usize = 128 * 1024;
 pub enum Deduplication {
     None,
     Hardlink,
+    /// Copy-on-write via APFS clonefile on macOS or FICLONE on Linux.
     #[default]
     Reflink,
 }
@@ -183,9 +185,12 @@ fn restore(input: &mut dyn Read, root: &Path, dedup: Deduplication) -> io::Resul
     thread::scope(|scope| {
         let (a, rx_a) = sync_channel(8);
         let (b, rx_b) = sync_channel(8);
-        let first = thread::Builder::new().spawn_scoped(scope, move || write_files(rx_a, dedup))?;
-        let second =
-            thread::Builder::new().spawn_scoped(scope, move || write_files(rx_b, dedup))?;
+        // A private clone destination per worker, outside the NAR namespace.
+        let stage = root.parent().expect("restore root is inside a staging directory");
+        let first = thread::Builder::new()
+            .spawn_scoped(scope, move || write_files(rx_a, dedup, &stage.join("share-a")))?;
+        let second = thread::Builder::new()
+            .spawn_scoped(scope, move || write_files(rx_b, dedup, &stage.join("share-b")))?;
         let writers = [a, b];
         let mut path = root.to_path_buf();
         let result = nar::decode(input, |event| {

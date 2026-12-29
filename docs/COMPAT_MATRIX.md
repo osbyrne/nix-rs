@@ -12,7 +12,7 @@
 | `eval .#attr` | Native | Explicit local, path, Git and GitHub references, v7 locks, follows and non-flake inputs. Plain, JSON, raw and `--apply`. |
 | `print-dev-env`, `develop` | Native | Native devShell evaluation, local/substituter/sandbox input realization, content-addressed `dev-env` cache, `direnv`-compatible bash and `--json` output, `--profile` generations, `-c`/`--command`, build phases, and `-i`/`-k`/`-u` env filtering. Registry installables remain Passthrough. |
 | `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
-| `build` (`.drv`, explicit flakes, `-f`, `--expr`) | Passthrough | Opt in with `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or `NIX_RS_SHADOW=build` for end-to-end native evaluation, top-down HTTP/2 binary cache substitution, parallel Linux sandbox builds, and atomic `result` symlinks. Registry installables (e.g. `nixpkgs#hello`) and remote `--store` URLs remain Passthrough. |
+| `build` (`.drv`, explicit flakes, `-f`, `--expr`) | Passthrough | Opt in with `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or `NIX_RS_SHADOW=build` for end-to-end native evaluation, top-down HTTP/2 binary cache substitution, parallel Linux or macOS sandbox builds, and atomic `result` symlinks. Registry installables (e.g. `nixpkgs#hello`) and remote `--store` URLs remain Passthrough. |
 | `shell`, `run` | Passthrough | Opt in with `NIX_RS_NATIVE=build` (or `NIX_RS_NATIVE=shell,run`). Realizes explicit flakes, apps (`apps.<sys>.<name>`), packages (`meta.mainProgram`/`pname`/`name`), `-f`/`--file`, `--expr`, `.drv`, and direct store paths, propagates `propagated-user-env-packages`, handles `-i`/`-k`/`-u`/`-c`/`--`, and preserves child exit codes. Registry installables remain Passthrough. |
 | `copy` | Native | Local stores (`local`, `local?root=DIR`, `/DIR`), `file://` binary caches, HTTP(S) binary caches (`GET` pull + `HEAD`/`PUT` push with Ed25519 signing/verification), and `ssh://`/`ssh-ng://` via Nix `nix-store --serve` wire protocol. Supports `--no-check-sigs`, `--no-recursive`, `--all`, `--stdin`, `-s`, `--derivation`, and explicit flake/file/expr installables. `s3://` and registry installables remain Passthrough. |
 | `store gc` | Native | Local store GC root traversal (`gcroots/` direct & indirect, `profiles/`, `temproots/`), transitive closure marking, reverse-topological deletion with SQLite `Refs` integrity checks, `--dry-run`, `--max SIZE`, `--keep-derivations`, `--keep-outputs`, `--json`, and local `--store` roots. Remote `--store` URIs remain Passthrough. |
@@ -153,7 +153,7 @@ named fragments (or exact top-level attributes for `.#.attr`).
 
 Inputs are realized via a zero-network local `/nix/store` fast path, concurrent
 HTTP/2 `.narinfo` + streaming NAR substitution (`nix-rs-store`), atomic local
-materialization of eval artifacts, and native Linux sandbox builds
+materialization of eval artifacts, and native Linux or macOS sandbox builds
 (`nix-rs-build`) for unbuilt local input derivations. Captured environments are
 cached by `(drvPath, input remaps)` hash under `$XDG_CACHE_HOME/nix-rs/dev-env/`
 (disabled via `--no-eval-cache` or `--refresh`). Registry installables (e.g.
@@ -164,7 +164,7 @@ cached by `(drvPath, input remaps)` hash under `$XDG_CACHE_HOME/nix-rs/dev-env/`
 ## Local derivation builds
 
 Run end-to-end native builds (evaluation -> binary cache substitution ->
-isolated Linux namespace sandbox -> atomic `result` symlink) with zero C++
+platform sandbox -> atomic `result` symlink) with zero C++
 `nix` calls:
 
 ```sh
@@ -186,8 +186,13 @@ Supported targets include default `.`, explicit flake installables (`.#pkg`,
 `-L`/`--print-build-logs`, `--rebuild`, `--no-sandbox`, `--keep-failed`, and
 `--sandbox-path TARGET=SOURCE`.
 
-Binary caches are queried top-down across the derivation DAG before falling back
-to local Linux namespace sandbox builds (`CLONE_NEWUSER`, `CLONE_NEWNS`,
+macOS uses [Seatbelt](ADRs/0021-darwin-seatbelt-and-apfs.md) for native builds.
+Extra paths require identical source and target names. Inputs must be accessible
+at their host paths. Builders receive private working and staged output paths.
+The default NAR and CAS reflink policy uses APFS clonefile when supported.
+
+On Linux, binary caches are queried top-down across the derivation DAG before
+falling back to local namespace sandbox builds (`CLONE_NEWUSER`, `CLONE_NEWNS`,
 `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWUTS`, `CLONE_NEWIPC`). Substituted
 closures and built outputs are verified, canonicalized (`0o444`/`0o555`, mtime
 `1`), published atomically, and registered in the local store's SQLite database

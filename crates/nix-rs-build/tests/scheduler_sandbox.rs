@@ -1,5 +1,5 @@
 use nix_rs_build::{
-    hash_nar_with_size, BuildConfig, BuildError, BuildEvent, BuildScheduler, BuildTarget,
+    hash_nar_with_size, BuildConfig, BuildError, BuildScheduler, BuildTarget,
     LocalBuildStore, SandboxMode,
 };
 use nix_rs_core::{
@@ -7,15 +7,29 @@ use nix_rs_core::{
     make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, Hash, StorePath,
     DEFAULT_STORE_DIR,
 };
+#[cfg(target_os = "linux")]
+use nix_rs_build::BuildEvent;
+#[cfg(target_os = "linux")]
 use nix_rs_store::{LocalStoreReader, StoreConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tempfile::TempDir;
+
+#[cfg(target_os = "macos")]
+const TEST_SYSTEM: &[u8] = b"aarch64-darwin";
+#[cfg(not(target_os = "macos"))]
+const TEST_SYSTEM: &[u8] = b"x86_64-linux";
 
 /// Helper to construct a valid input-addressed pure Nix derivation (with bit-for-bit
 /// Nix-compatible `.drv` path and output store paths) and insert it into `store`.
@@ -32,14 +46,14 @@ fn make_pure_drv(
         outputs: BTreeMap::new(),
         input_drvs: BTreeMap::new(),
         input_srcs: input_srcs.iter().cloned().collect(),
-        platform: b"x86_64-linux".to_vec(),
+        platform: TEST_SYSTEM.to_vec(),
         builder: b"/bin/sh".to_vec(),
         args: vec![b"-e".to_vec(), b"-c".to_vec(), script.as_bytes().to_vec()],
         env: BTreeMap::new(),
     };
     drv.env.insert(b"name".to_vec(), name.as_bytes().to_vec());
     drv.env
-        .insert(b"system".to_vec(), b"x86_64-linux".to_vec());
+        .insert(b"system".to_vec(), TEST_SYSTEM.to_vec());
     drv.env.insert(b"builder".to_vec(), b"/bin/sh".to_vec());
     for (k, v) in extra_env {
         drv.env.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
@@ -121,12 +135,12 @@ fn make_fod_drv(
         )]),
         input_drvs: BTreeMap::new(),
         input_srcs: BTreeSet::new(),
-        platform: b"x86_64-linux".to_vec(),
+        platform: TEST_SYSTEM.to_vec(),
         builder: b"/bin/sh".to_vec(),
         args: vec![b"-e".to_vec(), b"-c".to_vec(), script.as_bytes().to_vec()],
         env: BTreeMap::from([
             (b"name".to_vec(), name.as_bytes().to_vec()),
-            (b"system".to_vec(), b"x86_64-linux".to_vec()),
+            (b"system".to_vec(), TEST_SYSTEM.to_vec()),
             (b"builder".to_vec(), b"/bin/sh".to_vec()),
             (b"out".to_vec(), out_path.as_str().as_bytes().to_vec()),
             (
@@ -159,6 +173,7 @@ fn dir_entry_count(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 /// Locate the NixOS coreutils store path (e.g. `/nix/store/<hash>-coreutils-...`)
 /// so tests can invoke `mkdir`/`chmod`/`ln` cleanly inside pure derivations.
 fn find_host_coreutils_store_path() -> Option<StorePath> {
@@ -960,4 +975,63 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
     );
 
     assert_eq!(dir_entry_count(work_tmp.path()), 0);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn seatbelt_restricts_host_access_and_publishes_verified_outputs() {
+    let host = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(host.path()).unwrap());
+    let input = make_text_path(DEFAULT_STORE_DIR, "input", b"allowed\n", &[]).unwrap();
+    let input_file = store.local_physical_path(&input);
+    fs::write(&input_file, "allowed\n").unwrap();
+    let secret = input_file.with_file_name("undeclared");
+    fs::write(&secret, "private\n").unwrap();
+
+    // All checks use shell builtins. The input is writable to the host user,
+    // so only the sandbox can prevent the attempted append.
+    let script = r#"
+        read value < "$input"
+        test "$value" = allowed
+        if read hidden < "$secret"; then exit 10; fi
+        if (printf bad >> "$input"); then exit 11; fi
+        if (printf bad > "$secret"); then exit 12; fi
+        printf '%s\n' "$value" > "$TMPDIR/data"
+        read result < "$TMPDIR/data"
+        printf '%s' "$result" > "$out"
+        printf 'seatbelt-ok\n'
+    "#;
+    let (drv, _, outputs) = make_pure_drv(
+        &store,
+        "seatbelt",
+        &["out"],
+        &[],
+        &[input],
+        script,
+        &[("input", input_file.to_str().unwrap()), ("secret", secret.to_str().unwrap())],
+    );
+    let (fixed, fixed_out) = make_fod_drv(
+        &store,
+        "seatbelt-fixed",
+        FileIngestionMethod::Flat,
+        Hash::sha256(b"fixed"),
+        r#"printf fixed > "$out""#,
+    );
+    let mut config = BuildConfig::default();
+    assert_eq!(config.sandbox.mode, SandboxMode::DarwinSeatbelt);
+    config.sandbox.work_dir = Some(work.path().to_owned());
+    config.sandbox.allow_network_for_fixed_output = true;
+    let report = BuildScheduler::new(Arc::clone(&store), config)
+        .build(&[BuildTarget::all_outputs(drv.clone()), BuildTarget::all_outputs(fixed)])
+        .unwrap();
+    assert!(report.built[&drv].log.contains("seatbelt-ok"));
+    let out = store.local_physical_path(&outputs["out"]);
+    assert_eq!(fs::read(&out).unwrap(), b"allowed");
+    assert_eq!(out.metadata().unwrap().mode() & 0o777, 0o444);
+    assert_eq!(hash_nar_with_size(&out).unwrap().0, report.built[&drv].outputs["out"].nar_hash);
+    assert_eq!(fs::read(store.local_physical_path(&fixed_out)).unwrap(), b"fixed");
+    assert_eq!(fs::read(input_file).unwrap(), b"allowed\n");
+    assert_eq!(fs::read(secret).unwrap(), b"private\n");
+    assert_eq!(dir_entry_count(work.path()), 0);
 }

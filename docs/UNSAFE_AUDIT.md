@@ -18,10 +18,10 @@ Every `unsafe` occurrence in this repository must:
 | `nix-rs-core` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `0 -> 0` | `0 -> 0` | 100% safe Rust across library and tests. |
 | `nix-rs-fetcher` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `0 -> 0` | `3 -> 0` | Replaced Linux `libc::inotify_*` / `from_raw_fd` in `lazy_tree/tests.rs` with safe `rustix::fs::inotify`. |
 | `nix-rs-cli` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `1 -> 0` | `0 -> 0` | Dropped `libc` dependency; shadow telemetry calls audited `nix_rs_build::rusage::self_and_children_usage()`. |
-| `nix-rs-store` | `#![forbid(unsafe_code)]` in `src/lib.rs` | `2 -> 0` | `1 -> 1` (non-Linux only) | Replaced macOS `libc::clonefile` in `cas/store.rs` and `unpack/files.rs` with safe `rustix::fs::fclonefileat`; replaced Linux `getrusage` in `tests/unpack/benchmark.rs` with safe `/proc/self/status` `VmHWM` parsing. |
+| `nix-rs-store` | `#![forbid(unsafe_code)]` in `src/lib.rs` | `2 -> 0` | `1 -> 1` (non-Linux only) | Replaced macOS `libc::clonefile` with safe `rustix::fs::fclonefileat` shared in `unpack/share.rs`; replaced Linux `getrusage` in `tests/unpack/benchmark.rs` with safe `/proc/self/status` `VmHWM` parsing. |
 | `nix-rs-eval` | `#[forbid(unsafe_code)]` on all 18 pure modules (`ast`, `bytecode`, `compiler`, `diagnostic`, `lexer`, `literal`, `parser`, `validate`, `vm::{call,context,derivation,ops,output,pool,tests}`, and root test modules) | `27 -> 25` | `0 -> 0` | Eliminated `unsafe` in `vm/call.rs` and `vm/derivation.rs` via safe `ShardedArena::{push_cyclic, push_n_cyclic}`. Remaining `unsafe` is strictly isolated to lock-free VM heap primitives (`vm/heap.rs`) and stack-private set construction (`vm/mod.rs`). |
-| `nix-rs-build` | `#[forbid(unsafe_code)]` on `dag`, `error`, `scheduler`, `store`, `verify` | `20 -> 8` | `0 -> 0` | Eliminated 13 `unsafe` sites (`verify.rs` `renameat2`/`utimensat`, `sandbox.rs` `kill`, and all parent-side `sandbox_linux.rs` syscalls) via safe `rustix` wrappers; added 1 audited `rusage.rs` wrapper. |
-| **Workspace Total** | **4/6 crate libraries `#![forbid(unsafe_code)]`** | **`50 -> 33`** | **`4 -> 1`** | **20 `unsafe` sites eliminated (54 -> 34 total).** |
+| `nix-rs-build` | `#[forbid(unsafe_code)]` on `dag`, `error`, `scheduler`, `store`, `verify`, `sandbox_macos` and non-Linux `sandbox` | `20 -> 7` | `0 -> 0` | Eliminated 14 `unsafe` sites (`verify.rs` `renameat2`/`utimensat`, `sandbox.rs` `kill` and `pre_exec`, and all parent-side `sandbox_linux.rs` syscalls) via safe standard library and `rustix` wrappers. Added 1 audited `rusage.rs` wrapper. |
+| **Workspace Total** | **4/6 crate libraries `#![forbid(unsafe_code)]`** | **`50 -> 32`** | **`4 -> 1`** | **21 `unsafe` sites eliminated (54 -> 33 total).** |
 
 ---
 
@@ -31,12 +31,13 @@ Every `unsafe` occurrence in this repository must:
 | --- | --- | --- |
 | `crates/nix-rs-fetcher/src/lazy_tree/tests.rs` | `libc::inotify_init1`, `File::from_raw_fd`, `libc::inotify_add_watch` (3 sites) | `rustix::fs::inotify::{init, add_watch}` + `fs::File::from(OwnedFd)` |
 | `crates/nix-rs-cli/src/shadow.rs` | `libc::getrusage` (1 site) | Delegated to audited `nix_rs_build::rusage::self_and_children_usage()`; removed `libc` from `nix-rs-cli` |
-| `crates/nix-rs-store/src/cas/store.rs` | macOS `libc::clonefile` (1 site) | `rustix::fs::fclonefileat(&input, CWD, path, CloneFlags::empty())` |
-| `crates/nix-rs-store/src/unpack/files.rs` | macOS `libc::clonefile` (1 site) | `rustix::fs::fclonefileat(&input, CWD, path, CloneFlags::empty())` |
+| `crates/nix-rs-store/src/cas/store.rs` | macOS `libc::clonefile` (1 site) | `rustix::fs::fclonefileat(input, CWD, destination, CloneFlags::NOOWNERCOPY)` |
+| `crates/nix-rs-store/src/unpack/files.rs` | macOS `libc::clonefile` (1 site) | `rustix::fs::fclonefileat(input, CWD, destination, CloneFlags::NOOWNERCOPY)` |
 | `crates/nix-rs-store/tests/unpack/benchmark.rs` | Linux `libc::getrusage` (replaced on Linux) | Safe `/proc/self/status` `VmHWM:` parsing on Linux |
 | `crates/nix-rs-eval/src/vm/call.rs` | `SetSlot::as_mut_unshared` for self-referential `builtins` (1 site) | Safe `ShardedArena::push_cyclic` |
 | `crates/nix-rs-eval/src/vm/derivation.rs` | `SetSlot::as_mut_unshared` for multi-output derivation sets (1 site) | Safe `ShardedArena::push_n_cyclic` |
 | `crates/nix-rs-build/src/verify.rs` | `libc::syscall(SYS_renameat2, ...)` and `libc::utimensat` (2 sites) | `rustix::fs::renameat_with(..., RenameFlags::NOREPLACE)` and `rustix::fs::utimensat(..., AtFlags::SYMLINK_NOFOLLOW)` |
+| `crates/nix-rs-build/src/sandbox.rs` | `CommandExt::pre_exec` calling `libc::setpgid` (1 site) | Safe `CommandExt::process_group(0)` for staged builders |
 | `crates/nix-rs-build/src/sandbox.rs` | `libc::kill(-pid, SIGKILL)` / `libc::kill(pid, SIGKILL)` (3 sites) | Safe `kill_process_tree()` via `rustix::process::{kill_process_group, kill_process}` |
 | `crates/nix-rs-build/src/sandbox_linux.rs` | Custom `OwnedFd` `libc::close`, `libc::pipe2`, `mem::zeroed()` + `libc::statvfs`, `libc::geteuid`/`getegid`, `libc::fcntl`, parent `libc::read` (x3), `libc::waitpid`, `libc::poll`, `kill_and_reap` (8 blocks) | `std::os::fd::OwnedFd`, `rustix::pipe::pipe_with`, `rustix::fs::{statvfs, fcntl_getfl, fcntl_setfl}`, `rustix::process::{geteuid, getegid, waitpid, kill_process, kill_process_group}`, `rustix::io::read`, `rustix::event::poll` |
 
@@ -44,12 +45,18 @@ Every `unsafe` occurrence in this repository must:
 
 ## 3. Complete Inventory of Remaining `unsafe` Code
 
-### 3.1 `nix-rs-build` (OS Process Isolation & Telemetry Boundary — 8 sites)
+### 3.1 `nix-rs-build` (OS Process Isolation & Telemetry Boundary — 7 sites)
+
+The [macOS Seatbelt launcher](ADRs/0021-darwin-seatbelt-and-apfs.md) uses safe
+`std::process::Command` with a private deny-by-default profile. It does not call
+the sandbox C API or install a post-fork callback. Six Linux-only sites below
+are excluded on macOS, leaving only resource telemetry. APFS cloning stays
+within the store library's `forbid(unsafe_code)` boundary through the safe
+`rustix` wrapper, with a borrowed source file descriptor and exclusive destination.
 
 | Location | Construct | Category | Safety Justification |
 | --- | --- | --- | --- |
 | `crates/nix-rs-build/src/rusage.rs:24` | `unsafe` block (`libc::getrusage`, `MaybeUninit::assume_init`) | POSIX FFI | Neither `std` nor `rustix` exposes `getrusage(2)`. `who` is `RUSAGE_SELF` or `RUSAGE_CHILDREN`, the `MaybeUninit<libc::rusage>` buffer is properly aligned and writable, and `assume_init()` executes only when `getrusage` returns `0`. |
-| `crates/nix-rs-build/src/sandbox.rs:472` | `unsafe` block (`CommandExt::pre_exec`) | Post-fork syscall | `CommandExt::pre_exec` is an `unsafe fn` in `std` because post-fork closures in multithreaded processes must be async-signal-safe. The closure calls only `libc::setpgid(0, 0)` (POSIX async-signal-safe; zero allocations or locks). |
 | `crates/nix-rs-build/src/sandbox_linux.rs:458` | `unsafe` block (`libc::fork`) | Post-fork syscall | Required to enter Linux namespaces (`CLONE_NEWUSER\|NEWNS\|NEWPID\|NEWNET\|NEWUTS\|NEWIPC`) with a PID-1 builder. All `CString` paths, mount descriptors, `argv`, and `envp` tables are pre-allocated in `PreparedSandbox` before `fork()`; the child never allocates or acquires locks and terminates via `execve` or `_exit`. |
 | `crates/nix-rs-build/src/sandbox_linux.rs:469` | `unsafe` block (child entry closing read FDs & calling `sandbox_helper_main`) | Post-fork syscall | Executes only when `fork()` returns `0`; closes inherited pipe read descriptors with async-signal-safe `libc::close` and enters `sandbox_helper_main` (never returns). |
 | `crates/nix-rs-build/src/sandbox_linux.rs:760` | `unsafe fn fail_child` | Post-fork syscall | Async-signal-safe error reporter in the forked child; reads `*libc::__errno_location()`, writes an 8-byte stack buffer to `err_fd`, and calls `libc::_exit(126)`. |

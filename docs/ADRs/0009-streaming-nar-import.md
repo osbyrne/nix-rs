@@ -32,9 +32,11 @@ independent copies. Sharing can also be disabled.
 
 ## Publication
 
-Create a private staging directory inside the store. Its only child is
-the object being restored, which can itself be a directory, regular file
-or symlink. No compressed or uncompressed archive file is created. Wait for
+Create a private staging directory inside the store. Its publishable child
+is the object being restored, which can be a directory, regular file or
+symlink. Each worker may also use a temporary sibling while sharing streamed
+duplicates, as described in [ADR 0021](0021-darwin-seatbelt-and-apfs.md).
+No compressed or uncompressed archive file is created. Wait for
 all workers and verify NarHash before renaming the object to its signed
 base name with exclusive rename. A concurrent winner keeps its object.
 On error the staging directory and its contents are dropped.

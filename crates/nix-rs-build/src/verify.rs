@@ -367,11 +367,11 @@ fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically publish `staged` to `dest` using `renameat2(..., RENAME_NOREPLACE)`.
+/// Publish exclusively via Linux RENAME_NOREPLACE or Darwin RENAME_EXCL.
 /// If `dest` already exists (e.g. a concurrent build or rebuild race), clean up
 /// `staged` and succeed cleanly.
 fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
 

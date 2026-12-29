@@ -69,7 +69,11 @@ fn write_file(path: &Path, executable: bool, bytes: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn write_files(jobs: Receiver<FileJob>, dedup: Deduplication) -> io::Result<()> {
+pub(super) fn write_files(
+    jobs: Receiver<FileJob>,
+    dedup: Deduplication,
+    scratch: &Path,
+) -> io::Result<()> {
     let mut seen = LruCache::<([u8; 32], bool), PathBuf>::new(NonZeroUsize::new(4096).unwrap());
     for FileJob {
         path,
@@ -111,44 +115,45 @@ pub(super) fn write_files(jobs: Receiver<FileJob>, dedup: Deduplication) -> io::
         };
 
         if streamed {
-            fs::remove_file(&path)?;
-        }
-        let shared = match dedup {
-            Deduplication::Hardlink => fs::hard_link(source, &path),
-            Deduplication::Reflink => reflink(source, &path),
-            Deduplication::None => unreachable!(),
-        };
-        if shared.is_err() {
-            if streamed {
-                let mut file = write_file(&path, executable, &[])?;
-                io::copy(&mut File::open(source)?, &mut file)?;
-            } else {
-                write_file(&path, executable, &first)?;
+            // clonefile requires a nonexistent destination. Keep the streamed
+            // file as the fallback rather than deleting and re-copying it.
+            if dedup.try_share(source, scratch).is_ok() {
+                fs::rename(scratch, &path)?;
             }
+        } else if dedup.try_share(source, &path).is_err() {
+            write_file(&path, executable, &first)?;
         }
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn reflink(source: &Path, path: &Path) -> io::Result<()> {
-    let input = File::open(source)?;
-    let output = File::create_new(path)?;
-    if let Err(err) = rustix::fs::ioctl_ficlone(&output, &input) {
-        fs::remove_file(path)?;
-        return Err(err.into());
-    }
-    output.set_permissions(input.metadata()?.permissions())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
 
-#[cfg(target_os = "macos")]
-fn reflink(source: &Path, path: &Path) -> io::Result<()> {
-    let input = File::open(source)?;
-    rustix::fs::fclonefileat(
-        &input,
-        rustix::fs::CWD,
-        path,
-        rustix::fs::CloneFlags::empty(),
-    )
-    .map_err(io::Error::from)
+    #[test]
+    fn failed_clone_keeps_the_streamed_duplicate() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scratch = dir.path().join("busy");
+        fs::write(&scratch, "occupied")?;
+        let (tx, rx) = sync_channel(2);
+        let bytes = vec![42; BLOCK + 1];
+        for name in ["first", "second"] {
+            FileJob::queue(
+                std::slice::from_ref(&tx),
+                &dir.path().join(name),
+                true,
+                bytes.len() as u64,
+                &mut bytes.as_slice(),
+            )?;
+        }
+        drop(tx);
+        write_files(rx, Deduplication::Reflink, &scratch)?;
+        let second = dir.path().join("second");
+        assert_eq!(fs::read(&second)?, bytes);
+        assert_eq!(second.metadata()?.mode() & 0o777, 0o555);
+        assert_eq!(fs::read(scratch)?, b"occupied");
+        Ok(())
+    }
 }

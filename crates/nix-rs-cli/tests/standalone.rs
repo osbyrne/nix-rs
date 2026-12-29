@@ -97,6 +97,9 @@ fn standalone_flake_build_and_inspection_with_empty_path() {
     .unwrap();
     assert_eq!(run(dir, &["eval", "path:.#answer"]), b"42\n");
     run(dir, &["flake", "check", "path:."]);
+    let metadata: Value =
+        serde_json::from_slice(&run(dir, &["flake", "metadata", "--json", "path:."])).unwrap();
+    assert_eq!(metadata["locked"]["type"], "path");
     let show: Value =
         serde_json::from_slice(&run(dir, &["flake", "show", "--json", "path:."])).unwrap();
     assert_eq!(show["packages"][system]["example"]["name"], "standalone");
@@ -123,6 +126,10 @@ fn standalone_flake_build_and_inspection_with_empty_path() {
     assert_eq!(fs::read(dir.join("result")).unwrap(), b"standalone");
     let drvs = run(dir, &["derivation", "show", drv_file.to_str().unwrap()]);
     assert!(String::from_utf8(drvs).unwrap().contains("standalone"));
+    assert_eq!(
+        run(dir, &["hash", "file", file.to_str().unwrap()]),
+        format!("{}\n", Hash::sha256(b"standalone").to_sri()).as_bytes()
+    );
     let nar = run(dir, &["nar", "pack", file.to_str().unwrap()]);
     let hash = Hash::sha256(&nar).to_sri();
     assert_eq!(

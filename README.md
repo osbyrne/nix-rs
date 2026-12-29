@@ -38,6 +38,43 @@ drv=$(nix-instantiate crates/nix-rs-core/tests/drvs/graph.nix)
 
 See the [CLI compatibility matrix](docs/COMPAT_MATRIX.md) for supported hash formats and dispatch modes.
 
+## Standalone operation
+
+Set `NIX_RS_NO_BOOTSTRAP=1` to use native commands exclusively. This setting
+overrides `NIX_RS_SHADOW` and prevents bootstrap discovery, including status
+probes. Unsupported commands fail locally. SSH copy requires `nix-rs` on
+the remote host. User-selected programs, builders and fetch tools still
+need their own dependencies.
+
+Start the foreground service for a local store in one terminal.
+
+```bash
+export NIX_RS_NO_BOOTSTRAP=1
+nix-rs daemon --store "$HOME/.cache/nix-rs/local-store" --socket "$HOME/.cache/nix-rs/run/socket"
+```
+
+In a second terminal, build into that store and query it through the service.
+
+```bash
+export NIX_RS_NO_BOOTSTRAP=1
+export NIX_RS_DAEMON_SOCKET="$HOME/.cache/nix-rs/run/socket"
+nix-rs build --store "$HOME/.cache/nix-rs/local-store" --print-out-paths .#example
+nix-rs path-info --store daemon --all --json
+```
+
+Replace `.#example` with a package from your flake. The socket defaults to
+`$NIX_STATE_DIR/nix-rs-daemon/socket`, with `/nix/var/nix` as the default
+state directory. `NIX_RS_DAEMON_SOCKET` overrides the socket and selects it
+for implicit `path-info` queries. Use `--store local` for direct access.
+`copy` accepts `daemon` or `unix:///absolute/socket` as a source or destination.
+
+For multiple users, run the daemon with a dedicated service group and a
+daemon-owned socket directory accessible to that group (mode 0750). The
+socket has mode 0660. The service is read-only by default. On Linux,
+`--write` enables imports from the daemon UID only. Use a dedicated store for
+writable service. Builds and GC run locally. See [ADR 0022](docs/ADRs/0022-standalone-store-daemon.md)
+for protocol and access limits.
+
 ## Architecture
 
 | Crate | Responsibility | Target Phase |
@@ -50,6 +87,12 @@ See the [CLI compatibility matrix](docs/COMPAT_MATRIX.md) for supported hash for
 | `nix-rs-build` | Derivation scheduler, Linux/Darwin sandbox, CA derivations | Phase 5 |
 
 ## Verification & Benchmarks
+
+After `forge build`, run `scripts/verify-standalone.sh` in a trusted checkout
+to build stage 2 offline using the host compiler and caches in an unsandboxed
+derivation. Run `python3 scripts/verify-no-nix-linux.py` on Linux with
+unprivileged user namespaces, `unshare`, `mount`, `ldd` and `chroot` to test
+in a minimal filesystem without upstream Nix.
 
 ```bash
 python3 oracle/differential.py --nix-rs ./target/release/nix-rs

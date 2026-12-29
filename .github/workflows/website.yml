@@ -81,4 +81,4 @@ jobs:
             echo "Skipping Cloudflare Workers deploy: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets to enable automatic deploys."
             exit 0
           fi
-          bun run deploy
+          bun run deploy -- --yes

@@ -1,5 +1,7 @@
 # nix-rs
 
+<img src="docs/logo.png" alt="nix-rs logo" width="240" />
+
 A high-performance, mostly drop-in Rust rewrite of Nix, built incrementally via the **Strangler Fig** pattern and compiled with [Forge](https://github.com/0xtlt/forge) (zero LLVM).
 
 ## Goals

@@ -1,4 +1,4 @@
-//! Native Nix derivation DAG build scheduler and Linux namespace sandbox.
+//! Native Nix derivation DAG build scheduler and Linux/macOS build sandboxes.
 //!
 //! Provides:
 //! - [`BuildDag`] — transitive `.drv` dependency resolution, cycle detection,
@@ -9,7 +9,8 @@
 //! - [`SandboxConfig`] / [`SandboxMode`] — zero-allocation post-fork Linux
 //!   `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC`
 //!   sandbox with `pivot_root`, read-only bind-mounted store closures, loopback-only
-//!   networking, scrubbed environment, and guaranteed RAII temp-dir teardown.
+//!   networking, or macOS Seatbelt with per-build path and network rules.
+//!   Both use scrubbed environments and RAII temp-dir teardown.
 //! - [`LocalBuildStore`] — local physical store with Nix-compatible SQLite
 //!   registration (`ValidPaths`/`Refs`), host backing-store closure expansion, and
 //!   atomic output verification + publication.
@@ -19,6 +20,7 @@ pub mod dag;
 #[forbid(unsafe_code)]
 pub mod error;
 pub mod rusage;
+#[cfg_attr(not(target_os = "linux"), forbid(unsafe_code))]
 pub mod sandbox;
 #[forbid(unsafe_code)]
 pub mod scheduler;

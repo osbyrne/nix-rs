@@ -5,16 +5,25 @@
 #[path = "sandbox_linux.rs"]
 mod linux;
 
+#[cfg(any(target_os = "macos", test))]
+#[forbid(unsafe_code)]
+#[path = "sandbox_macos.rs"]
+mod macos;
+
 use crate::error::{BuildError, BuildResult};
 use crate::store::{remove_dir_all_force, LocalBuildStore};
 use nix_rs_core::{derivation::Derivation, Hash, StorePath};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,8 +35,10 @@ pub enum SandboxMode {
     /// CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC`) with `pivot_root` and read-only
     /// bind-mounted store inputs.
     LinuxNamespaces,
+    /// macOS Seatbelt policy enforced by /usr/bin/sandbox-exec.
+    DarwinSeatbelt,
     /// Unsandboxed execution inside a clean private temporary build directory with
-    /// scrubbed environment variables (fallback for non-Linux or explicit `--no-sandbox`).
+    /// scrubbed environment variables (explicit `--no-sandbox`).
     Disabled,
 }
 
@@ -37,7 +48,11 @@ impl Default for SandboxMode {
         {
             Self::LinuxNamespaces
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::DarwinSeatbelt
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Self::Disabled
         }
@@ -59,9 +74,9 @@ pub struct SandboxConfig {
     /// Optional base directory for creating temporary chroot/build directories.
     /// Defaults to `std::env::temp_dir()`.
     pub work_dir: Option<PathBuf>,
-    /// Build working directory path inside the sandbox (Nix default: `/build`).
+    /// Linux working directory inside the chroot. macOS uses the private host path.
     pub sandbox_build_dir: String,
-    /// Explicit extra paths bind-mounted into the sandbox.
+    /// Extra paths to expose. Seatbelt requires identical source and target paths.
     pub sandbox_paths: Vec<SandboxPathMapping>,
     /// Automatically discover `/bin/sh` from NixOS `sandbox-paths` or host `/bin/sh`
     /// (plus its store closure) when not explicitly mapped in `sandbox_paths`.
@@ -191,20 +206,28 @@ pub fn run_builder(config: &SandboxConfig, req: &SandboxRequest<'_>) -> BuildRes
     }
 
     match config.mode {
-        SandboxMode::LinuxNamespaces => {
-            #[cfg(target_os = "linux")]
-            {
-                linux::run_in_linux_sandbox(config, req)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Err(BuildError::SandboxSetup {
-                    drv_path: req.drv_path.clone(),
-                    reason: "Linux namespace sandbox is only supported on Linux".into(),
-                })
-            }
-        }
-        SandboxMode::Disabled => run_unsandboxed(config, req),
+        #[cfg(target_os = "linux")]
+        SandboxMode::LinuxNamespaces => linux::run_in_linux_sandbox(config, req),
+        #[cfg(not(target_os = "linux"))]
+        SandboxMode::LinuxNamespaces => Err(BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: "Linux namespace sandbox is only supported on Linux".into(),
+        }),
+        #[cfg(target_os = "macos")]
+        SandboxMode::DarwinSeatbelt => run_staged(config, req, |root| {
+            macos::command(config, req, root).map_err(|e| BuildError::SandboxSetup {
+                drv_path: req.drv_path.clone(),
+                reason: format!("preparing Seatbelt sandbox: {e}"),
+            })
+        }),
+        #[cfg(not(target_os = "macos"))]
+        SandboxMode::DarwinSeatbelt => Err(BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: "Seatbelt sandbox is only supported on macOS".into(),
+        }),
+        SandboxMode::Disabled => run_staged(config, req, |_| {
+            Ok(Command::new(OsStr::from_bytes(&req.drv.builder)))
+        }),
     }
 }
 
@@ -303,6 +326,7 @@ pub(crate) fn prepare_build_env(
 
 /// Resolve extra sandbox path mappings (such as `/bin/sh`) plus any backing
 /// store closure paths required to execute them inside an isolated chroot.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve_extra_sandbox_mounts(
     config: &SandboxConfig,
     store: &LocalBuildStore,
@@ -356,6 +380,7 @@ fn extract_store_path_prefix(
 ///    `sandbox-paths` containing `/bin/sh=<source>`.
 /// 2. Fall back to canonicalizing host `/bin/sh` (e.g. `/nix/store/...-bash/bin/bash`,
 ///    whose closure will be bind-mounted read-only into the sandbox).
+#[cfg(target_os = "linux")]
 fn discover_sandbox_sh() -> Option<PathBuf> {
     // 1. Check explicit sandbox-paths in Nix configuration.
     let mut configs = Vec::new();
@@ -404,25 +429,28 @@ fn discover_sandbox_sh() -> Option<PathBuf> {
     None
 }
 
-/// Fallback unsandboxed execution inside a clean private temp directory (still enforces
-/// scrubbed env, timeouts, silence timeouts, cancellation, log capture, and clean teardown).
-fn run_unsandboxed(
+/// Run builders that use host paths. The selected launcher must succeed
+/// before spawning, so a failed Seatbelt setup cannot disable isolation.
+fn run_staged(
     config: &SandboxConfig,
     req: &SandboxRequest<'_>,
+    launcher: impl FnOnce(&Path) -> BuildResult<Command>,
 ) -> BuildResult<SandboxOutcome> {
-    use std::ffi::OsStr;
     use std::io::Read;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let start = Instant::now();
     let mut temp = SandboxTempDir::create(config.work_dir.as_deref(), req.drv_path.name())?;
-    let build_dir = temp.path().join("build");
-    let store_staging = temp.path().join("store");
+    // Seatbelt evaluates resolved names (notably /var -> /private/var).
+    let root = fs::canonicalize(temp.path())
+        .map_err(|e| BuildError::io("resolving build directory", e))?;
+    let build_dir = root.join("build");
+    let store_staging = root.join("store");
     fs::create_dir_all(&build_dir)
-        .map_err(|e| BuildError::io("creating unsandboxed build dir", e))?;
+        .map_err(|e| BuildError::io("creating build dir", e))?;
     fs::create_dir_all(&store_staging)
-        .map_err(|e| BuildError::io("creating unsandboxed store staging dir", e))?;
+        .map_err(|e| BuildError::io("creating store staging dir", e))?;
 
     let build_dir_str = build_dir.to_string_lossy().into_owned();
     let mut env_pairs = prepare_build_env(
@@ -434,7 +462,7 @@ fn run_unsandboxed(
         req.allocated_cores,
     )?;
 
-    // In unsandboxed mode, point output env vars at our temporary staging store dir
+    // Point output env vars at our temporary staging store dir
     // so outputs don't collide with read-only `/nix/store`.
     for (out_name, out_spec) in &req.drv.outputs {
         let sp = match out_spec {
@@ -452,8 +480,7 @@ fn run_unsandboxed(
         }
     }
 
-    let builder_os = OsStr::from_bytes(&req.drv.builder);
-    let mut cmd = Command::new(builder_os);
+    let mut cmd = launcher(&root)?;
     for arg in &req.drv.args {
         cmd.arg(OsStr::from_bytes(arg));
     }
@@ -466,15 +493,7 @@ fn run_unsandboxed(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Put child in its own process group so timeout kills all descendants.
-    // SAFETY: `pre_exec` runs in the forked child before `exec`; the closure
-    // calls only `libc::setpgid(0, 0)`, which is POSIX async-signal-safe and
-    // performs no heap allocation or lock acquisition.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|e| BuildError::SandboxSetup {
         drv_path: req.drv_path.clone(),
@@ -620,7 +639,7 @@ fn run_unsandboxed(
             Ok(Some(st)) => break st,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => {
-                return Err(BuildError::io("waiting for unsandboxed builder", e));
+                return Err(BuildError::io("waiting for builder", e));
             }
         }
     };

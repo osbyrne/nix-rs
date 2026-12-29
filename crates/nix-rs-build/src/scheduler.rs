@@ -58,7 +58,7 @@ pub struct BuildConfig {
     pub timeout: Option<Duration>,
     /// Optional per-derivation silence timeout (kill if no output for this duration).
     pub max_silent_time: Option<Duration>,
-    /// Linux namespace sandbox configuration.
+    /// Platform sandbox configuration.
     pub sandbox: SandboxConfig,
     /// Optional structured event observer.
     pub event_hook: Option<BuildEventHook>,
@@ -535,7 +535,7 @@ fn build_single_node(
         }) as LogLineCallback
     });
 
-    // 3. Execute builder inside Linux namespace sandbox (or configured SandboxMode).
+    // 3. Execute the builder using the configured platform sandbox.
     let req = SandboxRequest {
         drv_path,
         drv,

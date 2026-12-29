@@ -8,6 +8,20 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### macOS native build sandbox
+
+Previously `SandboxMode::default()` returned `Disabled` on macOS. It now returns
+`DarwinSeatbelt`. Native macOS builders need an absolute executable and access
+to declared inputs. A missing or rejected Seatbelt profile fails the build.
+Linux continues to use `LinuxNamespaces`.
+
+Update exhaustive Rust matches to handle `SandboxMode::DarwinSeatbelt` on all
+targets. Declare dependencies explicitly and use `--sandbox-path /absolute/path`
+for extra host paths. Seatbelt cannot remap different source and target names.
+For trusted builds that require the old behavior, explicitly select
+`SandboxMode::Disabled` or `--no-sandbox`. See
+[ADR 0021](ADRs/0021-darwin-seatbelt-and-apfs.md).
+
 ### Native `nix-rs copy`, `nix-rs store gc`, `nix-rs shell`, and `nix-rs run`
 
 Previously `nix-rs copy`, `nix-rs store gc`, `nix-rs shell`, and `nix-rs run`

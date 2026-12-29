@@ -3,6 +3,7 @@ name = "nix-rs-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "High-throughput Nix store DB, pipelined substituter, and chunked CAS"
 
 [dependencies]

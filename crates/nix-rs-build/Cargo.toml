@@ -3,6 +3,7 @@ name = "nix-rs-build"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Derivation build scheduler, sandbox, and CA derivations"
 
 [dependencies]

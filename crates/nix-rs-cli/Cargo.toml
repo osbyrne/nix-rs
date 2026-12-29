@@ -3,6 +3,7 @@ name = "nix-rs-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Day-1 drop-in Nix CLI wrapper and Strangler Fig dispatcher"
 
 [[bin]]

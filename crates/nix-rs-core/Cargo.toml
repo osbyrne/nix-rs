@@ -3,6 +3,7 @@ name = "nix-rs-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core Nix primitives: store paths, nixbase32, NAR codec, and .drv ATerm"
 
 [dependencies]

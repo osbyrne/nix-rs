@@ -5,9 +5,7 @@
 //! `SERVE_MAGIC_2 = 0x5452eecb`, protocol version `0x0206`) over any `Read + Write`
 //! byte stream (such as an `ssh` subprocess or an in-memory pipe in tests).
 
-use crate::{
-    ContentAddress, LocalStoreReader, StoreConfig, StoreHash, ValidPathInfo,
-};
+use crate::{ContentAddress, LocalStoreReader, StoreConfig, StoreHash, ValidPathInfo};
 use nix_rs_core::{
     nar::{self, Event as NarEvent},
     Hash, StorePath, DEFAULT_STORE_DIR,
@@ -21,6 +19,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SERVE_MAGIC_1: u64 = 0x390c_9deb;
@@ -33,6 +32,33 @@ const CMD_QUERY_PATH_INFOS: u64 = 2;
 const CMD_DUMP_STORE_PATH: u64 = 3;
 const CMD_IMPORT_PATHS: u64 = 4;
 const CMD_QUERY_CLOSURE: u64 = 7;
+
+// Private extensions used only by nix-rs Unix clients. The ordinary serve
+// response omits registration time, ultimate and provenance.
+const CMD_STORE_DIR: u64 = 0x5253_0001;
+const CMD_FULL_INFOS: u64 = 0x5253_0002;
+
+#[derive(Clone, Copy)]
+pub enum PathQuery {
+    Paths,
+    Closure,
+    All,
+}
+
+impl PathQuery {
+    pub fn execute(
+        self,
+        reader: &LocalStoreReader,
+        paths: &[StorePath],
+    ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
+        match self {
+            Self::Paths => reader.query_path_infos(paths),
+            Self::Closure => reader.query_closure(paths),
+            Self::All => reader.query_all_valid_path_infos(),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
 
 const ZERO_PAD: [u8; 8] = [0u8; 8];
 
@@ -158,7 +184,9 @@ impl<R: Read, W: Write> ServeClient<R, W> {
     pub fn handshake(mut reader: R, mut writer: W) -> Result<Self, String> {
         write_u64(&mut writer, SERVE_MAGIC_1)?;
         write_u64(&mut writer, SERVE_PROTOCOL_VERSION)?;
-        writer.flush().map_err(|e| format!("flush handshake: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("flush handshake: {e}"))?;
 
         let magic = read_u64(&mut reader)?;
         if magic != SERVE_MAGIC_2 {
@@ -212,6 +240,43 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
+        self.read_infos(store_dir, false)
+    }
+
+    /// Discover the logical store directory of a nix-rs daemon.
+    pub fn daemon_store_dir(&mut self) -> Result<String, String> {
+        write_u64(&mut self.writer, CMD_STORE_DIR)?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+        read_str(&mut self.reader)
+    }
+
+    /// Fetch metadata in one consistent snapshot, including fields omitted
+    /// by the legacy SSH protocol. Only available on a nix-rs server.
+    pub fn daemon_path_infos(
+        &mut self,
+        store_dir: &str,
+        query: PathQuery,
+        paths: &[StorePath],
+    ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
+        write_u64(&mut self.writer, CMD_FULL_INFOS)?;
+        write_u64(
+            &mut self.writer,
+            match query {
+                PathQuery::Paths => 0,
+                PathQuery::Closure => 1,
+                PathQuery::All => 2,
+            },
+        )?;
+        write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+        self.read_infos(store_dir, true)
+    }
+
+    fn read_infos(
+        &mut self,
+        store_dir: &str,
+        full: bool,
+    ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
         let mut infos = BTreeMap::new();
         loop {
             let path_str = read_str(&mut self.reader)?;
@@ -246,28 +311,39 @@ impl<R: Read, W: Write> ServeClient<R, W> {
                 } else {
                     Some(ContentAddress::parse(&ca_str)?)
                 };
-                let sigs: BTreeSet<String> = read_string_set(&mut self.reader)?.into_iter().collect();
+                let sigs: BTreeSet<String> =
+                    read_string_set(&mut self.reader)?.into_iter().collect();
                 (nar_hash, ca, sigs)
             } else {
-                (StoreHash::new("sha256", vec![0u8; 32])?, None, BTreeSet::new())
+                (
+                    StoreHash::new("sha256", vec![0u8; 32])?,
+                    None,
+                    BTreeSet::new(),
+                )
             };
 
-            infos.insert(
-                path.clone(),
-                ValidPathInfo {
-                    path,
-                    nar_hash,
-                    nar_size,
-                    registration_time: 0,
-                    deriver,
-                    references,
-                    ultimate: false,
-                    signatures,
-                    ca,
-                    provenance: None,
-                    has_provenance_field: false,
-                },
-            );
+            let mut info = ValidPathInfo {
+                path,
+                nar_hash,
+                nar_size,
+                deriver,
+                references,
+                signatures,
+                ca,
+                registration_time: 0,
+                ultimate: false,
+                provenance: None,
+                has_provenance_field: false,
+            };
+            if full {
+                info.registration_time = read_u64(&mut self.reader)? as i64;
+                info.ultimate = read_u64(&mut self.reader)? != 0;
+                info.has_provenance_field = read_u64(&mut self.reader)? != 0;
+                if info.has_provenance_field && read_u64(&mut self.reader)? != 0 {
+                    info.provenance = Some(read_str(&mut self.reader)?);
+                }
+            }
+            infos.insert(info.path.clone(), info);
         }
         Ok(infos)
     }
@@ -358,32 +434,82 @@ pub fn serve_local_store(
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<(), String> {
-    let store_dir = if store_dir.is_empty() {
-        DEFAULT_STORE_DIR
-    } else {
-        store_dir
-    };
-    let (physical_store_dir, db_path) = match root {
-        Some(r) => {
-            let rel = store_dir.trim_start_matches('/');
-            (r.join(rel), r.join("nix/var/nix/db/db.sqlite"))
-        }
-        None => {
-            let cfg = StoreConfig::from_env();
-            (PathBuf::from(store_dir), cfg.db_path)
-        }
-    };
+    let store = ServeStore::open(root, store_dir, allow_write)?;
+    serve_session(&store, allow_write, reader, writer)
+}
 
-    if allow_write {
-        fs::create_dir_all(&physical_store_dir)
-            .map_err(|e| format!("creating store dir '{}': {e}", physical_store_dir.display()))?;
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("creating db dir '{}': {e}", parent.display()))?;
+/// Shared between socket sessions. SQLite reads use the existing independent
+/// connection pool. Only the publication phase of imports holds the writer.
+pub(crate) struct ServeStore {
+    config: StoreConfig,
+    physical: PathBuf,
+    db: OnceLock<LocalStoreReader>,
+    writer: Option<Mutex<Connection>>,
+}
+
+impl ServeStore {
+    pub(crate) fn open(root: Option<&Path>, store_dir: &str, write: bool) -> Result<Self, String> {
+        let store_dir = if store_dir.is_empty() {
+            DEFAULT_STORE_DIR
+        } else {
+            store_dir
+        };
+        if !store_dir.starts_with('/')
+            || store_dir[1..]
+                .split('/')
+                .any(|p| matches!(p, "" | "." | ".."))
+        {
+            return Err("expected a canonical absolute store directory".into());
         }
-        let _ = open_or_init_store_db(&db_path)?;
+        let physical = match root {
+            Some(root) => root.join(store_dir.trim_start_matches('/')),
+            None => PathBuf::from(store_dir),
+        };
+        let config = match root {
+            Some(root) => StoreConfig::with_root(root, Some(store_dir.to_owned())),
+            None => StoreConfig::new(store_dir, StoreConfig::from_env().db_path),
+        };
+        let writer = if write {
+            fs::create_dir_all(&physical).map_err(|e| format!("creating store directory: {e}"))?;
+            Some(Mutex::new(open_or_init_store_db(&config.db_path)?))
+        } else {
+            None
+        };
+        let store = Self {
+            config,
+            physical,
+            db: OnceLock::new(),
+            writer,
+        };
+        store.reader()?;
+        Ok(store)
     }
 
+    // A read-only daemon may start before the first local build creates
+    // the DB. Leave the slot empty until it can actually be opened.
+    fn reader(&self) -> Result<Option<&LocalStoreReader>, String> {
+        if self.db.get().is_none()
+            && self
+                .config
+                .db_path
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            let reader = LocalStoreReader::open(self.config.clone()).map_err(|e| e.to_string())?;
+            let _ = self.db.set(reader);
+        }
+        Ok(self.db.get())
+    }
+}
+
+pub(crate) fn serve_session(
+    store: &ServeStore,
+    allow_write: bool,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let store_dir = store.config.store_dir.as_str();
+    let physical_store_dir = &store.physical;
     let magic = read_u64(reader)?;
     if magic != SERVE_MAGIC_1 {
         return Err(format!("invalid client serve magic 0x{magic:x}"));
@@ -404,16 +530,13 @@ pub fn serve_local_store(
             CMD_QUERY_VALID_PATHS => {
                 let _lock = read_u64(reader)?;
                 let _substitute = read_u64(reader)?;
-                let requested = read_string_set(reader)?;
+                let requested = read_paths(reader)?;
                 let parsed: Vec<StorePath> = requested
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
                     .collect();
                 let mut valid = BTreeSet::new();
-                if db_path.exists() {
-                    let store_reader =
-                        LocalStoreReader::open(StoreConfig::new(store_dir, &db_path))
-                            .map_err(|e| e.to_string())?;
+                if let Some(store_reader) = store.reader()? {
                     let infos = store_reader
                         .query_path_infos(&parsed)
                         .map_err(|e| e.to_string())?;
@@ -426,29 +549,29 @@ pub fn serve_local_store(
                 write_string_set(writer, valid.iter().map(StorePath::as_str))?;
                 writer.flush().map_err(|e| e.to_string())?;
             }
-            CMD_QUERY_PATH_INFOS => {
-                let requested = read_string_set(reader)?;
+            CMD_STORE_DIR => {
+                write_str(writer, store_dir)?;
+                writer.flush().map_err(|e| e.to_string())?;
+            }
+            CMD_QUERY_PATH_INFOS | CMD_FULL_INFOS => {
+                let full = cmd == CMD_FULL_INFOS;
+                let query = match if full { read_u64(reader)? } else { 0 } {
+                    0 => PathQuery::Paths,
+                    1 => PathQuery::Closure,
+                    2 => PathQuery::All,
+                    _ => return Err("unknown metadata query".into()),
+                };
+                let requested = read_paths(reader)?;
                 let parsed: Vec<StorePath> = requested
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
                     .collect();
-                if db_path.exists() {
-                    let store_reader =
-                        LocalStoreReader::open(StoreConfig::new(store_dir, &db_path))
-                            .map_err(|e| e.to_string())?;
-                    let infos = store_reader
-                        .query_path_infos(&parsed)
-                        .map_err(|e| e.to_string())?;
+                if let Some(store_reader) = store.reader()? {
+                    let infos = query.execute(store_reader, &parsed)?;
                     for info in infos.values() {
                         write_str(writer, info.path.as_str())?;
-                        write_str(
-                            writer,
-                            info.deriver.as_ref().map_or("", StorePath::as_str),
-                        )?;
-                        write_string_set(
-                            writer,
-                            info.references.iter().map(StorePath::as_str),
-                        )?;
+                        write_str(writer, info.deriver.as_ref().map_or("", StorePath::as_str))?;
+                        write_string_set(writer, info.references.iter().map(StorePath::as_str))?;
                         write_u64(writer, info.nar_size)?; // downloadSize
                         write_u64(writer, info.nar_size)?;
                         if proto >= 0x0204 {
@@ -460,11 +583,19 @@ pub fn serve_local_store(
                                     info.nar_hash.to_base32()
                                 ),
                             )?;
-                            write_str(
-                                writer,
-                                info.ca.as_ref().map_or("", ContentAddress::as_raw),
-                            )?;
+                            write_str(writer, info.ca.as_ref().map_or("", ContentAddress::as_raw))?;
                             write_string_set(writer, info.signatures.iter().map(String::as_str))?;
+                        }
+                        if full {
+                            write_u64(writer, info.registration_time as u64)?;
+                            write_u64(writer, u64::from(info.ultimate))?;
+                            write_u64(writer, u64::from(info.has_provenance_field))?;
+                            if info.has_provenance_field {
+                                write_u64(writer, u64::from(info.provenance.is_some()))?;
+                                if let Some(raw) = &info.provenance {
+                                    write_str(writer, raw)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -472,8 +603,12 @@ pub fn serve_local_store(
                 writer.flush().map_err(|e| e.to_string())?;
             }
             CMD_DUMP_STORE_PATH => {
-                let path_str = read_str(reader)?;
+                let path_str = read_bounded_str(reader, 4096)?;
                 let sp = StorePath::parse_in(store_dir, &path_str).map_err(|e| e.to_string())?;
+                let db = store.reader()?.ok_or("empty store")?;
+                if !db.is_valid_path(&sp).map_err(|e| e.to_string())? {
+                    return Err("cannot dump an unregistered store path".into());
+                }
                 let phys = physical_store_dir.join(sp.base_name());
                 nar::encode(&phys, writer)
                     .map_err(|e| format!("encoding NAR for '{}': {e}", phys.display()))?;
@@ -483,6 +618,8 @@ pub fn serve_local_store(
                 if !allow_write {
                     return Err("remote serve session is read-only (pass --write)".into());
                 }
+                let db = store.writer.as_ref().ok_or("read-only store")?;
+                let mut staged = Vec::new();
                 let mut imported: Vec<ValidPathInfo> = Vec::new();
                 loop {
                     let more = read_u64(reader)?;
@@ -491,7 +628,7 @@ pub fn serve_local_store(
                     }
                     let stage = tempfile::Builder::new()
                         .prefix(".nix-rs-serve-imp-")
-                        .tempdir_in(&physical_store_dir)
+                        .tempdir_in(physical_store_dir)
                         .map_err(|e| format!("creating staging dir: {e}"))?;
                     let staged_root = stage.path().join("root");
 
@@ -504,8 +641,8 @@ pub fn serve_local_store(
                         ));
                     }
                     let path_str = read_str(reader)?;
-                    let sp = StorePath::parse_in(store_dir, &path_str)
-                        .map_err(|e| e.to_string())?;
+                    let sp =
+                        StorePath::parse_in(store_dir, &path_str).map_err(|e| e.to_string())?;
                     let refs_raw = read_string_set(reader)?;
                     let mut references = BTreeSet::new();
                     for r in refs_raw {
@@ -526,13 +663,7 @@ pub fn serve_local_store(
                         let _legacy_sig = read_str(reader)?;
                     }
 
-                    let dest = physical_store_dir.join(sp.base_name());
-                    if fs::symlink_metadata(&dest).is_err() {
-                        fs::rename(&staged_root, &dest).map_err(|e| {
-                            format!("publishing imported path '{}': {e}", dest.display())
-                        })?;
-                    }
-
+                    staged.push(stage);
                     imported.push(ValidPathInfo {
                         path: sp,
                         nar_hash,
@@ -549,7 +680,32 @@ pub fn serve_local_store(
                 }
 
                 if !imported.is_empty() {
-                    let mut conn = open_or_init_store_db(&db_path)?;
+                    // No socket I/O while holding the single writer lock.
+                    let mut conn = db.lock().map_err(|_| "store writer poisoned")?;
+                    for (stage, info) in staged.iter().zip(&imported) {
+                        let dest = physical_store_dir.join(info.path.base_name());
+                        match fs::symlink_metadata(&dest) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                fs::rename(stage.path().join("root"), &dest)
+                                    .map_err(|e| format!("publishing '{}': {e}", dest.display()))?;
+                            }
+                            Err(e) => return Err(e.to_string()),
+                            Ok(_) => {
+                                let mut hash = HashingWriter {
+                                    inner: &mut io::sink(),
+                                    hash: Context::new(&SHA256),
+                                    bytes: 0,
+                                };
+                                nar::encode(&dest, &mut hash).map_err(|e| e.to_string())?;
+                                if hash.hash.finish().as_ref() != info.nar_hash.as_bytes() {
+                                    return Err(format!(
+                                        "conflicting contents for '{}'",
+                                        info.path
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     register_valid_paths_in_sqlite(&mut conn, &imported)?;
                 }
 
@@ -558,16 +714,13 @@ pub fn serve_local_store(
             }
             CMD_QUERY_CLOSURE => {
                 let _include_outputs = read_u64(reader)?;
-                let roots_raw = read_string_set(reader)?;
+                let roots_raw = read_paths(reader)?;
                 let roots: Vec<StorePath> = roots_raw
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
                     .collect();
                 let mut closure = BTreeSet::new();
-                if db_path.exists() {
-                    let store_reader =
-                        LocalStoreReader::open(StoreConfig::new(store_dir, &db_path))
-                            .map_err(|e| e.to_string())?;
+                if let Some(store_reader) = store.reader()? {
                     let infos = store_reader
                         .query_closure(&roots)
                         .map_err(|e| e.to_string())?;
@@ -949,8 +1102,12 @@ fn write_str(w: &mut impl Write, s: &str) -> Result<(), String> {
 }
 
 fn read_str(r: &mut impl Read) -> Result<String, String> {
-    let len = read_u64(r)? as usize;
-    if len > 64 * 1024 * 1024 {
+    read_bounded_str(r, 64 * 1024 * 1024)
+}
+
+fn read_bounded_str(r: &mut impl Read, limit: usize) -> Result<String, String> {
+    let len = usize::try_from(read_u64(r)?).map_err(|_| "invalid string size")?;
+    if len > limit {
         return Err(format!("serve wire string too large ({len} bytes)"));
     }
     let mut bytes = vec![0u8; len];
@@ -958,7 +1115,8 @@ fn read_str(r: &mut impl Read) -> Result<String, String> {
     let pad = (8 - (len % 8)) % 8;
     if pad > 0 {
         let mut discard = [0u8; 8];
-        r.read_exact(&mut discard[..pad]).map_err(|e| e.to_string())?;
+        r.read_exact(&mut discard[..pad])
+            .map_err(|e| e.to_string())?;
     }
     String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in serve stream: {e}"))
 }
@@ -984,4 +1142,20 @@ fn read_string_set(r: &mut impl Read) -> Result<Vec<String>, String> {
         out.push(read_str(r)?);
     }
     Ok(out)
+}
+
+// Bound both allocation and total request size before reading untrusted paths.
+fn read_paths(reader: &mut impl Read) -> Result<Vec<String>, String> {
+    let count = read_u64(reader)?;
+    if count > 100_000 {
+        return Err("too many requested store paths".into());
+    }
+    let mut budget = 16 * 1024 * 1024;
+    let mut paths = Vec::new();
+    for _ in 0..count {
+        let path = read_bounded_str(reader, budget.min(4096))?;
+        budget -= path.len();
+        paths.push(path);
+    }
+    Ok(paths)
 }

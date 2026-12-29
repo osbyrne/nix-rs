@@ -2,6 +2,7 @@
 
 mod build;
 mod copy;
+mod daemon;
 mod derivation;
 mod dev;
 mod eval;
@@ -152,7 +153,7 @@ fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
         "nar" => Some(Subsystem::Nar),
         "derivation" => Some(Subsystem::Derivation),
         "flake" => Some(Subsystem::Fetcher),
-        "path-info" | "store" | "copy" => Some(Subsystem::Store),
+        "daemon" | "path-info" | "store" | "copy" => Some(Subsystem::Store),
         "eval" | "search" | "print-dev-env" | "develop" => Some(Subsystem::Eval),
         "build" | "shell" | "run" => Some(Subsystem::Build),
         _ => None,
@@ -410,7 +411,12 @@ fn main() -> ExitCode {
 
     let subsystem = classify_subcommand(&args);
     let start = Instant::now();
-    let requested = subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub));
+    // A long-running listener cannot be shadowed against a second daemon.
+    let requested = if first_subcommand(&args) == Some("daemon") {
+        DispatchMode::Native
+    } else {
+        subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub))
+    };
     let native = native::Command::identify(&args, requested);
     // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
     let mode = if native.is_some() {

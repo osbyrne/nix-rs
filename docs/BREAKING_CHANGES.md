@@ -8,6 +8,26 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Standalone daemon and store selection
+
+Previously `nix-rs daemon` passed through to upstream Nix and `daemon`
+aliased the local store for native metadata, copy and GC operations.
+Now `nix-rs daemon` runs the Rust serve protocol. `path-info --store daemon`
+and `copy --from daemon` or `--to daemon` connect to the nix-rs socket.
+`store gc --store daemon` fails because the service does not expose GC.
+Use `local` for direct store access, including GC. Keep upstream worker
+clients on their original daemon socket. Rust callers matching
+`StoreEndpoint` exhaustively must handle `Unix(PathBuf)`.
+
+The serve endpoint now rejects dumps of unregistered paths and conflicting
+imports. Register objects before export and send the original contents
+when repeating an import. Split large queries into batches within the
+[serve request limits](ADRs/0022-standalone-store-daemon.md).
+
+`NIX_RS_NO_BOOTSTRAP=1` is opt-in. It supersedes shadow configuration
+and requires a remote `nix-rs` for SSH copy. Unset it for bootstrap
+passthrough or shadow comparisons.
+
 ### macOS native build sandbox
 
 Previously `SandboxMode::default()` returned `Disabled` on macOS. It now returns

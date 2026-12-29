@@ -10,6 +10,7 @@ use nix_rs_core::{hash::HashAlgorithm, nar, FileIngestionMethod};
 pub enum Command {
     Build,
     Copy,
+    Daemon,
     Develop,
     Eval(Result<Box<super::eval::Expression>, String>),
     HashFile,
@@ -36,6 +37,9 @@ enum Format {
 impl Command {
     pub fn identify(args: &[OsString], mode: nix_rs_core::DispatchMode) -> Option<Self> {
         let group = super::command_index(args)?;
+        if args[group] == "daemon" {
+            return Some(Self::Daemon);
+        }
         if args[group] == "eval" {
             return super::eval::identify(args, group, mode);
         }
@@ -84,6 +88,9 @@ impl Command {
         terminal: bool,
         shadow_stdin: Option<std::process::ChildStdin>,
     ) -> Result<(), String> {
+        if matches!(self, Self::Daemon) {
+            return super::daemon::run(args);
+        }
         if matches!(self, Self::Build) {
             return super::build::run(args, out);
         }
@@ -170,6 +177,7 @@ impl Command {
                 "--help" => {
                     let usage = match self {
                         Self::Build
+                        | Self::Daemon
                         | Self::Copy
                         | Self::Develop
                         | Self::Eval(_)

@@ -6,6 +6,8 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
+- Standalone native routing with `NIX_RS_NO_BOOTSTRAP=1`, offline stage-2 verification and isolated Linux integration tests.
+- Multi-user `nix-rs daemon` with concurrent store reads, NAR exports and optional same-UID imports on Linux. See [ADR 0022](docs/ADRs/0022-standalone-store-daemon.md).
 - Native daily-driver CLI commands `nix-rs shell`, `nix-rs run`, `nix-rs copy`, and `nix-rs store gc`:
   - `nix-rs-store::gc` (`collect_garbage`, `discover_gc_roots`, `parse_size`, `remove_path_force`): direct/indirect/profile/temproot GC root discovery, transitive closure marking, reverse-topological SCC deletion with transactional SQLite `Refs` referential-integrity guards, `--dry-run` (read-only), `--max SIZE`, `--keep-derivations`, `--keep-outputs`, and `--json`.
   - `nix-rs-store::copy` & `nix-rs-store::ssh_serve` (`StoreEndpoint`, `copy_paths`, `SecretKey`, `ServeClient`, `serve_local_store`, plus `nix-rs internal serve`): topological closure copy across local stores, `file://` binary caches (zstd/xz/none + Ed25519 signing/verification), HTTP(S) binary caches (`GET` pull and `HEAD`/`PUT` push), and `ssh://` / `ssh-ng://` stores speaking the Nix `nix-store --serve` wire protocol.
@@ -37,6 +39,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 - Streaming NAR encoder and validating event decoder, streaming SHA-2 sinks, and byte-for-byte shadow verification with CPU and peak RSS telemetry.
 
 ### Changed
+- `daemon` now selects a Unix socket for `path-info` and `copy`. Use `local` for direct access and GC. `StoreEndpoint` gained a `Unix` variant. Serve requests validate registration, conflicting contents and batch sizes. See [migration notes](docs/BREAKING_CHANGES.md).
 - Native macOS builders now default to `SandboxMode::DarwinSeatbelt`. Rust callers with exhaustive matches must handle the new variant. NAR and CAS imports share an APFS clonefile path and retain streamed duplicates if sharing fails. See the [migration notes](docs/BREAKING_CHANGES.md) and [ADR 0021](docs/ADRs/0021-darwin-seatbelt-and-apfs.md).
 - `nix-rs copy` (for local, `file://`, `http(s)://`, and `ssh://`/`ssh-ng://` endpoints) and `nix-rs store gc` (for local stores) now run natively by default under the `store` subsystem; unsupported store schemes (`s3://`), remote `store gc` targets, and registry installables remain `Passthrough`. `nix-rs shell` and `nix-rs run` opt into native execution under `NIX_RS_NATIVE=build` (or `NIX_RS_NATIVE=shell,run`). `nix_rs_store::NarInfoConfig` gained `check_sigs: bool` (default `true`). See [migration notes](docs/BREAKING_CHANGES.md) and [compatibility matrix](docs/COMPAT_MATRIX.md).
 - `print-dev-env` and `develop` are now classified under the `eval` subsystem and default to `Native` dispatch for explicit flake references, `--file`/`-f`, `--expr`, local `.drv` paths, and saved `--profile` files (registry installables remain `Passthrough`). See [migration notes](docs/BREAKING_CHANGES.md) and [compatibility matrix](docs/COMPAT_MATRIX.md#development-shells-print-dev-env--develop).

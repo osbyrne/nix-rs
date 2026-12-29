@@ -6,6 +6,7 @@
 
 pub mod cas;
 pub mod copy;
+pub mod daemon;
 pub mod db;
 pub mod gc;
 pub mod narinfo;

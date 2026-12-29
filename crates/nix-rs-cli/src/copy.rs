@@ -1,5 +1,5 @@
 //! Native `nix-rs copy` implementation supporting local stores, `file://`
-//! binary caches, HTTP(S) binary caches, and `ssh://` / `ssh-ng://` stores.
+//! binary caches, HTTP(S) binary caches, Unix daemons and SSH stores.
 
 use crate::build::{
     evaluate_file_or_expr_target, evaluate_flake_target, looks_like_drv_installable,
@@ -447,6 +447,14 @@ fn resolve_copy_targets(
     store_dir: &str,
 ) -> Result<Vec<StorePath>, String> {
     if opts.all {
+        if let StoreEndpoint::Unix(socket) = from {
+            let mut client = nix_rs_store::daemon::connect(socket)?;
+            let dir = client.daemon_store_dir()?;
+            return Ok(client
+                .daemon_path_infos(&dir, nix_rs_store::daemon::PathQuery::All, &[])?
+                .into_keys()
+                .collect());
+        }
         return query_all_local_paths(from);
     }
 

@@ -2009,33 +2009,53 @@ fn render_structured_attrs_sh(
     sh
 }
 
+fn bash_supports_v4(path: &Path) -> bool {
+    Command::new(path)
+        .args(["-c", "[ \"${BASH_VERSINFO[0]:-0}\" -ge 4 ]"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn find_bash(hint: Option<&Path>) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    let mut push_candidate = |p: PathBuf| {
+        if p.is_file() && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
     if let Some(p) = hint {
         let is_bash = p
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == "bash" || n.starts_with("bash-"));
-        if is_bash && p.is_file() {
-            return Ok(p.to_path_buf());
+        if is_bash {
+            push_candidate(p.to_path_buf());
         }
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let candidate = dir.join("bash");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
+            push_candidate(dir.join("bash"));
         }
     }
     for fallback in [
         "/run/current-system/sw/bin/bash",
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
         "/usr/bin/bash",
         "/bin/bash",
     ] {
-        let p = Path::new(fallback);
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
+        push_candidate(PathBuf::from(fallback));
+    }
+
+    if let Some(modern) = candidates.iter().find(|p| bash_supports_v4(p)) {
+        return Ok(modern.clone());
+    }
+    if let Some(first) = candidates.into_iter().next() {
+        return Ok(first);
     }
     Err("unable to locate a `bash` binary for devShell environment setup".into())
 }

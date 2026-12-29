@@ -2,6 +2,8 @@
 
 <img src="docs/logo.png" alt="nix-rs logo" width="240" />
 
+[Landing Page & Benchmarks](https://osbyrne.github.io/nix-rs/) · [Compatibility Matrix](docs/COMPAT_MATRIX.md) · [Unsafe Audit](docs/UNSAFE_AUDIT.md)
+
 A high-performance, mostly drop-in Rust rewrite of Nix, built incrementally via the **Strangler Fig** pattern and compiled with [Forge](https://github.com/0xtlt/forge) (zero LLVM).
 
 ## Goals

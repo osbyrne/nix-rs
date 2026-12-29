@@ -1,7 +1,8 @@
 //! Native `nix-rs path-info` implementation backed by `nix-rs-store`'s
-//! read-only WAL-friendly SQLite reader.
+//! read-only WAL-friendly SQLite reader or the nix-rs Unix service.
 
 use nix_rs_core::StorePath;
+use nix_rs_store::daemon::{self, PathQuery};
 use nix_rs_store::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, LocalStoreReader,
     StoreConfig, ValidPathInfo,
@@ -53,7 +54,7 @@ fn parse_store_config(spec: Option<&str>) -> Result<StoreConfig, String> {
         return Ok(StoreConfig::from_env());
     };
     match spec {
-        "" | "auto" | "daemon" | "local" => Ok(StoreConfig::from_env()),
+        "" | "auto" | "local" => Ok(StoreConfig::from_env()),
         other => {
             if let Some(query) = other.strip_prefix("local?") {
                 let mut root: Option<PathBuf> = None;
@@ -248,9 +249,21 @@ pub fn run(
         );
     }
 
-    let cfg = parse_store_config(opts.store_spec.as_deref())?;
-    let reader = LocalStoreReader::open(cfg).map_err(|e| e.to_string())?;
-    let store_dir = reader.store_dir().to_owned();
+    let spec = opts.store_spec.as_deref();
+    enum Source {
+        Local(LocalStoreReader),
+        Daemon(daemon::Client),
+    }
+    let mut source = match crate::daemon::path_info_socket(spec) {
+        Some(socket) => Source::Daemon(daemon::connect(&socket)?),
+        None => Source::Local(
+            LocalStoreReader::open(parse_store_config(spec)?).map_err(|e| e.to_string())?,
+        ),
+    };
+    let store_dir = match &mut source {
+        Source::Daemon(client) => client.daemon_store_dir()?,
+        Source::Local(reader) => reader.store_dir().to_owned(),
+    };
 
     // Resolve all CLI path arguments into validated StorePaths.
     let mut requested = Vec::with_capacity(opts.paths.len());
@@ -262,32 +275,26 @@ pub fn run(
         }
     }
 
-    // Load metadata from the SQLite store DB.
-    let (target_infos, closure_graph) = if opts.all {
-        let all_infos = reader
-            .query_all_valid_path_infos()
-            .map_err(|e| e.to_string())?;
-        (all_infos, None)
-    } else if opts.recursive {
-        let closure = reader
-            .query_closure(&requested)
-            .map_err(|e| e.to_string())?;
-        (closure, None)
-    } else if opts.show_closure_size {
-        let closure = reader
-            .query_closure(&requested)
-            .map_err(|e| e.to_string())?;
+    let query = if opts.all {
+        PathQuery::All
+    } else if opts.recursive || opts.show_closure_size {
+        PathQuery::Closure
+    } else {
+        PathQuery::Paths
+    };
+    let infos = match source {
+        Source::Daemon(mut client) => client.daemon_path_infos(&store_dir, query, &requested)?,
+        Source::Local(reader) => query.execute(&reader, &requested)?,
+    };
+    let (target_infos, closure_graph) = if opts.show_closure_size && !opts.recursive && !opts.all {
         let mut selected = BTreeMap::new();
         for p in &requested {
-            if let Some(info) = closure.get(p) {
+            if let Some(info) = infos.get(p) {
                 selected.insert(p.clone(), info.clone());
             }
         }
-        (selected, Some(closure))
+        (selected, Some(infos))
     } else {
-        let infos = reader
-            .query_path_infos(&requested)
-            .map_err(|e| e.to_string())?;
         (infos, None)
     };
 

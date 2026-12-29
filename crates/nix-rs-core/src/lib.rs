@@ -18,6 +18,11 @@ pub use store_path::{
 /// Standard Nix store directory prefix.
 pub const DEFAULT_STORE_DIR: &str = "/nix/store";
 
+/// Standalone operation forbids both local and remote bootstrap commands.
+pub fn no_bootstrap() -> bool {
+    std::env::var_os("NIX_RS_NO_BOOTSTRAP").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 /// Subsystems tracked by the Strangler Fig router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Subsystem {

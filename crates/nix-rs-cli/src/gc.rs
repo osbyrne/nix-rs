@@ -164,7 +164,8 @@ fn build_gc_config(opts: &GcCliOptions) -> Result<GcConfig, String> {
         .unwrap_or_else(|| DEFAULT_STORE_DIR.to_owned());
 
     let mut cfg = match opts.store_spec.as_deref() {
-        None | Some("" | "auto" | "local" | "daemon") => GcConfig::from_env(),
+        Some("daemon") => return Err("daemon GC is unsupported; specify a local store".into()),
+        None | Some("" | "auto" | "local") => GcConfig::from_env(),
         Some(other) => {
             if let Some(query) = other.strip_prefix("local?") {
                 let mut root: Option<PathBuf> = None;

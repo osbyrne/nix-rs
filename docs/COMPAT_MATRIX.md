@@ -6,7 +6,8 @@
 | `hash path` | Native | NAR by default, or file bytes via `--mode flat`. Accepts `--type` or `--algo` and `--format sri\|base16\|nix32\|base64`. |
 | `nar pack`, `nar dump-path` | Native | One path, binary NAR on stdout. The alias omits the upstream deprecation warning. |
 | `derivation show` | Native | Local `.drv` files, Nix 2.35 JSON version 4. Supports multiple paths, `--stdin`, `-r` or `--recursive`, `--pretty` and `--no-pretty`. |
-| `path-info` | Native | Local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
+| `daemon` | Native | Foreground Unix store service with group access. Supports serve queries, NAR export and optional Linux same-UID imports. Upstream worker IPC, remote builds and GC are unsupported. |
+| `path-info` | Native | Rust daemon (`daemon` or `unix:///path/to/socket`) or local SQLite store DB reader (`db.sqlite`, WAL read-only). Supports store paths, symlinks into `/nix/store`, `--all`, `--stdin`, `-r`/`--recursive`, `-s`/`--size`, `-S`/`--closure-size`, `-h`/`--human-readable`, `--sigs`, `--json`, `--json-format 1\|2\|3`, `--pretty`/`--no-pretty`, and local `--store` roots. |
 | `flake metadata --json` | Passthrough | Opt in with `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher` for local path and Git flakes with current v7 locks. |
 | `eval` (`--expr`, `--file`, `--impure`, `-I`) | Native | Pure and `--impure` `--expr` and `--file`/`-f` evaluations in plain, `--json`, or `--raw` output with file `import`/`scopedImport`, `NIX_PATH`/`-I`/`<nixpkgs>` lookup, full `nixpkgs/lib` builtins, string contexts, and derivation instantiation. Registry installables and `search` remain Passthrough. |
 | `eval .#attr` | Native | Explicit local, path, Git and GitHub references, v7 locks, follows and non-flake inputs. Plain, JSON, raw and `--apply`. |
@@ -14,7 +15,7 @@
 | `flake show`, `flake check` | Passthrough | Opt in using `NIX_RS_NATIVE=fetcher` or `NIX_RS_SHADOW=fetcher`. Native checking evaluates schemas without building. |
 | `build` (`.drv`, explicit flakes, `-f`, `--expr`) | Passthrough | Opt in with `NIX_RS_NATIVE=build` (e.g. `NIX_RS_NATIVE=eval,fetcher,store,build`) or `NIX_RS_SHADOW=build` for end-to-end native evaluation, top-down HTTP/2 binary cache substitution, parallel Linux or macOS sandbox builds, and atomic `result` symlinks. Registry installables (e.g. `nixpkgs#hello`) and remote `--store` URLs remain Passthrough. |
 | `shell`, `run` | Passthrough | Opt in with `NIX_RS_NATIVE=build` (or `NIX_RS_NATIVE=shell,run`). Realizes explicit flakes, apps (`apps.<sys>.<name>`), packages (`meta.mainProgram`/`pname`/`name`), `-f`/`--file`, `--expr`, `.drv`, and direct store paths, propagates `propagated-user-env-packages`, handles `-i`/`-k`/`-u`/`-c`/`--`, and preserves child exit codes. Registry installables remain Passthrough. |
-| `copy` | Native | Local stores (`local`, `local?root=DIR`, `/DIR`), `file://` binary caches, HTTP(S) binary caches (`GET` pull + `HEAD`/`PUT` push with Ed25519 signing/verification), and `ssh://`/`ssh-ng://` via Nix `nix-store --serve` wire protocol. Supports `--no-check-sigs`, `--no-recursive`, `--all`, `--stdin`, `-s`, `--derivation`, and explicit flake/file/expr installables. `s3://` and registry installables remain Passthrough. |
+| `copy` | Native | Rust daemon sockets, local stores (`local`, `local?root=DIR`, `/DIR`), `file://` binary caches, HTTP(S) binary caches (`GET` pull + `HEAD`/`PUT` push with Ed25519 signing/verification), and `ssh://`/`ssh-ng://` via Nix `nix-store --serve` wire protocol. Supports `--no-check-sigs`, `--no-recursive`, `--all`, `--stdin`, `-s`, `--derivation`, and explicit flake/file/expr installables. `s3://` and registry installables remain Passthrough. |
 | `store gc` | Native | Local store GC root traversal (`gcroots/` direct & indirect, `profiles/`, `temproots/`), transitive closure marking, reverse-topological deletion with SQLite `Refs` integrity checks, `--dry-run`, `--max SIZE`, `--keep-derivations`, `--keep-outputs`, `--json`, and local `--store` roots. Remote `--store` URIs remain Passthrough. |
 | Other store operations | Passthrough | Bootstrap Nix handles remaining `store ...` subcommands (such as `store verify`, `store repair`, `store optimise`). |
 | Other derivation operations | Passthrough | Bootstrap Nix handles `derivation add`. |
@@ -201,6 +202,13 @@ host `/nix/store` backing when `--store` is omitted). Registry installables
 (e.g. `nixpkgs#hello`) and remote `--store` URLs remain passthrough. See
 [ADR 0016](ADRs/0016-derivation-dag-scheduler-and-linux-sandbox.md) and
 [ADR 0019](ADRs/0019-end-to-end-native-build-pipeline.md).
+
+## Standalone mode
+
+`NIX_RS_NO_BOOTSTRAP=1` selects native implementations for every supported
+operation, including explicit flakes and builds. Rows marked Passthrough
+without a native implementation fail locally. Status reports the bootstrap
+as disabled. See the [standalone instructions](../README.md#standalone-operation).
 
 ## Store copy and garbage collection
 

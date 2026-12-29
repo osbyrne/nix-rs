@@ -2,6 +2,7 @@
 
 mod build;
 mod copy;
+mod daemon;
 mod derivation;
 mod dev;
 mod eval;
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use nix_rs_core::{DispatchMode, Subsystem};
+use nix_rs_core::{no_bootstrap, DispatchMode, Subsystem};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -62,6 +63,12 @@ impl RouterConfig {
                     modes.insert(sub, DispatchMode::Native);
                 }
             }
+        }
+
+        // A shadow comparison also executes upstream Nix. Standalone mode
+        // takes precedence over both per-subsystem overrides.
+        if no_bootstrap() {
+            modes.values_mut().for_each(|mode| *mode = DispatchMode::Native);
         }
 
         let telemetry = matches!(
@@ -146,7 +153,7 @@ fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
         "nar" => Some(Subsystem::Nar),
         "derivation" => Some(Subsystem::Derivation),
         "flake" => Some(Subsystem::Fetcher),
-        "path-info" | "store" | "copy" => Some(Subsystem::Store),
+        "daemon" | "path-info" | "store" | "copy" => Some(Subsystem::Store),
         "eval" | "search" | "print-dev-env" | "develop" => Some(Subsystem::Eval),
         "build" | "shell" | "run" => Some(Subsystem::Build),
         _ => None,
@@ -154,6 +161,9 @@ fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
 }
 
 fn resolve_bootstrap_nix() -> Result<PathBuf, String> {
+    if no_bootstrap() {
+        return Err("NIX_RS_NO_BOOTSTRAP=1 forbids bootstrap Nix".into());
+    }
     if let Some(explicit) = env::var_os("NIX_RS_BOOTSTRAP_NIX") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
@@ -220,6 +230,7 @@ fn handle_internal(args: &[OsString], cfg: &RouterConfig) -> ExitCode {
             let nix_res = resolve_bootstrap_nix();
             let (nix_path_str, nix_ver) = match &nix_res {
                 Ok(p) => (p.display().to_string(), bootstrap_nix_version(p)),
+                Err(_) if no_bootstrap() => ("disabled".into(), "disabled".into()),
                 Err(e) => (format!("ERROR: {e}"), "missing".to_string()),
             };
 
@@ -393,9 +404,19 @@ fn main() -> ExitCode {
         return handle_internal(&args[1..], &cfg);
     }
 
+    if no_bootstrap() && args.len() == 1 && args[0] == "--version" {
+        println!("nix-rs {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
     let subsystem = classify_subcommand(&args);
     let start = Instant::now();
-    let requested = subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub));
+    // A long-running listener cannot be shadowed against a second daemon.
+    let requested = if first_subcommand(&args) == Some("daemon") {
+        DispatchMode::Native
+    } else {
+        subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub))
+    };
     let native = native::Command::identify(&args, requested);
     // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
     let mode = if native.is_some() {
@@ -427,6 +448,9 @@ fn main() -> ExitCode {
                 .and(out.flush().map_err(|e| e.to_string()))
                 .map(|_| 0)
         }
+        _ if no_bootstrap() => Err(format!(
+            "unsupported native invocation for '{subcommand}': NIX_RS_NO_BOOTSTRAP=1 forbids fallback to bootstrap Nix"
+        )),
         _ => resolve_bootstrap_nix().and_then(|nix| run_passthrough(&nix, &args)),
     };
     let exit_code = match result {

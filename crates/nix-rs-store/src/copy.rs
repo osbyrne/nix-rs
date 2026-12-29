@@ -4,8 +4,8 @@
 
 use crate::narinfo::compute_fingerprint;
 use crate::ssh_serve::{
-    decode_nar_and_hash, open_or_init_store_db, register_valid_paths_in_sqlite, SshOptions,
-    SshServeSession,
+    decode_nar_and_hash, open_or_init_store_db, register_valid_paths_in_sqlite, ServeClient,
+    SshOptions, SshServeSession,
 };
 use crate::{
     topo_sort_paths, unpack_nar, Deduplication, LocalStoreReader, NarInfo, NarInfoClient,
@@ -87,11 +87,13 @@ impl CopyCompression {
 /// Parsed Nix store URI for `--from` / `--to` endpoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreEndpoint {
-    /// Local host store (`local`/`auto`/`daemon`) or chroot local store (`local?root=DIR` or `/DIR`).
+    /// Local host store (`local`/`auto`) or chroot local store (`local?root=DIR` or `/DIR`).
     Local {
         root: Option<PathBuf>,
         store_dir: String,
     },
+    /// A nix-rs daemon socket (`unix:///path/to/socket` or `daemon`).
+    Unix(PathBuf),
     /// Local filesystem binary cache (`file:///path/to/cache`).
     FileBinaryCache {
         dir: PathBuf,
@@ -126,13 +128,18 @@ impl StoreEndpoint {
         };
 
         match raw {
-            "" | "auto" | "local" | "daemon" => {
+            "daemon" => return Ok(Self::Unix(crate::daemon::default_socket())),
+            "" | "auto" | "local" => {
                 return Ok(Self::Local {
                     root: None,
                     store_dir,
                 });
             }
             _ => {}
+        }
+
+        if let Some(socket) = raw.strip_prefix("unix://") {
+            return Ok(Self::Unix(PathBuf::from(socket)));
         }
 
         if let Some(query) = raw.strip_prefix("local?") {
@@ -459,11 +466,11 @@ pub fn copy_paths(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport
         (StoreEndpoint::Local { .. }, StoreEndpoint::HttpBinaryCache { .. }) => {
             copy_local_to_http_cache(config, roots)
         }
-        (StoreEndpoint::Local { .. }, StoreEndpoint::Ssh { .. }) => {
-            copy_local_to_ssh(config, roots)
+        (StoreEndpoint::Local { .. }, StoreEndpoint::Unix(_) | StoreEndpoint::Ssh { .. }) => {
+            copy_serve(config, roots, true)
         }
-        (StoreEndpoint::Ssh { .. }, StoreEndpoint::Local { .. }) => {
-            copy_ssh_to_local(config, roots)
+        (StoreEndpoint::Unix(_) | StoreEndpoint::Ssh { .. }, StoreEndpoint::Local { .. }) => {
+            copy_serve(config, roots, false)
         }
         _ => {
             // General N×N bridge (e.g. HTTP -> file://, SSH -> HTTP, SSH -> SSH):
@@ -1122,9 +1129,19 @@ fn copy_local_to_http_cache(
     })
 }
 
-fn copy_local_to_ssh(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport, String> {
-    let (src_phys, ordered, infos) =
-        load_local_source_graph(&config.from, roots, config.recursive)?;
+fn copy_serve(config: &CopyConfig, roots: &[StorePath], push: bool) -> Result<CopyReport, String> {
+    let endpoint = if push { &config.to } else { &config.from };
+    if let StoreEndpoint::Unix(socket) = endpoint {
+        let mut client = crate::daemon::connect(socket)?;
+        if client.daemon_store_dir()? != config.store_dir {
+            return Err("daemon and local store directories differ".into());
+        }
+        return if push {
+            push_paths(config, roots, &mut client)
+        } else {
+            pull_paths(config, roots, &mut client)
+        };
+    }
     let StoreEndpoint::Ssh {
         target,
         port,
@@ -1132,9 +1149,9 @@ fn copy_local_to_ssh(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
         ssh_key,
         compress,
         ..
-    } = &config.to
+    } = endpoint
     else {
-        return Err("expected SSH destination store".into());
+        return Err("expected a serve endpoint".into());
     };
 
     let ssh_opts = SshOptions {
@@ -1143,12 +1160,30 @@ fn copy_local_to_ssh(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
         ssh_key: ssh_key.clone(),
         compress: *compress,
         remote_store: remote_store.clone(),
-        write: true,
+        write: push,
         ssh_program: config.ssh_program.clone(),
     };
     let mut session = SshServeSession::connect(&ssh_opts)?;
 
-    let existing = session.client.query_valid_paths(
+    let report = if push {
+        push_paths(config, roots, &mut session.client)
+    } else {
+        pull_paths(config, roots, &mut session.client)
+    };
+    let closed = session.close();
+    let report = report?;
+    closed?;
+    Ok(report)
+}
+
+fn push_paths(
+    config: &CopyConfig,
+    roots: &[StorePath],
+    client: &mut ServeClient<impl io::Read, impl Write>,
+) -> Result<CopyReport, String> {
+    let (src_phys, ordered, infos) =
+        load_local_source_graph(&config.from, roots, config.recursive)?;
+    let existing = client.query_valid_paths(
         &config.store_dir,
         &ordered,
         config.substitute_on_destination,
@@ -1166,7 +1201,7 @@ fn copy_local_to_ssh(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
 
     if !missing.is_empty() {
         let mut bytes_sent = 0u64;
-        session.client.import_paths(missing.len(), |idx, writer| {
+        client.import_paths(missing.len(), |idx, writer| {
             let sp = &missing[idx];
             let info = infos[sp].clone();
             let src_path = src_phys.join(sp.base_name());
@@ -1183,54 +1218,33 @@ fn copy_local_to_ssh(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
         report.copied_paths = missing;
     }
 
-    session.close()?;
     Ok(report)
 }
 
-fn copy_ssh_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport, String> {
-    let StoreEndpoint::Ssh {
-        target,
-        port,
-        remote_store,
-        ssh_key,
-        compress,
-        ..
-    } = &config.from
-    else {
-        return Err("expected SSH source store".into());
-    };
+fn pull_paths(
+    config: &CopyConfig,
+    roots: &[StorePath],
+    client: &mut ServeClient<impl io::Read, impl Write>,
+) -> Result<CopyReport, String> {
     let (dst_phys, dst_db, dst_store_dir) = config
         .to
         .local_paths()
         .ok_or("expected local destination store")?;
 
-    let ssh_opts = SshOptions {
-        target: target.clone(),
-        port: *port,
-        ssh_key: ssh_key.clone(),
-        compress: *compress,
-        remote_store: remote_store.clone(),
-        write: false,
-        ssh_program: config.ssh_program.clone(),
-    };
-    let mut session = SshServeSession::connect(&ssh_opts)?;
-
     let closure_vec: Vec<StorePath> = if config.recursive {
-        session
-            .client
+        client
             .query_closure(&config.store_dir, roots)?
             .into_iter()
             .collect()
     } else {
         roots.to_vec()
     };
-    let infos = session
-        .client
+    let infos = client
         .query_path_infos(&config.store_dir, &closure_vec)?;
     for root in roots {
         if !infos.contains_key(root) {
             return Err(format!(
-                "path '{root}' is not valid on remote SSH store '{target}'"
+                "path '{root}' is not valid on the remote store"
             ));
         }
     }
@@ -1252,10 +1266,10 @@ fn copy_ssh_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
         let dest = dst_phys.join(sp.base_name());
         if fs::symlink_metadata(&dest).is_err() {
             let mut nar_buf = Vec::new();
-            let (actual_hash, actual_size) = session.client.dump_store_path_to(&sp, &mut nar_buf)?;
+            let (actual_hash, actual_size) = client.dump_store_path_to(&sp, &mut nar_buf)?;
             if info.nar_size > 0 && info.nar_size != actual_size {
                 return Err(format!(
-                    "SSH NAR size mismatch for '{sp}': expected {}, got {actual_size}",
+                    "Remote NAR size mismatch for '{sp}': expected {}, got {actual_size}",
                     info.nar_size
                 ));
             }
@@ -1263,13 +1277,13 @@ fn copy_ssh_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
                 && info.nar_hash.as_bytes().iter().any(|&b| b != 0)
                 && info.nar_hash.as_bytes() != actual_hash.as_bytes()
             {
-                return Err(format!("SSH NAR hash mismatch for '{sp}'"));
+                return Err(format!("Remote NAR hash mismatch for '{sp}'"));
             }
             info.nar_hash = actual_hash;
             info.nar_size = actual_size;
 
             let stage = tempfile::Builder::new()
-                .prefix(".nix-rs-ssh-")
+                .prefix(".nix-rs-serve-")
                 .tempdir_in(&dst_phys)
                 .map_err(|e| format!("creating staging dir: {e}"))?;
             let staged_root = stage.path().join("root");
@@ -1291,7 +1305,6 @@ fn copy_ssh_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyRep
         register_valid_paths_in_sqlite(&mut conn, &newly_copied)?;
     }
 
-    session.close()?;
     Ok(report)
 }
 

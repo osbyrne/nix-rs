@@ -204,19 +204,20 @@ impl LocalBuildStore {
     pub fn write_derivation(&self, path: &StorePath, drv: &Derivation) -> BuildResult<PathBuf> {
         let dest = self.local_physical_path(path);
         if fs::symlink_metadata(&dest).is_err() {
-            let bytes = drv.serialize();
-            let tmp = self
-                .physical_store_dir
-                .join(format!(".nix-rs-drv-{}-{}.tmp", std::process::id(), path.hash_part()));
-            fs::write(&tmp, &bytes)
-                .map_err(|e| BuildError::io(format!("writing '{}'", tmp.display()), e))?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
-            if let Err(e) = fs::rename(&tmp, &dest) {
-                let _ = fs::remove_file(&tmp);
-                if fs::symlink_metadata(&dest).is_err() {
-                    return Err(BuildError::io(format!("publishing '{}'", dest.display()), e));
+            // Concurrent evaluations can publish the same .drv. Never expose
+            // a partially written file or overwrite another publisher's result.
+            let publish = || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut tmp = tempfile::NamedTempFile::new_in(&self.physical_store_dir)?;
+                tmp.write_all(&drv.serialize())?;
+                tmp.as_file().set_permissions(fs::Permissions::from_mode(0o444))?;
+                match tmp.persist_noclobber(&dest) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(e) => Err(e.error),
                 }
-            }
+            };
+            publish().map_err(|e| BuildError::io(format!("publishing '{}'", dest.display()), e))?;
         }
         self.insert_derivation(path.clone(), drv.clone());
         Ok(dest)

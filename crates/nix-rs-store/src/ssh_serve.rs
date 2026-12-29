@@ -84,7 +84,11 @@ impl SshServeSession {
         cmd.arg("-x"); // Disable X11 forwarding
         cmd.arg("--").arg(&opts.target);
 
-        let mut remote_cmd = String::from("nix-store --serve");
+        let mut remote_cmd = String::from(if nix_rs_core::no_bootstrap() {
+            "NIX_RS_NO_BOOTSTRAP=1 nix-rs internal serve"
+        } else {
+            "nix-store --serve"
+        });
         if opts.write {
             remote_cmd.push_str(" --write");
         }

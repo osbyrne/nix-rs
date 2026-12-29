@@ -1535,6 +1535,14 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> Result<(), String> {
         }
     }
 
+    // Standalone builds have no upstream evaluator to populate the .drv
+    // files referenced by build --json and the local store's deriver records.
+    if nix_rs_core::no_bootstrap() {
+        for (path, drv) in &artifacts.derivations {
+            store.write_derivation(path, drv).map_err(|e| e.to_string())?;
+        }
+    }
+
     // Substitute cache hits top-down across the DAG and materialize eval artifacts
     // before handing any remaining uncached derivations to the Linux sandbox scheduler.
     prepare_and_substitute_dag(&targets, &artifacts, &store, &host_store_dir, &opts)?;

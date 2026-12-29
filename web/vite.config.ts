@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 
 const stylexHtmlPlugin = (): Plugin => {
   let outDir = "dist";
-  let base = "./";
+  let base = "/";
   return {
     name: "stylex-html",
     enforce: "post",
@@ -46,7 +46,7 @@ const stylexHtmlPlugin = (): Plugin => {
 };
 
 export default defineConfig({
-  base: process.env.VITE_BASE ?? "./",
+  base: "/",
   plugins: [
     stylex.vite({
       useCSSLayers: true,

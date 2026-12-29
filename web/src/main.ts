@@ -1,3 +1,7 @@
+import "@fontsource/cmu-serif/500.css";
+import "@fontsource/cmu-serif/500-italic.css";
+import "@fontsource/cmu-serif/700.css";
+import "@fontsource/cmu-serif/700-italic.css";
 import * as stylex from "@stylexjs/stylex";
 import { Effect, Layer, Schema } from "effect";
 import { Command, UiSchema } from "effect/ui";
@@ -112,11 +116,11 @@ function renderCodeBlock(
   },
 ) {
   const isCopied = model.copiedKey === opts.key;
-  return sx(h.div, stylex.props(styles.codeCard)).children(
-    sx(h.div, stylex.props(styles.codeCardHeader)).children(
-      sx(h.div, stylex.props(styles.codeCardMeta)).children(
-        opts.step ? sx(h.span, stylex.props(styles.stepBadge)).children(opts.step) : "",
-        sx(h.span, stylex.props(styles.codeCardTitle)).children(opts.title),
+  return h.div.children(
+    sx(h.div, stylex.props(styles.codeBlockHeader)).children(
+      sx(h.div, stylex.props(styles.codeBlockMeta)).children(
+        opts.step ? sx(h.span, stylex.props(styles.stepIndex)).children(`${opts.step}.`) : "",
+        sx(h.span, stylex.props(styles.codeBlockTitle)).children(opts.title),
       ),
       sx(h.button, stylex.props(styles.copyBtn, isCopied && styles.copyBtnDone))
         .attr("type", "button")
@@ -124,15 +128,15 @@ function renderCodeBlock(
         .children(isCopied ? "Copied" : "Copy"),
     ),
     sx(h.pre, stylex.props(styles.pre)).children(h.code.children(opts.code)),
-    opts.caption ? sx(h.p, stylex.props(styles.codeCardCaption)).children(opts.caption) : "",
+    opts.caption ? sx(h.p, stylex.props(styles.codeBlockCaption)).children(opts.caption) : "",
   );
 }
 
-function renderModeBadge(h: H, mode: DispatchMode) {
+function renderModeLabel(h: H, mode: DispatchMode) {
   return sx(
     h.span,
     stylex.props(
-      styles.modeBadge,
+      styles.modeText,
       mode === "Native" && styles.modeNative,
       mode === "Opt-in Native" && styles.modeOptIn,
       mode === "Passthrough" && styles.modePassthrough,
@@ -140,7 +144,7 @@ function renderModeBadge(h: H, mode: DispatchMode) {
   ).children(mode);
 }
 
-function renderBenchRow(h: H, row: BenchmarkCase, metric: BenchMetric) {
+function renderBenchRow(h: H, row: BenchmarkCase, metric: BenchMetric, index: number) {
   const nixVal = metric === "wall" ? row.nixWallMs : row.nixRssKb;
   const rsVal = metric === "wall" ? row.rsWallMs : row.rsRssKb;
   const maxVal = rsVal !== null ? Math.max(nixVal, rsVal) : nixVal;
@@ -155,7 +159,10 @@ function renderBenchRow(h: H, row: BenchmarkCase, metric: BenchMetric) {
         ? `${row.speedup?.toFixed(2)}×`
         : `${row.rssRatio?.toFixed(3)}×`;
 
-  return h.tr.children(
+  const isWin =
+    metric === "wall" ? (row.speedup ?? 0) >= 1 : (row.rssRatio ?? Number.POSITIVE_INFINITY) <= 1;
+
+  return sx(h.tr, stylex.props(index % 2 === 1 && styles.trAlt)).children(
     sx(h.td, stylex.props(styles.td, styles.tdMono)).children(row.label),
     sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdMuted)).children(row.check),
     sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdRight, styles.tdMuted)).children(
@@ -177,24 +184,20 @@ function renderBenchRow(h: H, row: BenchmarkCase, metric: BenchMetric) {
                 width: `${rsPct.toFixed(1)}%`,
               }),
             )
-          : sx(h.span, stylex.props(styles.modeBadge, styles.modeError)).children(
-              "missing <nix/fetchurl.nix>",
-            ),
+          : sx(h.span, stylex.props(styles.metricSubtle)).children("missing <nix/fetchurl.nix>"),
       ),
     ),
-    sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdRight)).children(
-      row.status === "error"
-        ? sx(h.span, stylex.props(styles.modeBadge, styles.modeError)).children(deltaText)
-        : sx(
-            h.span,
-            stylex.props(
-              metric === "wall" && (row.speedup ?? 0) >= 1
-                ? styles.accentPill
-                : metric === "rss" && (row.rssRatio ?? 1) <= 1
-                  ? styles.accentPill
-                  : styles.neutralPill,
-            ),
-          ).children(deltaText),
+    sx(h.td, stylex.props(styles.td, styles.tdRight)).children(
+      sx(
+        h.span,
+        stylex.props(
+          row.status === "error"
+            ? styles.metricSubtle
+            : isWin
+              ? styles.metricWin
+              : styles.metricMuted,
+        ),
+      ).children(deltaText),
     ),
   );
 }
@@ -275,27 +278,17 @@ const App = Html.component({
         sx(h.section, stylex.props(styles.hero))
           .attr("id", "top")
           .children(
-            sx(h.div, stylex.props(styles.heroTop)).children(
-              sx(h.div, stylex.props(styles.heroCopy)).children(
-                sx(h.p, stylex.props(styles.eyebrow)).children("v0.1.5 · Strangler Fig Rewrite"),
-                sx(h.h1, stylex.props(styles.heroTitle)).children(
-                  "Drop-in, bit-for-bit compatible Rust rewrite of Nix.",
-                ),
-                sx(h.p, stylex.props(styles.heroLead)).children(
-                  "Exact derivation hashes keep cache.nixos.org intact while replacing C++ bottlenecks one verified subsystem at a time.",
-                ),
-              ),
-              sx(h.img, stylex.props(styles.heroLogo)).attrs({
-                src: LOGO_SRC,
-                alt: "nix-rs rusted snowflake logo",
-                width: "132",
-                height: "132",
-              }),
+            sx(h.h1, stylex.props(styles.heroTitle)).children(
+              "Drop-in, bit-for-bit compatible Rust rewrite of Nix.",
             ),
-            sx(h.div, stylex.props(styles.metricStrip)).children(
+            sx(h.p, stylex.props(styles.heroLead)).children(
+              "Exact derivation hashes keep cache.nixos.org intact while replacing C++ bottlenecks one verified subsystem at a time.",
+            ),
+            sx(h.ul, stylex.props(styles.bulletList)).children(
               ...HERO_METRICS.map((m) =>
-                sx(h.div, stylex.props(styles.metricCell)).children(
+                sx(h.li, stylex.props(styles.bulletItem)).children(
                   sx(h.span, stylex.props(styles.metricValue)).children(m.value),
+                  " — ",
                   sx(h.span, stylex.props(styles.metricLabel)).children(m.label),
                 ),
               ),
@@ -320,15 +313,17 @@ const App = Html.component({
             sx(h.p, stylex.props(styles.sectionIntro)).children(
               "Adopt incrementally without modifying your host Nix installation. Start by inspecting status, compare outputs via ShadowVerify, opt in to native builds, or turn off bootstrap Nix entirely.",
             ),
-            sx(h.div, stylex.props(styles.quickstartList)).children(
+            sx(h.ul, stylex.props(styles.itemList)).children(
               ...QUICKSTART_STEPS.map((s) =>
-                renderCodeBlock(h, model, {
-                  key: s.id,
-                  step: s.step,
-                  title: s.title,
-                  code: s.command,
-                  caption: s.caption,
-                }),
+                sx(h.li, stylex.props(styles.bulletItem)).children(
+                  renderCodeBlock(h, model, {
+                    key: s.id,
+                    step: s.step,
+                    title: s.title,
+                    code: s.command,
+                    caption: s.caption,
+                  }),
+                ),
               ),
             ),
           ),
@@ -346,31 +341,31 @@ const App = Html.component({
               ),
               " on Linux-x86_64 (",
               sx(h.code, stylex.props(styles.inlineCode)).children("air"),
-              "). Gray bars show upstream Nix; rust bars show ",
+              "). Muted grey bars show upstream Nix; high-contrast bars show ",
               sx(h.code, stylex.props(styles.inlineCode)).children("nix-rs"),
               " (shorter is faster).",
             ),
-            sx(h.div, stylex.props(styles.painGrid)).children(
+            sx(h.ul, stylex.props(styles.itemList)).children(
               ...PAIN_POINTS.map((p) => {
                 const maxVal = Math.max(p.nixValue, p.rsValue);
                 const nixPct = Math.max(2, (p.nixValue / maxVal) * 100);
                 const rsPct = Math.max(2, (p.rsValue / maxVal) * 100);
-                return sx(h.article, stylex.props(styles.painCard)).children(
+                return sx(h.li, stylex.props(styles.bulletItem)).children(
                   sx(h.div, stylex.props(styles.painHeader)).children(
                     sx(h.div, stylex.props(styles.painTitleRow)).children(
-                      sx(h.span, stylex.props(styles.stepBadge)).children(p.index),
+                      sx(h.span, stylex.props(styles.stepIndex)).children(`${p.index}.`),
                       sx(h.h3, stylex.props(styles.painTitle)).children(p.pain),
                     ),
-                    sx(h.div, stylex.props(styles.painBadges)).children(
-                      sx(h.span, stylex.props(styles.accentPill)).children(p.speedupBadge),
-                      sx(h.span, stylex.props(styles.neutralPill)).children(p.rssBadge),
+                    sx(h.span, stylex.props(styles.painMetrics)).children(
+                      sx(h.span, stylex.props(styles.painMetricStrong)).children(p.speedupBadge),
+                      ` · ${p.rssBadge}`,
                     ),
                   ),
                   sx(h.p, stylex.props(styles.painBody)).children(
-                    sx(h.strong, stylex.props(styles.painStrong)).children("Problem: "),
+                    sx(h.strong, stylex.props(styles.strong)).children("Problem: "),
                     p.cause,
                     " ",
-                    sx(h.strong, stylex.props(styles.painStrong)).children("Fix: "),
+                    sx(h.strong, stylex.props(styles.strong)).children("Fix: "),
                     p.fix,
                   ),
                   sx(h.div, stylex.props(styles.barGroup)).children(
@@ -397,7 +392,7 @@ const App = Html.component({
                       ),
                     ),
                   ),
-                  sx(h.div, stylex.props(styles.painSource)).children(p.source),
+                  sx(h.div, stylex.props(styles.metaNote)).children(p.source),
                 );
               }),
             ),
@@ -458,7 +453,7 @@ const App = Html.component({
                   ),
                 ),
                 h.tbody.children(
-                  ...benchRows.map((row) => renderBenchRow(h, row, model.benchMetric)),
+                  ...benchRows.map((row, idx) => renderBenchRow(h, row, model.benchMetric, idx)),
                 ),
               ),
             ),
@@ -484,11 +479,13 @@ const App = Html.component({
               sx(h.code, stylex.props(styles.inlineCode)).children(".drv"),
               " path parity on every commit.",
             ),
-            renderCodeBlock(h, model, {
-              key: "repro",
-              title: "Oracle & benchmark harness",
-              code: REPRODUCE_SNIPPET,
-            }),
+            sx(h.div, stylex.props(styles.standaloneCodeBlock)).children(
+              renderCodeBlock(h, model, {
+                key: "repro",
+                title: "Oracle & benchmark harness",
+                code: REPRODUCE_SNIPPET,
+              }),
+            ),
           ),
 
         sx(h.section, stylex.props(styles.section))
@@ -540,15 +537,15 @@ const App = Html.component({
                       ),
                     ),
                     h.tbody.children(
-                      ...visibleCompat.map((row) =>
-                        h.tr.children(
+                      ...visibleCompat.map((row, idx) =>
+                        sx(h.tr, stylex.props(idx % 2 === 1 && styles.trAlt)).children(
                           sx(h.td, stylex.props(styles.td)).children(
                             sx(h.div, stylex.props(styles.tdMono)).children(row.command),
-                            sx(h.div, stylex.props(styles.painSource)).children(
+                            sx(h.div, stylex.props(styles.metaNote)).children(
                               `${row.subsystem} · ${row.activation}`,
                             ),
                           ),
-                          sx(h.td, stylex.props(styles.td)).children(renderModeBadge(h, row.mode)),
+                          sx(h.td, stylex.props(styles.td)).children(renderModeLabel(h, row.mode)),
                           sx(h.td, stylex.props(styles.td)).children(
                             sx(h.div, stylex.props(styles.tdMuted)).children(row.flags),
                             h.div.children(row.notes),
@@ -560,14 +557,14 @@ const App = Html.component({
             ),
 
             sx(h.h3, stylex.props(styles.subHeading)).children("Ecosystem compatibility"),
-            sx(h.div, stylex.props(styles.ecoGrid)).children(
+            sx(h.ul, stylex.props(styles.bulletList)).children(
               ...ECOSYSTEM_COMPAT.map((eco) =>
-                sx(h.article, stylex.props(styles.ecoCard)).children(
-                  sx(h.div, stylex.props(styles.ecoHeader)).children(
-                    sx(h.span, stylex.props(styles.ecoTitle)).children(eco.name),
-                    sx(h.span, stylex.props(styles.neutralPill)).children(eco.status),
-                  ),
-                  sx(h.p, stylex.props(styles.ecoBody)).children(eco.detail),
+                sx(h.li, stylex.props(styles.bulletItem)).children(
+                  sx(h.strong, stylex.props(styles.strong)).children(eco.name),
+                  " ",
+                  sx(h.span, stylex.props(styles.statusInline)).children(`(${eco.status})`),
+                  " — ",
+                  eco.detail,
                 ),
               ),
             ),
@@ -582,26 +579,18 @@ const App = Html.component({
             sx(h.p, stylex.props(styles.sectionIntro)).children(
               "nix-rs migrates Nix safely one subsystem at a time. No command flips its default to Native until it passes byte-for-bit differential verification with measurable speed and memory gains.",
             ),
-            sx(h.div, stylex.props(styles.stranglerGrid)).children(
-              ...STRANGLER_STAGES.flatMap((stage, idx) => {
-                const isLast = idx === STRANGLER_STAGES.length - 1;
-                const card = sx(
-                  h.article,
-                  stylex.props(styles.stranglerCard, isLast && styles.stranglerCardNative),
-                ).children(
-                  sx(h.div, stylex.props(styles.stranglerStep)).children(stage.badge),
-                  sx(h.div, stylex.props(styles.stranglerTitle)).children(stage.mode),
-                  sx(h.div, stylex.props(styles.stranglerTrigger)).children(stage.trigger),
-                  sx(h.p, stylex.props(styles.stranglerDesc)).children(stage.description),
-                );
-                if (isLast) return [card];
-                return [
-                  card,
-                  sx(h.div, stylex.props(styles.stranglerArrow))
-                    .attr("aria-hidden", "true")
-                    .children("→"),
-                ];
-              }),
+            sx(h.ul, stylex.props(styles.itemListCompact)).children(
+              ...STRANGLER_STAGES.map((stage) =>
+                sx(h.li, stylex.props(styles.bulletItem)).children(
+                  h.div.children(
+                    sx(h.span, stylex.props(styles.stageTitle)).children(stage.mode),
+                    sx(h.span, stylex.props(styles.stageMeta)).children(
+                      `${stage.badge} · ${stage.trigger}`,
+                    ),
+                  ),
+                  sx(h.p, stylex.props(styles.stageDesc)).children(stage.description),
+                ),
+              ),
             ),
 
             sx(h.h3, stylex.props(styles.subHeading)).children(
@@ -618,33 +607,16 @@ const App = Html.component({
               renderExternalLink(h, UNSAFE_AUDIT_URL, "docs/UNSAFE_AUDIT.md"),
               ".",
             ),
-            sx(h.div, stylex.props(styles.tableWrap)).children(
-              sx(h.table, stylex.props(styles.table)).children(
-                h.thead.children(
-                  h.tr.children(
-                    sx(h.th, stylex.props(styles.th)).children("Crate"),
-                    sx(h.th, stylex.props(styles.th, styles.thRight)).children("src LoC"),
-                    sx(h.th, stylex.props(styles.th)).children("unsafe Policy"),
-                    sx(h.th, stylex.props(styles.th, styles.thRight)).children("Sites"),
-                    sx(h.th, stylex.props(styles.th)).children("Responsibility"),
-                  ),
-                ),
-                h.tbody.children(
-                  ...CRATES.map((c) =>
-                    h.tr.children(
-                      sx(h.td, stylex.props(styles.td, styles.tdMono)).children(c.name),
-                      sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdRight)).children(
-                        c.srcLoc,
-                      ),
-                      sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdMuted)).children(
-                        c.unsafeStatus,
-                      ),
-                      sx(h.td, stylex.props(styles.td, styles.tdMono, styles.tdRight)).children(
-                        c.unsafeCount,
-                      ),
-                      sx(h.td, stylex.props(styles.td, styles.tdMuted)).children(c.role),
+            sx(h.ul, stylex.props(styles.itemListCompact)).children(
+              ...CRATES.map((c) =>
+                sx(h.li, stylex.props(styles.bulletItem)).children(
+                  h.div.children(
+                    sx(h.span, stylex.props(styles.crateName)).children(c.name),
+                    sx(h.span, stylex.props(styles.crateMeta)).children(
+                      `${c.srcLoc} src LoC · ${c.unsafeStatus} · ${c.unsafeCount} unsafe`,
                     ),
                   ),
+                  sx(h.p, stylex.props(styles.crateDesc)).children(c.role),
                 ),
               ),
             ),
@@ -660,29 +632,31 @@ const App = Html.component({
               renderExternalLink(h, BREAKING_CHANGES_URL, "docs/BREAKING_CHANGES.md"),
               " for exact flags and migration notes.",
             ),
-            sx(h.div, stylex.props(styles.callout)).children(
-              sx(h.ul, stylex.props(styles.calloutList)).children(
-                ...KNOWN_GAPS.map((gap) =>
-                  h.li.children(
-                    sx(h.strong, stylex.props(styles.painStrong)).children(`${gap.label}: `),
-                    gap.detail,
-                  ),
+            sx(h.ul, stylex.props(styles.bulletList)).children(
+              ...KNOWN_GAPS.map((gap) =>
+                sx(h.li, stylex.props(styles.bulletItem)).children(
+                  sx(h.strong, stylex.props(styles.strong)).children(`${gap.label}: `),
+                  gap.detail,
                 ),
               ),
             ),
 
             sx(h.h3, stylex.props(styles.subHeading)).children("Integration snippets"),
-            sx(h.div, stylex.props(styles.snippetGrid)).children(
-              renderCodeBlock(h, model, {
-                key: "flake-snippet",
-                title: "flake.nix",
-                code: FLAKE_SNIPPET,
-              }),
-              renderCodeBlock(h, model, {
-                key: "direnv-snippet",
-                title: ".envrc (nix-direnv fast path)",
-                code: DIRENV_SNIPPET,
-              }),
+            sx(h.ul, stylex.props(styles.itemList)).children(
+              sx(h.li, stylex.props(styles.bulletItem)).children(
+                renderCodeBlock(h, model, {
+                  key: "flake-snippet",
+                  title: "flake.nix",
+                  code: FLAKE_SNIPPET,
+                }),
+              ),
+              sx(h.li, stylex.props(styles.bulletItem)).children(
+                renderCodeBlock(h, model, {
+                  key: "direnv-snippet",
+                  title: ".envrc (nix-direnv fast path)",
+                  code: DIRENV_SNIPPET,
+                }),
+              ),
             ),
           ),
 
@@ -694,11 +668,6 @@ const App = Html.component({
             renderExternalLink(h, PLAN_URL, "PLAN.md"),
             " · ",
             renderExternalLink(h, UNSAFE_AUDIT_URL, "Unsafe Audit"),
-            ".",
-          ),
-          h.span.children(
-            "Built with Effect, StyleX, and Vite. ",
-            renderExternalLink(h, `${REPO_URL}/tree/main/web`, "Source"),
             ".",
           ),
         ),

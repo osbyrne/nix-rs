@@ -6,7 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Added
-- Landing page in `web/` built with Bun, TypeScript, Effect (`effect/ui/html`), StyleX, and Vite (matching `osbyrne/osbyrne`), plus GitHub Pages deployment workflow (`.github/workflows/pages.yml`) and `devShells.<system>.website` in `flake.nix`.
+- Landing page in `web/` built with Bun, TypeScript, Effect (`effect/ui/html`), StyleX, and Vite (monochrome Computer Modern Serif technical-specification layout with bulletpoint lists and zero separator lines/cards), deployed to Cloudflare Workers Static Assets via Alchemy (`web/alchemy.run.ts`, `.github/workflows/website.yml`), and `devShells.<system>.website` in `flake.nix`.
 - Standalone native routing with `NIX_RS_NO_BOOTSTRAP=1`, offline stage-2 verification and isolated Linux integration tests.
 - Multi-user `nix-rs daemon` with concurrent store reads, NAR exports and optional same-UID imports on Linux. See [ADR 0022](docs/ADRs/0022-standalone-store-daemon.md).
 - Native daily-driver CLI commands `nix-rs shell`, `nix-rs run`, `nix-rs copy`, and `nix-rs store gc`:

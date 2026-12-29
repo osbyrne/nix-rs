@@ -4,88 +4,64 @@ const DARK = "@media (prefers-color-scheme: dark)";
 
 export const colors = stylex.defineVars({
   bg: {
-    default: "#fafaf8",
-    [DARK]: "#0e0e0d",
+    default: "#fcfcfc",
+    [DARK]: "#111111",
   },
   text: {
-    default: "#181816",
-    [DARK]: "#efeee9",
+    default: "#141414",
+    [DARK]: "#ebebeb",
   },
   textMuted: {
-    default: "#52514b",
-    [DARK]: "#a3a29a",
+    default: "#525252",
+    [DARK]: "#a3a3a3",
+  },
+  textSubtle: {
+    default: "#737373",
+    [DARK]: "#8a8a8a",
   },
   link: {
-    default: "#181816",
-    [DARK]: "#efeee9",
+    default: "#141414",
+    [DARK]: "#ebebeb",
   },
   linkUnderline: {
-    default: "#b5b3aa",
-    [DARK]: "#4d4c46",
+    default: "#a3a3a3",
+    [DARK]: "#525252",
   },
   linkUnderlineHover: {
-    default: "#181816",
-    [DARK]: "#efeee9",
+    default: "#141414",
+    [DARK]: "#ebebeb",
   },
   surface: {
-    default: "#f3f2ed",
-    [DARK]: "#161614",
+    default: "#f2f2f2",
+    [DARK]: "#1a1a1a",
+  },
+  surfaceSubtle: {
+    default: "#f7f7f7",
+    [DARK]: "#151515",
   },
   surfaceHover: {
-    default: "#eae8e1",
-    [DARK]: "#1f1f1c",
+    default: "#e6e6e6",
+    [DARK]: "#242424",
   },
-  border: {
-    default: "#e2e0d8",
-    [DARK]: "#2a2a26",
+  inkStrong: {
+    default: "#141414",
+    [DARK]: "#ebebeb",
   },
-  borderStrong: {
-    default: "#c8c5ba",
-    [DARK]: "#3f3e38",
-  },
-  accent: {
-    default: "#9a471f",
-    [DARK]: "#d47a47",
-  },
-  accentSoft: {
-    default: "#f5e8e0",
-    [DARK]: "#2c1d15",
+  inkInverse: {
+    default: "#fcfcfc",
+    [DARK]: "#111111",
   },
   barBaseline: {
-    default: "#c7c4b8",
-    [DARK]: "#3e3d37",
+    default: "#c4c4c4",
+    [DARK]: "#454545",
   },
   barFast: {
-    default: "#9a471f",
-    [DARK]: "#d47a47",
-  },
-  optInBg: {
-    default: "#f3eedd",
-    [DARK]: "#272318",
-  },
-  optInText: {
-    default: "#6d5617",
-    [DARK]: "#d4b86a",
-  },
-  passBg: {
-    default: "#ecebe5",
-    [DARK]: "#1f1f1c",
-  },
-  passText: {
-    default: "#52514b",
-    [DARK]: "#a3a29a",
-  },
-  errorBg: {
-    default: "#f6e7e5",
-    [DARK]: "#2b1917",
-  },
-  errorText: {
-    default: "#8c2d23",
-    [DARK]: "#e0877c",
+    default: "#1c1c1c",
+    [DARK]: "#e0e0e0",
   },
 });
 
 export const fonts = stylex.defineVars({
-  serif: "serif",
+  serif: '"CMU Serif", "Computer Modern Serif", Georgia, "Times New Roman", serif',
   mono: 'ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
 });

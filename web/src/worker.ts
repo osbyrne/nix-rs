@@ -9,9 +9,6 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)) {
       url.pathname = url.pathname.slice(prefix.length) || "/";
-    } else if (url.hostname === "osbyrne.me") {
-      // The route wildcard includes suffixes and query strings after /nix-rs.
-      return fetch(request);
     }
 
     if (url.pathname === "/") url.pathname = "/index.html";

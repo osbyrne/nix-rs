@@ -481,6 +481,186 @@
         "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
       ],
       "status": "pending"
+    },
+    {
+      "id": "P8-01",
+      "phase": 8,
+      "title": "Harden nix-rs-core types, fix codec/ATerm bugs, and add dirfd zero-alloc NAR streaming",
+      "role": "architect",
+      "depends_on": ["P7-02"],
+      "target_crates": ["nix-rs-core"],
+      "description": "Audit and upgrade foundational primitives in `nix-rs-core` while preserving `#![forbid(unsafe_code)]`: (1) Add `Hash::Blake3([u8; 32])`, `Sha256Digest([u8; 32])`, and `Hash::algorithm_kind() -> HashAlgorithm` (`Ord`, `Hash`, `Display`, `FromStr`); refactor `StorePath` to `Arc<str>` + `base_offset: u16` for O(1) clone and O(1) `store_dir()`/`base_name()`/`hash_part()`/`name()`, expose `StorePath::validate_name(&str)` and `nixbase32::is_digit` with a 256-byte `[u8; 256]` lookup table (`0xFF` sentinel). (2) Compact `Derivation` types: 2-byte `Copy` `ContentAlgorithm` enum pair, boxed `Output::Fixed` + `Output::fixed_path() -> Option<&StorePath>`, specialized `Input::outputs` (`Out | Custom(Box<BTreeSet<String>>)`), and boxed `dynamic_outputs`. (3) Fix correctness bugs: replace `u8::from_str_radix` with a strict LUT hex codec (rejecting `\"+a\"` in `hash.rs` and `derivation/aterm.rs`); fix `Hash::parse_nix` SRI unknown-algo fallthrough; fix `xp-dyn-drv` ATerm serialization to emit uniform 2-tuples `(outputs, dynamic_outputs)` for every `inputDrvs` entry; reject duplicate ATerm keys and empty output names; retry `EINTR` in `nar::decode` trailing-byte check; eliminate `lstat -> open` TOCTOU and silent file-growth truncation in `nar::encode`. (4) Add `nar::decode_one` (no trailing-EOF check for streaming serve/copy), pre-framed static 8-byte-aligned NAR token clusters, monomorphized `encode_with<W>`/`decode<R>` with reusable I/O and decode scratch buffers (0 steady-state per-entry heap allocs), safe `dirfd`-relative `nar::encode` via `rustix::fs`, zero-alloc streaming fingerprint hashing in `make_store_path`/`make_text_path`/`make_fixed_output_path`/`placeholder`, and streaming `aterm::encode_into(&mut impl Write)` + external `HashModuloCache` + 2-stack `hash_modulo` (eliminating `Vec::insert` and 64-byte hex key allocations).",
+      "acceptance_criteria": [
+        "`nix-rs-core` retains `#![forbid(unsafe_code)]` with zero unsafe blocks",
+        "Strict hex decoding rejects leading `'+'` signs in both `Hash::parse_nix` and ATerm digests; `xp-dyn-drv` emits uniform 2-tuples and duplicate ATerm keys error",
+        "`StorePath` clone and slice accessors are O(1) without rescanning; `Output` shrinks to <= 32 bytes; `nar::decode_one` supports multi-NAR streams",
+        "Safe `dirfd`-relative `nar::encode` prevents symlink TOCTOU and detects both file shrinkage and file growth",
+        "`forge test` (or `cargo test`) and `oracle/differential.py` pass 100% with improved `hash_tree`/`nar_dump` benchmark performance"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-02",
+      "phase": 8,
+      "title": "Fix store async/security/SQLite/GC bugs, unify DB writer, and eliminate NAR buffering",
+      "role": "architect",
+      "depends_on": ["P8-01"],
+      "target_crates": ["nix-rs-store"],
+      "description": "Eliminate P0 correctness/security/performance flaws and internal duplication in `nix-rs-store` while preserving `#![forbid(unsafe_code)]` in `src/lib.rs`: (1) Async & security P0s: replace blocking `std::sync::mpsc::sync_channel` in `substituter.rs::download_and_unpack` with `tokio::sync::mpsc::channel` (`.await` / `blocking_recv`) so single-threaded Tokio runtimes never deadlock on unpack backpressure; validate unsigned `NarInfo.url` to reject path traversal (`..`/absolute/NUL) in `file://` caches (`copy.rs`) and non-same-origin SSRF URLs in `substituter.rs`; bound `ssh_serve` wire decoding (`read_string_set` count/total bytes, NAR payload size/depth/items) and add total session timeouts in `daemon.rs`. (2) SQLite & GC P0s: switch `register_valid_paths_in_sqlite` to `TransactionBehavior::Immediate`, fix `MAX(COALESCE(ValidPaths.ultimate, 0), excluded.ultimate)`, merge `sigs` sets instead of overwriting, hoist `ExternalRefs` schema checks out of loops, and use `prepare_cached` + `RETURNING id` + in-batch `path -> id` maps; stop pooling `immutable=1` connections in `db.rs`; acquire shared/exclusive `<state_dir>/gc.lock` (`flock`) across `copy`/`realize`/`import_paths`/`gc`; batch GC SQLite deletions and move dead paths to a trash directory before DB commit + unlink (crash-safe); register substituted paths in `realize_paths`; verify NAR hashes before registering pre-existing on-disk paths in `copy`/`pull_paths` and use `renameat_with(..., NOREPLACE)`; post-order `chmod 0o555` unpacked store directories; fix `parse_nix_conf_substituters` empty override and `?priority=` query URLs. (3) Types, dedup & streaming perf: delete heap-allocating `StoreHash` in favor of `nix_rs_core::Hash`, make `ContentAddress` zero-alloc, unify `StoreLayout` + `StoreDbWriter` (for `nix-rs-build` reuse) and deduplicate `hex`/`lexical_normalize`/`placeholders`/SHA-256 helpers; eliminate 2x full-NAR RAM buffering in `copy::pull_paths`, `copy::stream_local_nar_to_unpack`, and `ssh_serve::decode_nar_and_hash` via `nar::decode_one` + bounded pipes; recycle a 128 KiB buffer pool in `unpack.rs` + add sticky `reflink_supported` per worker; make `copy_local_to_http_cache` truly concurrent (removing dead `Semaphore`) with request timeouts and direct cache-to-cache blob copy; add singleflight coalescing & zero-alloc lookup keys to `NarInfoClient`; introduce CSR `StoreGraph` (`PathId(u32)`) for GC/closures/topo-sort (removing redundant Tarjan+topo pass and >1M `String` allocations).",
+      "acceptance_criteria": [
+        "`nix-rs-store/src/lib.rs` retains `#![forbid(unsafe_code)]`",
+        "Tests verify zero Tokio starvation under slow unpacker on `current_thread`, rejection of traversal/SSRF `NarInfo.url`, `ultimate`/signature preservation, bounded daemon wire limits, and concurrent `gc` vs `copy` safety under `gc.lock`",
+        "`copy::pull_paths` and `ssh_serve::decode_nar_and_hash` stream via `nar::decode_one` without buffering full NARs in RAM, and HTTP push executes concurrently with timeouts",
+        "`StoreHash` is replaced by `nix_rs_core::Hash` and shared `StoreLayout`/`StoreDbWriter` APIs are exposed cleanly for `nix-rs-build`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-03",
+      "phase": 8,
+      "title": "Upgrade CAS engine with SIMD blake3, sync_from verification, and zero-copy FastCDC",
+      "role": "implementer",
+      "depends_on": ["P8-02"],
+      "target_crates": ["nix-rs-store"],
+      "description": "Harden and accelerate `nix-rs-store::cas`: (1) Replace the 547-LOC pure-scalar `cas/blake3.rs` implementation with the official `blake3` crate (SIMD AVX2/NEON, zero C++, fast compile) while keeping `nix-rs-store/src/lib.rs` at `#![forbid(unsafe_code)]`. (2) Fix security bugs: in `ChunkStore::sync_from`, verify every fetched chunk's length equals `chunk_ref.size` and verify the reconstructed root's `nar_sha256` and `nar_size` match `StoreObjectRoot` before indexing `by-nar` (preventing cache poisoning); cap zstd decompression in `get_chunk` at `ABSOLUTE_MAX_CHUNK_SIZE` (preventing zstd bombs). (3) Fix FastCDC & framing bottlenecks: set `GEAR_WARMUP_BYTES = 64` to fully mix top bits before mask testing; rewrite `StreamingChunker` as a zero-copy `2 * max_size` sliding-window iterator yielding `&[u8]` without per-chunk `copy_within`/`Vec` copies; eliminate 1-byte framing copies in `put_chunk`/`get_chunk`; cache/pre-create the 256 shard directories; skip `file_hasher` completely when `verify_on_read == false`; compact `DirectoryNode` entry name storage and avoid double-scanning `roots/` in `storage_stats`.",
+      "acceptance_criteria": [
+        "`cas/blake3.rs` scalar implementation removed in favor of the `blake3` crate with `#![forbid(unsafe_code)]` intact",
+        "Security tests verify `sync_from` rejects lying `nar_sha256`/chunk sizes and `get_chunk` rejects oversized zstd payloads",
+        "Exact NAR roundtrip and deduplication tests pass with measurably higher CAS ingest/reconstruct throughput"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-04",
+      "phase": 8,
+      "title": "Fix Linux/macOS sandbox P0 deadlocks & signals, single-pass RefScanSink, and scheduler",
+      "role": "architect",
+      "depends_on": ["P8-01", "P8-02"],
+      "target_crates": ["nix-rs-build"],
+      "description": "Eliminate critical concurrency/correctness bugs and deduplicate store plumbing in `nix-rs-build`: (1) Linux sandbox P0s (`sandbox_linux.rs`): serialize `pipe_with + fork + drop(write_ends)` with a global fork mutex AND sanitize/close all inherited FDs `> 2` (after duping pipes safely out of `0..=2`) in `sandbox_helper_main` to eliminate parallel-worker pipe FD inheritance deadlocks; reset `SIGPIPE` and `SIGCHLD` to `SIG_DFL` before `execve`/nested `fork`; treat `waitpid` errors as fatal instead of returning status `0`; guard `!drv.outputs.is_empty()` for fixed-output network access; validate `sandbox_build_dir` and `mapping.target` against `..` traversal; symlink `/dev/ptmx -> pts/ptmx` for `newinstance` `devpts`; bind-mount `/etc/resolv.conf` and CA certs when `!isolate_net`; retry `EINTR` in `write_proc_file`; use `pidfd_open` + exact deadline in `poll()`. (2) `run_staged` & Seatbelt (`sandbox.rs`, `sandbox_macos.rs`): extract shared `LogCollector` + `AtomicU64` activity timestamp; kill process group after exit so detached grandchildren cannot hang `join()`; write `.attrs.sh` / `NIX_ATTRS_SH_FILE` and enforce Nix env precedence; rewrite output paths before `passAsFile`/`.attrs.json`; allow loopback & build-dir unix sockets in Seatbelt and pass `--` before `builder`; replace custom `SandboxTempDir` with atomic `0o700` creation. (3) Single-pass `verify.rs`: wrap staged paths in an RAII cleanup guard (fixing 8+ leak paths); fix `publish_atomic` `EEXIST`/`--rebuild` SQLite metadata corruption; fix `canonicalize_tree` & `copy_tree_no_follow` to check `0o100` (`S_IXUSR`) matching Nix/NAR and handle `0o000` builder outputs iteratively; make `parse_ref_policy` fail-closed; replace naive double-read `ReferenceScanner` with a single-pass `RefScanSink: Write` teeing off `nar::encode` scanning bare 32-byte Nix32 hashes (including entry names) with FOD reference rules and hit-removal early exit. (4) Scheduler & store dedup (`scheduler.rs`, `store.rs`, `error.rs`): replace fake per-worker deques + `active_atomic` with a single `BinaryHeap`; invoke `event_hook` outside scheduler mutex; preserve partial `BuildReport` under `--keep-going`; propagate transitive missing-input and backing-store errors; delete duplicated `remove_dir_all_force`, `BuiltPathInfo` hash plumbing, and SQLite registration code by delegating to `nix-rs-store` (`StoreDbWriter`, `StoreLayout`, `remove_path_force`); cache `Arc<Derivation>`; box `BuildError` payload and fix `last_lines`.",
+      "acceptance_criteria": [
+        "Parallel Linux sandbox stress test (16 concurrent builds including `yes | head` SIGPIPE pipelines and backgrounded grandchild processes) completes with zero deadlocks, hangs, or spurious timeouts",
+        "Single-pass `RefScanSink` detects bare 32-char Nix32 hashes and entry names in one NAR pass, respects FOD rules, and `canonicalize_tree` uses `0o100`",
+        "Staged temp dirs are never leaked on error, `--rebuild` never corrupts SQLite hashes, and `store.rs` reuses `nix-rs-store` DB/cleanup primitives",
+        "All `#[forbid(unsafe_code)]` module boundaries preserved and any `sandbox_linux.rs` changes documented in `docs/UNSAFE_AUDIT.md`"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-05",
+      "phase": 8,
+      "title": "Harden nix-rs-fetcher with trust-on-commit cache, openat2 LazyTree, and byte-slab walker",
+      "role": "architect",
+      "depends_on": ["P8-01"],
+      "target_crates": ["nix-rs-fetcher"],
+      "description": "Fix flake/lock/LazyTree bugs and eliminate redundant full-tree hashing in `nix-rs-fetcher` while preserving `#![forbid(unsafe_code)]`: (1) Bug fixes: canonicalize `source.root` and `source.boundary` on flake cache miss (`flake.rs`); compute GitHub tarball `lastModified` via `symlink_metadata()` or tar header (fixing dangling symlink `ENOENT` and host-file mtime leak) and pass `--no-same-permissions` to `tar`; percent-decode query parameters in `parse_url` and validate `github:` owner/repo/ref; normalize uppercase hex `rev` before git comparison; handle empty `XDG_CACHE_HOME=\"\"` per XDG spec; fix `\"hg\"` -> `\"mercurial\"` in `lock.rs`; sort `follows` resolution deterministically and fix `deduplication_hints` separator collision; handle replaced git submodules and merge-conflict index stages cleanly; add copy+rename fallback in `Pending::publish`; drop redundant `base64` dependency and update stale `STATUS`. (2) Performance & alien tech: trust-on-commit flake cache entries (verified once before atomic `rename`) and immutable `/nix/store/<hash>-source` directories so cached `nixpkgs` inputs do not re-hash 100k+ files on every run; store `root_fd: OwnedFd` in `LazyTree` and confine accesses with safe `rustix::fs::openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (with safe `openat(O_NOFOLLOW)` fallback on non-Linux), eliminating O(D^2) `lstat` walks and TOCTOU; add singleflight locking to `LazyTree` archive cache; replace `HashMap<PathBuf, Vec<OsString>>` walker with a flat byte-slab directory arena + pipelined read-ahead NAR hashing; replace `LockFile` dual DOM with an arena-indexed `NodeId(u32)` graph.",
+      "acceptance_criteria": [
+        "`nix-rs-fetcher` retains `#![forbid(unsafe_code)]` and removes `base64` from `crates/nix-rs-fetcher/Cargo.toml`",
+        "Regression tests cover symlinked `XDG_CACHE_HOME` cache miss, dangling-symlink GitHub tarball, percent-encoded URL queries, uppercase git `rev`, and concurrent `LazyTree::ingest` singleflight",
+        "Cached flake opens perform zero full-tree re-hashing while newly fetched trees remain strictly hash-verified before commit"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-06",
+      "phase": 8,
+      "title": "Fix Nix frontend/compiler semantics, add thunk elision, and pack 32-bit bytecode",
+      "role": "architect",
+      "depends_on": ["P8-01"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Fix all Nix frontend/compiler semantic divergences and overhaul the lexer, AST, compiler, and bytecode format in `nix-rs-eval` (keeping all frontend/compiler modules `#[forbid(unsafe_code)]`): (1) Semantic fixes: delete `Expr::CurrentPosition` so lexical bindings shadow `__curPos`; stop constant-folding `Attr::Dynamic` (`${\"a\"}`) to static in `validate.rs`/`compiler/bindings.rs`; reject merging `rec` sets and double explicit attrsets (`{ a = { x = 1; }; a = { y = 2; }; }`); emit a non-set short-circuit guard before evaluating dynamic keys in `TrySelect`/`HasAttr`; normalize CRLF (`\\r\\n`/`\\r`) in indented strings and `min_indent()`; reject trailing commas in lambda pattern formals; fix path lexing on `//`, trailing `/`, and `~/${x}`; fold right-associative `++`/`//`/`->` iteratively in `parser.rs` (avoiding 128-chain depth limit). (2) Frontend perf: single-pass 256-byte character-class LUT + safe 8-byte SWAR lexer (eliminating 3x identifier rescan); inline `[Token; 2]` lookahead and reusable scratch buffers in `Parser`; slim AST `Node` to <= 24 bytes (side-table `Pattern`, drop dead `Binding.span` and `Part::Interpolation.span`); merge duplicate binding validation/collection; zero-copy `Cow` literals; `Vec<Option<Local>>` + zero-alloc small capture/field tables in `Compiler`. (3) Thunk elision & 32-bit bytecode: elide thunks for WHNF constants (`Integer`, `Float`, `Uri`, constant `String`), `Lambda`s, and already-initialized locals/upvalues; emit `SelectThunk` and `ApplyThunk` for `inherit (src)` and simple delayed calls; pack `Op` from 8B to 4B `Instr(u32)` (`op:8, arg:24`) with inline `SmallInt(i24)` and deduplicated `Program::numbers`; pack `Capture` (4B) and `Formal` (4B); flatten `code`, `captures`, `formals`, and `strings` into `Program`-level arenas; replace dense `Chunk::spans` with sparse RLE `(pc, offset)` tables; pre-resolve constant path literals per module; add superinstructions (`SelectConst`, `TrySelectConst`, `HasAttrConst`, `LoadLocalSelect`, `TailCall`).",
+      "acceptance_criteria": [
+        "All frontend/compiler modules retain `#[forbid(unsafe_code)]`",
+        "Unit tests cover all 8 Nix semantic fixes (`__curPos` shadowing, `Attr::Dynamic`, `rec`/double explicit set errors, dynamic select/hasAttr short-circuit, CRLF indented strings, trailing formal comma, path `//`/`~/${x}`, 500-long `++`/`//` chains)",
+        "WHNF constants, lambdas, and already-initialized variables no longer allocate wrapper thunk chunks; bytecode `Instr` is 4 bytes and `Program` memory footprint drops >= 50%",
+        "`forge test` (or `cargo test`) and `oracle/differential.py` pass 100%"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_NATIVE=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-07",
+      "phase": 8,
+      "title": "Overhaul Eval VM: tight loop, NaN-boxed 8B Value, interned flat Attrs, and leak fixes",
+      "role": "architect",
+      "depends_on": ["P8-06"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Eliminate memory leaks and hot-path bottlenecks in `nix-rs-eval::vm` to beat upstream Nix on both wall time and peak RSS on `nixpkgs`: (1) Fix leaks: unify all 21 `BuiltinStates` vectors into one LIFO `Vec<BuiltinFrame>` popped on completion (collapsing `tryEval` snapshot from 21 marks to 1); use escape analysis so non-captured locals live on the worker's value stack and are freed on `Return` instead of permanently leaking in `SharedHeap::cells`. (2) Tight inner bytecode interpreter loop: keep active `Frame` and `&Program` in local registers inside `WorkerVm::run` (returning to `self.work` only on thunk suspension, call, or return), eliminating per-opcode 56B `Task::Run(Frame)` push/pop, `Vec<Capture>` cloning on `Op::Thunk`/`Closure`, `Arc::clone(Module)` on `call()`, and `.to_string()` on `Op::Select`. (3) NaN-boxed 8-byte `Value(u64)`: IEEE `f64` unboxed, 48-bit inline signed `i64` (rare >48-bit ints boxed in arena), inline `ArenaId`/`Bool`/`Null`/`Builtin` — collapsing 16-byte seqlock `EvalCell` into a single 8-byte `AtomicU64` (zero seqlock spinloop, 100% safe Rust). (4) Global lock-free `SymId(u32)` string interner + immutable flat sorted slice `Attrs = Box<[(SymId, Value)]>`: build attrsets in a worker-local scratch vec and freeze on `FinishSet`, **deleting `SetSlot(UnsafeCell)` and eliminating 7 `unsafe` sites in `vm/heap.rs` & `vm/mod.rs`**, replacing `BTreeMap<Arc<str>, Value>` and turning `a // b` into a single-pass linear merge; pre-intern hot static strings (`typeOf`, `readDir`, `\"\"`, `\"1\"`, `name`, `value`, `outPath`, etc.). (5) Compact `NixString` (no 24B empty `BTreeSet` overhead on plain strings), O(1) sliced lists (`builtins.tail` O(1) instead of O(n^2)), single lazy `CompiledRegex` with reusable `Captures`, zero-alloc streaming `compare_versions`, cached `registry.json`, and fast first-byte/Aho-Corasick `replaceStrings`.",
+      "acceptance_criteria": [
+        "`Value` is 8 bytes, `EvalCell` is a single `AtomicU64`, `Attrs` uses interned `SymId(u32)` flat sorted slices, and `nix-rs-eval` `unsafe` sites drop from 25 to <= 18 (documented in `docs/UNSAFE_AUDIT.md`)",
+        "All builtin state frames are popped on completion and non-captured locals are stack-allocated; `builtins.tail` is O(1)",
+        "`oracle/differential.py` and `nixpkgs/lib` tests pass 100% with deterministic multi-threaded evaluation",
+        "`python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs` achieves speedup > 1.5x (target >= 2x) AND RSS ratio < 1.0x vs upstream Nix on `nixpkgs/versions` with zero compatibility regressions"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "NIX_RS_NATIVE=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-08",
+      "phase": 8,
+      "title": "De-cruft nix-rs-cli: drop rnix, single-pass CLI parser, unified realization, and harden dev.rs",
+      "role": "architect",
+      "depends_on": ["P8-02", "P8-04", "P8-05", "P8-07"],
+      "target_crates": ["nix-rs-cli"],
+      "description": "Eliminate ~1,500+ LOC of duplication, drop `rnix`, and fix security/correctness bugs across `nix-rs-cli` while preserving `#![forbid(unsafe_code)]`: (1) Delete `rnix = \"0.12\"` from `crates/nix-rs-cli/Cargo.toml` by porting `src/metadata/manifest.rs` (184 LOC) onto `nix_rs_eval::parse` + `ast`. (2) Unified single-pass typed CLI parser: parse each command once into `DispatchDecision { Native(ParsedCommand), Passthrough(reason), EarlyExit(code) }` with composable `EvalFlags`, `StoreFlags`, `SubstituterFlags`, `SchedulerFlags`, and `EnvFilterFlags` (`-i`/`-k`/`-u`); support `--flag=value`, complete `global_arity`, proper `--` handling, unified `--help`/`--version` (delete `\"__VERSION__\"` sentinel), actionable `NIX_RS_NO_BOOTSTRAP=1` diagnostics, POSIX `128 + sig` exit codes, and `serde_json` instead of buggy `json_escape`; fix `ShadowVerify` bypass for `develop`/`shell`/`run`. (3) Cross-command deduplication & perf: replace all 6 store-URI/`NIX_STORE_DIR` parsers with `StoreEndpoint::parse` + `StoreLayout`; deduplicate installable helpers and `.nix` `step`/`select` projections (wrapping `meta.*` in `tryEval`); batch multi-target `build`/`shell`/`copy` against a single flake/file evaluation; split `metadata/git.rs::revision` so `evaluation_root` stops NAR+SHA-512 hashing dirty git repos when `fingerprint` is unused; fix dangling symlink `symlink_metadata()` in `metadata.rs:283`; unify `build.rs` and `dev.rs` onto one `realize_targets` + top-down DAG substitution + Git-filtered canonicalizing materializer; always write realized `.drv` files (including transitive `input_drvs` for `copy --derivation`); fix `--eval-store` clobbering `--store`, hardcoded `/nix/store`, and isolated `--store` leaking host store; drop open store handles or use `CommandExt::exec()` in `shell`/`run`. (4) Harden `dev.rs`: fix `--phase` shell command injection; rewrite `GET_ENV_SH` to escape all `< 0x20` control chars, iterate `compgen -v` (fixing multiline `shellHook` corruption), and preserve trailing newlines; emit `declare -g -a`/`declare -g -A` for `direnv`; fix concurrent `--profile` generation races (`flock`/atomic `O_EXCL`) and randomized `tempfile` out-links; eliminate triple saved-profile JSON reads and warm-cache `find_bash` probing.",
+      "acceptance_criteria": [
+        "`rnix` is removed from `crates/nix-rs-cli/Cargo.toml` and `Cargo.lock`, and `nix-rs-cli` retains `#![forbid(unsafe_code)]`",
+        "Regression tests verify `--phase` injection rejection, ANSI control chars and multiline `shellHook` in `print-dev-env`, `direnv` global arrays, dangling-symlink flake dirs, dirty-repo eval without wasted SHA-512 hashing, multi-target single flake eval, and `--flag=value` parsing",
+        "Single-pass dispatch eliminates `identify()`/`parse_options()` drift and honors `ShadowVerify` consistently",
+        "`forge test` (or `cargo test`) and `oracle/differential.py` pass 100%"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P8-09",
+      "phase": 8,
+      "title": "Phase 8 verification gate: unsafe audit refresh, ADRs, standalone tests, and benchmarks",
+      "role": "reviewer",
+      "depends_on": ["P8-03", "P8-08"],
+      "target_crates": ["nix-rs-core", "nix-rs-fetcher", "nix-rs-store", "nix-rs-eval", "nix-rs-build", "nix-rs-cli"],
+      "description": "Perform final Phase 8 review and verification across the entire workspace: (1) Audit every `unsafe` block and refresh `docs/UNSAFE_AUDIT.md` (verifying reduced `unsafe` count after `SetSlot` removal and complete `// SAFETY:` comments on all remaining blocks). (2) Record breaking internal/CLI changes in `docs/BREAKING_CHANGES.md`, update `CHANGELOG.md` under `[Unreleased]`, and write concise ADRs for the NaN-boxed VM / flat interned `Attrs` / `openat2` LazyTree / single-pass `RefScanSink` architecture. (3) Run full workspace test suite, `oracle/differential.py`, `scripts/verify-standalone.sh`, `bench/run_bench.py`, and `bench/compat_bench.py --nix-rs ./target/release/nix-rs` updating `docs/COMPAT_MATRIX.md`.",
+      "acceptance_criteria": [
+        "`docs/UNSAFE_AUDIT.md`, `docs/BREAKING_CHANGES.md`, `CHANGELOG.md`, and `docs/ADRs/` accurately reflect Phase 8 changes",
+        "All workspace tests, `oracle/differential.py`, and `scripts/verify-standalone.sh` pass 100% with zero edits to protected paths (`oracle/**`, `bench/run_bench.py`, `bench/fixtures/**`)",
+        "`docs/COMPAT_MATRIX.md` records release `compat_bench.py` results demonstrating measurable wall-time and RSS improvements vs `v0.1.5` and upstream Nix",
+        "`git status` is clean with zero untracked temporary artifacts"
+      ],
+      "verification_commands": [
+        "forge build --release && forge test || (cargo build --release && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/release/nix-rs",
+        "python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs"
+      ],
+      "status": "pending"
     }
   ]
 }

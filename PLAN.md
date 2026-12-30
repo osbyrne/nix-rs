@@ -94,6 +94,19 @@ A subsystem only flips its default from `Passthrough` to `Native` after passing 
   - `P7-01`: macOS (`darwin`) Seatbelt sandbox + APFS clonefile unpacker for `water` (`nix-darwin`).
   - `P7-02`: Standalone `nix-rs-daemon` multi-user socket server + `NIX_RS_NO_BOOTSTRAP=1` zero-C++ mode + self-hosting `stage1 -> stage2` verification.
 
+### Phase 8: Workspace Audit, Hardening, De-Crufting & Alien-Tech Performance (`v0.8.x`)
+- **Goal:** Eliminate silent P0 concurrency/security/semantic bugs, remove cross-crate duplication and cruft (including `rnix`), and crush evaluator/store/fetcher CPU & RSS bottlenecks so `nix-rs` beats upstream Nix on real `nixpkgs` workloads while further reducing `unsafe`.
+- **Milestones:**
+  - `P8-01`: Compact `nix-rs-core` types (`Hash::Blake3`, O(1) `Arc<str>` `StorePath`, compact `Derivation`/`Output`/`Input`), strict LUT hex & `xp-dyn-drv` fixes, `nar::decode_one`, pre-framed static NAR tokens, safe `dirfd`-relative `nar::encode`, and cached streaming `hash_modulo`.
+  - `P8-02`: Fix `nix-rs-store` P0s (`tokio::sync::mpsc` in `substituter`, `NarInfo.url` traversal/SSRF guards, `IMMEDIATE` SQLite batching + `ultimate`/`sigs` fixes, `gc.lock` + crash-safe batched GC, bounded daemon wire decoding), delete `StoreHash`, stream `copy`/`ssh_serve` in O(1) RAM, concurrent HTTP push, singleflight `NarInfoClient`, and CSR `StoreGraph`.
+  - `P8-03`: Upgrade `nix-rs-store::cas` with SIMD `blake3` crate, `sync_from` `nar_sha256`/size verification + zstd decompression cap, `GEAR_WARMUP_BYTES = 64`, and zero-copy sliding-window `StreamingChunker`.
+  - `P8-04`: Fix `nix-rs-build` P0s (parallel `fork()` pipe FD leak deadlock, `SIGPIPE`/`SIGCHLD` reset, `waitpid` error handling, `run_staged` grandchild hang, `.attrs.sh`, `publish_atomic` `--rebuild` DB corruption, `0o100` exec bit), single-pass `RefScanSink` teeing off `nar::encode`, `BinaryHeap` scheduler, and store DB dedup onto `nix-rs-store`.
+  - `P8-05`: Fix `nix-rs-fetcher` bugs (canonicalized cache-miss `boundary`, dangling-symlink `lastModified`, URL percent-decoding, `"mercurial"`, empty `XDG_CACHE_HOME`), trust-on-commit flake cache (eliminating `nixpkgs` re-hashing), `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` `LazyTree` + singleflight cache, flat byte-slab directory arena, and arena-indexed `LockFile`.
+  - `P8-06`: Fix all 8 `nix-rs-eval` frontend/compiler Nix semantic bugs (`__curPos`, `Attr::Dynamic`, `rec`/explicit attrset merges, dynamic select short-circuit, CRLF indented strings, formal trailing comma, path lexing, iterative right-assoc chains), LUT+SWAR lexer, slim AST, WHNF/alias thunk elision, 4-byte packed `Instr(u32)` + flat `Program` arenas + sparse RLE spans + superinstructions.
+  - `P8-07`: Overhaul `nix-rs-eval` VM with tight inner dispatch loop, popped LIFO `BuiltinFrame` + stack-allocated non-captured locals, NaN-boxed 8B `Value(u64)` + single-`AtomicU64` `EvalCell`, global lock-free `SymId(u32)` interner + immutable flat sorted `Attrs` (deleting `SetSlot` and 7 `unsafe` sites), compact `NixString`, and O(1) sliced lists.
+  - `P8-08`: De-cruft `nix-rs-cli`: drop `rnix`, single-pass typed CLI parser, unified `StoreEndpoint`/`realize_targets` + multi-target single flake eval, split dirty-repo git fingerprinting, and harden `dev.rs` (`--phase` injection fix, `GET_ENV_SH` control-char/multiline `compgen -v` rewrite, `direnv` global arrays, race-free `--profile` generations).
+  - `P8-09`: Refresh `docs/UNSAFE_AUDIT.md`, `docs/BREAKING_CHANGES.md`, `CHANGELOG.md`, ADRs, and run full test + differential oracle + standalone + release `compat_bench.py` verification gate.
+
 ---
 
 ## 4. Target Performance Metrics (vs. Upstream Nix on `air`)

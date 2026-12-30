@@ -94,7 +94,7 @@ impl WorkerVm<'_, '_> {
                     let resolved = self.resolve_source_path(self.path_entry(id))?;
                     let (ns, is_git) = match self.flake_root_to_store_string(&resolved)? {
                         Some(pair) => pair,
-                        None => (path_to_store_string(&resolved)?, false),
+                        None => (path_to_store_string(&self.shared.store_dir, &resolved)?, false),
                     };
                     if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
@@ -289,7 +289,7 @@ impl WorkerVm<'_, '_> {
                     }
                 } else if json {
                     let resolved = self.path_entry(i).clone();
-                    let ns = path_to_store_string(&resolved)?;
+                    let ns = path_to_store_string(&self.shared.store_dir, &resolved)?;
                     if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
                             .heap

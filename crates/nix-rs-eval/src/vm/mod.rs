@@ -119,6 +119,10 @@ impl Default for EvalOptions {
 /// search path entries, custom base directories, and file source metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalConfig {
+    /// Logical path prefix used for all store identities.
+    pub store_dir: String,
+    /// Optional physical directory for loading existing derivations.
+    pub physical_store_dir: Option<PathBuf>,
     pub output: Output,
     pub threads: usize,
     pub impure: bool,
@@ -132,6 +136,8 @@ pub struct EvalConfig {
 impl Default for EvalConfig {
     fn default() -> Self {
         Self {
+            store_dir: nix_rs_core::DEFAULT_STORE_DIR.to_owned(),
+            physical_store_dir: None,
             output: Output::Nix,
             threads: 0,
             impure: false,
@@ -448,6 +454,8 @@ builtin_frames! {
 }
 
 struct SharedState<'env> {
+    store_dir: String,
+    physical_store_dir: PathBuf,
     root_module: Module<'env>,
     modules: heap::ShardedArena<Module<'static>>,
     import_cache: Mutex<ImportCache>,
@@ -518,7 +526,7 @@ impl<'env> SharedState<'env> {
             0,
             heap.freeze(
                 0,
-                call::build_globals(&heap, &config.nix_path, current_system),
+                call::build_globals(&heap, &config.nix_path, current_system, &config.store_dir),
             ),
         );
         Self {
@@ -528,6 +536,8 @@ impl<'env> SharedState<'env> {
             flakes: None,
             registry: OnceLock::new(),
             root_base_dir,
+            store_dir: config.store_dir.clone(),
+            physical_store_dir: config.physical_store_dir.clone().unwrap_or_else(|| PathBuf::from(&config.store_dir)),
             impure: config.impure,
             nix_path: config.nix_path.clone(),
             name_key: heap.intern(0, "name"),

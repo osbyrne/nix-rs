@@ -2,7 +2,6 @@
 
 use nix_rs_core::{
     hash::HashAlgorithm, make_fixed_output_path, nar, FileIngestionMethod, StorePath,
-    DEFAULT_STORE_DIR,
 };
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -131,20 +130,20 @@ pub(super) fn clean_path(path: &Path) -> PathBuf {
 /// Compute the store path for a local path coerced into a string with context,
 /// matching Nix's `addToStore` content-addressed NAR hash without writing to
 /// `/nix/store`.
-pub(super) fn path_to_store_string(path: &Path) -> Result<NixString, String> {
+pub(super) fn path_to_store_string(store_dir: &str, path: &Path) -> Result<NixString, String> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid path name '{}'", path.display()))?;
-    named_store_string(path, name)
+    named_store_string(store_dir, path, name)
 }
 
-pub(super) fn named_store_string(path: &Path, name: &str) -> Result<NixString, String> {
+pub(super) fn named_store_string(store_dir: &str, path: &Path, name: &str) -> Result<NixString, String> {
     let hash = HashAlgorithm::Sha256
         .hash_with(|sink| nar::encode(path, sink))
         .map_err(|e| format!("cannot hash path '{}': {e}", path.display()))?;
     let store_path = make_fixed_output_path(
-        DEFAULT_STORE_DIR,
+        store_dir,
         name,
         FileIngestionMethod::Recursive,
         &hash,

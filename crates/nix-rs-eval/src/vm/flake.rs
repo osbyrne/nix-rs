@@ -3,12 +3,13 @@
 //! in the environment of an imported module.
 use std::sync::RwLock;
 use super::{context::ContextElement, *};
-use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath, DEFAULT_STORE_DIR};
-use nix_rs_fetcher::flake::{parse_url, store_path, Source};
+use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath};
+use nix_rs_fetcher::flake::{parse_url, Source};
 use serde_json::{json, Value as Json};
 use std::io;
 
 pub(super) struct Sources {
+    store_dir: String,
     pub request: Json,
     offline: bool,
     trees: RwLock<Vec<Arc<Source>>>,
@@ -43,6 +44,7 @@ pub fn evaluate_flake_with_artifacts(
     );
     let ast = crate::parse(&source).map_err(|e| e.to_string())?;
     let sources = Sources {
+        store_dir: config.store_dir.clone(),
         request,
         offline,
         trees: RwLock::new(vec![Arc::new(root)]),
@@ -58,7 +60,7 @@ impl Sources {
             .unwrap()
             .iter()
             .filter_map(|(store, (root, is_git))| {
-                StorePath::parse(store.to_str()?)
+                StorePath::parse_in(&self.store_dir, store.to_str()?)
                     .ok()
                     .map(|sp| (sp, root.clone(), *is_git))
             })
@@ -66,7 +68,7 @@ impl Sources {
     }
 
     fn mount(&self, tree: &Source) -> Result<StorePath> {
-        if let Some(store) = tree.root.to_str().and_then(|s| StorePath::parse(s).ok()) {
+        if let Some(store) = tree.root.to_str().and_then(|s| StorePath::parse_in(&self.store_dir, s).ok()) {
             self.mounts
                 .write()
                 .unwrap()
@@ -74,7 +76,7 @@ impl Sources {
             return Ok(store);
         }
         let hash = tree.hash().map_err(|e| e.to_string())?;
-        let store = store_path(&hash).map_err(|e| e.to_string())?;
+        let store = make_fixed_output_path(&self.store_dir, "source", FileIngestionMethod::Recursive, &hash).map_err(|e| e.to_string())?;
         self.mounts
             .write()
             .unwrap()
@@ -117,7 +119,7 @@ impl WorkerVm<'_, '_> {
         let mounted = sources.mount(&tree)?;
         let hash = tree.hash().map_err(|e| e.to_string())?;
         let sp = make_fixed_output_path(
-            DEFAULT_STORE_DIR,
+            &self.shared.store_dir,
             mounted.base_name(),
             FileIngestionMethod::Recursive,
             &hash,
@@ -420,9 +422,9 @@ mod tests {
 
         let source = Source::local(root.clone(), String::new(), true, json!({})).unwrap();
         let expected_hash = source.hash().unwrap();
-        let mounted = store_path(&expected_hash).unwrap();
+        let mounted = nix_rs_fetcher::flake::store_path(&expected_hash).unwrap();
         let expected_dot = make_fixed_output_path(
-            DEFAULT_STORE_DIR,
+            nix_rs_core::DEFAULT_STORE_DIR,
             mounted.base_name(),
             FileIngestionMethod::Recursive,
             &expected_hash,

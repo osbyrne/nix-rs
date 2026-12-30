@@ -8,6 +8,16 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Evaluator store layout
+
+Evaluation previously assumed `/nix/store` for store identities and derivation reads.
+`nix_rs_eval::EvalConfig` now has two additional public fields. Update exhaustive
+struct literals with `..EvalConfig::default()` or set `store_dir` to the logical
+prefix and `physical_store_dir` to the directory containing the derivation files.
+The defaults are `"/nix/store".to_owned()` and `None`, which reads from the logical
+directory. A different logical prefix changes store hashes, so regenerate paths
+and derivations when changing that prefix.
+
 ### `nix-rs-eval` set construction and file evaluation
 
 Earlier bytecode left a mutable set on the operand stack after `NewSet`. The VM now keeps fields private until the new `OpCode::FinishSet` replaces the construction slot with an immutable set. Recompile existing programs from source. Handwritten emitters must end each set with `Instr::FinishSet()` after the last insertion, including empty sets. Exhaustive opcode matches must handle the new instruction. Existing opcode numbers are unchanged.

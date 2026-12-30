@@ -68,18 +68,24 @@ if [[ -n ${stdenv-} ]] && [[ -e "$stdenv/setup" ]]; then
 fi
 
 set +u
-__vars="$(declare -p)"
+mapfile -t __vars < <(compgen -v)
 __functions="$(declare -F)"
 
 __escapeString() {
     local __s="$1"
     __s="${__s//\\/\\\\}"
     __s="${__s//\"/\\\"}"
-    __s="${__s//$'\n'/\\n}"
-    __s="${__s//$'\r'/\\r}"
-    __s="${__s//$'\t'/\\t}"
-    __s="${__s//$'\b'/\\b}"
-    __s="${__s//$'\f'/\\f}"
+    # Bash strings cannot contain NUL. Escape every other JSON control
+    # character, including ANSI ESC, without spawning a process per value.
+    if [[ $__s == *[$'\001'-$'\037']* ]]; then
+        local __n __ctrl __code
+        for ((__n=1; __n<32; ++__n)); do
+            printf -v __ctrl '\\%03o' "$__n"
+            printf -v __ctrl '%b' "$__ctrl"
+            printf -v __code '\\u%04x' "$__n"
+            __s="${__s//"$__ctrl"/"$__code"}"
+        done
+    fi
     printf '"%s"' "$__s"
 }
 
@@ -111,11 +117,15 @@ __dumpEnv() {
 
     printf '  "variables": {\n'
     local __first=1
-    while read -r __line; do
-        if ! [[ $__line =~ ^declare\ (-[^ ]*)\ ([^=]*) ]]; then continue; fi
-        local __type="${BASH_REMATCH[1]}"
-        local __var_name="${BASH_REMATCH[2]}"
-
+    local __var_name __type __decl
+    for __var_name in "${__vars[@]}"; do
+        if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+            __type="-${!__var_name@a}"
+        else
+            __decl=$(declare -p -- "$__var_name" 2>/dev/null) || continue
+            __type=${__decl#declare }
+            __type=${__type%% *}
+        fi
         if [[ $__var_name == __nix_rs_out || \
               $__var_name == __vars || \
               $__var_name == __functions || \
@@ -175,18 +185,20 @@ __dumpEnv() {
         fi
 
         printf "}"
-    done < <(printf "%s\n" "$__vars")
+    done
     printf '\n  }'
 
     if [ -n "${NIX_ATTRS_SH_FILE-}" ] && [ -e "$NIX_ATTRS_SH_FILE" ]; then
         printf ',\n  "structuredAttrs": {\n    '
         __escapeString ".attrs.sh"
         printf ': '
-        __escapeString "$(<"$NIX_ATTRS_SH_FILE")"
+        IFS= read -r -d '' __content < "$NIX_ATTRS_SH_FILE" || :
+        __escapeString "$__content"
         printf ',\n    '
         __escapeString ".attrs.json"
         printf ': '
-        __escapeString "$(<"$NIX_ATTRS_JSON_FILE")"
+        IFS= read -r -d '' __content < "$NIX_ATTRS_JSON_FILE" || :
+        __escapeString "$__content"
         printf '\n  }'
     fi
 
@@ -638,7 +650,11 @@ fn parse_options(
             "--installcheck" if mode == Mode::Develop => {
                 opts.phase = Some("installCheckPhase".into())
             }
-            "--phase" if mode == Mode::Develop => opts.phase = Some(next_val(s)?),
+            "--phase" if mode == Mode::Develop => {
+                let phase = next_val(s)?;
+                if !is_valid_bash_ident(&phase) { return Err("invalid --phase: expected a Bash identifier".into()); }
+                opts.phase = Some(phase);
+            }
             _ => {
                 let arity = crate::global_arity(s)
                     .ok_or_else(|| format!("unsupported option '{s}'"))?;
@@ -826,7 +842,7 @@ impl DevEnv {
                     out.push_str(&format!("{name}={}\n", escape_shell_arg(&value)));
                 }
                 VarValue::Array(items) => {
-                    out.push_str(&format!("declare -a {name}=("));
+                    out.push_str(&format!("declare -g -a {name}=("));
                     for item in items {
                         let value = apply_rewrites(item, rewrites);
                         out.push_str(&escape_shell_arg(&value));
@@ -835,7 +851,7 @@ impl DevEnv {
                     out.push_str(")\n");
                 }
                 VarValue::Associative(map) => {
-                    out.push_str(&format!("declare -A {name}=("));
+                    out.push_str(&format!("declare -g -A {name}=("));
                     for (k, v) in map {
                         let rk = apply_rewrites(k, rewrites);
                         let rv = apply_rewrites(v, rewrites);
@@ -1014,7 +1030,7 @@ pub fn run_develop(args: &[OsString]) -> Result<i32, String> {
         let quoted_phase = escape_shell_arg(phase);
         script.push_str(&format!(
             "if declare -F runPhase >/dev/null 2>&1; then runPhase {quoted_phase}; \
-             elif declare -F {quoted_phase} >/dev/null 2>&1; then {phase}; \
+             elif declare -F {quoted_phase} >/dev/null 2>&1; then {quoted_phase}; \
              else echo \"nix-rs develop: phase '{phase}' is not defined\" >&2; exit 1; fi\n"
         ));
         fs::write(&rc_path, &script).map_err(|e| format!("writing develop phase script: {e}"))?;
@@ -1714,7 +1730,7 @@ fn compute_or_load_dev_env(
     opts: &DevOptions,
 ) -> Result<DevEnv, String> {
     let cache_path = if opts.use_eval_cache {
-        let mut key_material = String::from("nix-rs-dev-env-v1\n");
+        let mut key_material = String::from("nix-rs-dev-env-v2\n");
         key_material.push_str(drv_path.as_str());
         key_material.push('\n');
         for (k, v) in input_remaps {
@@ -1904,6 +1920,7 @@ fn capture_dev_env_via_bash(
     DevEnv::from_json_str(&json_raw)
 }
 
+#[cfg(target_os = "macos")]
 fn bash_supports_v4(path: &Path) -> bool {
     Command::new(path)
         .args(["-c", "[ \"${BASH_VERSINFO[0]:-0}\" -ge 4 ]"])
@@ -1946,6 +1963,7 @@ fn find_bash(hint: Option<&Path>) -> Result<PathBuf, String> {
         push_candidate(PathBuf::from(fallback));
     }
 
+    #[cfg(target_os = "macos")]
     if let Some(modern) = candidates.iter().find(|p| bash_supports_v4(p)) {
         return Ok(modern.clone());
     }
@@ -1993,6 +2011,9 @@ fn write_profile_generation(profile: &Path, env: &DevEnv) -> Result<(), String> 
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid profile path '{}'", profile.display()))?;
 
+    // Serialize allocation and the current-generation swap across processes.
+    let directory = fs::File::open(parent).map_err(|e| e.to_string())?;
+    directory.lock().map_err(|e| format!("locking profile directory: {e}"))?;
     let mut max_gen: u64 = 0;
     if let Ok(entries) = fs::read_dir(parent) {
         let prefix = format!("{base_name}-");
@@ -2007,24 +2028,16 @@ fn write_profile_generation(profile: &Path, env: &DevEnv) -> Result<(), String> 
             }
         }
     }
-    let next_gen = max_gen + 1;
+    let next_gen = max_gen.checked_add(1).ok_or("profile generation overflow")?;
     let gen_name = format!("{base_name}-{next_gen}-link");
     let gen_link = parent.join(&gen_name);
 
-    if fs::symlink_metadata(&gen_link).is_ok() {
-        let _ = fs::remove_file(&gen_link);
-    }
     symlink(&artifact, &gen_link)
         .map_err(|e| format!("creating profile generation '{}': {e}", gen_link.display()))?;
 
     // Atomic symlink swap for `<profile>` -> `<base>-<N>-link`.
-    let tmp_link = parent.join(format!(".{base_name}.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_link);
-    symlink(&gen_name, &tmp_link)
-        .map_err(|e| format!("creating temporary profile link: {e}"))?;
-    fs::rename(&tmp_link, profile)
-        .map_err(|e| format!("updating profile symlink '{}': {e}", profile.display()))?;
-    Ok(())
+    crate::atomic_symlink(Path::new(&gen_name), profile)
+
 }
 
 #[cfg(test)]
@@ -2065,12 +2078,27 @@ mod tests {
         assert!(script.contains("PATH='/nix/store/aaa-tool/bin'\nexport PATH\n"));
         assert!(!script.contains("/path-not-set"));
         assert!(!script.contains("/homeless-shelter"));
-        assert!(script.contains("declare -a MY_LIST=('alpha' 'beta gamma' )\n"));
-        assert!(script.contains("declare -A MY_ASSOC=(['k1']='v1' )\n"));
+        assert!(script.contains("declare -g -a MY_LIST=('alpha' 'beta gamma' )\n"));
+        assert!(script.contains("declare -g -A MY_ASSOC=(['k1']='v1' )\n"));
         assert!(script.contains("myHelper ()\n{\n echo hi\n}\n"));
         assert!(script.contains("PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n"));
         assert!(script.contains("export NIX_BUILD_TOP=\"$(mktemp -d -t nix-shell.XXXXXX)\"\n"));
         assert!(script.ends_with("eval \"${shellHook:-}\"\n"));
+    }
+
+    #[test]
+    fn concurrent_profile_generations_are_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| write_profile_generation(&profile, &DevEnv::default()).unwrap());
+            }
+        });
+        for n in 1..=8 {
+            assert!(tmp.path().join(format!("profile-{n}-link")).is_file());
+        }
+        assert_eq!(fs::read_link(profile).unwrap(),Path::new("profile-8-link"));
     }
 
     #[test]

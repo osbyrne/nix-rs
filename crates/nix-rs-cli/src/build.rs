@@ -1627,7 +1627,7 @@ fn create_out_links(
     store: &LocalBuildStore,
 ) -> Result<(), String> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for (idx, (out_name, sp)) in entries.iter().enumerate() {
+    for (out_name, sp) in entries {
         let c = counts.entry(out_name.as_str()).or_insert(0);
         *c += 1;
         let suffix = if out_name == "out" {
@@ -1649,31 +1649,7 @@ fn create_out_links(
             .resolve_physical_path(sp)
             .unwrap_or_else(|| store.local_physical_path(sp));
 
-        let parent = link_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let base_name = link_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("result");
-        let tmp_link = parent.join(format!(".{base_name}.tmp.{}.{idx}", std::process::id()));
-        let _ = fs::remove_file(&tmp_link);
-        symlink(&target, &tmp_link).map_err(|e| {
-            format!(
-                "creating temporary out-link '{}' -> '{}': {e}",
-                tmp_link.display(),
-                target.display()
-            )
-        })?;
-        fs::rename(&tmp_link, &link_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_link);
-            format!(
-                "creating out-link '{}' -> '{}': {e}",
-                link_path.display(),
-                target.display()
-            )
-        })?;
+        crate::atomic_symlink(&target, &link_path)?;
     }
     Ok(())
 }

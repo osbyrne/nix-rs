@@ -396,6 +396,14 @@ fn run_passthrough(nix_path: &Path, args: &[OsString]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn atomic_symlink(target: &Path, link: &Path) -> Result<(), String> {
+    let parent = link.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = tempfile::Builder::new().prefix(".nix-rs-link-").tempdir_in(parent).map_err(|e| e.to_string())?;
+    let temp = dir.path().join("link");
+    std::os::unix::fs::symlink(target,&temp).and_then(|_| std::fs::rename(&temp, link))
+        .map_err(|e| format!("updating symlink '{}': {e}",link.display()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let cfg = RouterConfig::from_env();

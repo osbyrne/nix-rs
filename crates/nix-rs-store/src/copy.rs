@@ -24,7 +24,9 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use nix_rs_core::{nar, Hash, StorePath, DEFAULT_STORE_DIR};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,8 +36,8 @@ use std::thread;
 use std::time::Duration;
 use tokio::time::timeout;
 
-const PIPE_CHUNK: usize = 128 * 1024;
-const PIPE_SLOTS: usize = 4;
+use crate::limits::PIPE_CHUNK;
+use crate::limits::PIPE_SLOTS;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// NAR compression algorithm for binary cache writes (`file://` and `http(s)://`).
@@ -511,11 +513,16 @@ pub fn query_all_local_paths(endpoint: &StoreEndpoint) -> Result<Vec<StorePath>,
     Ok(all.into_iter().collect())
 }
 
+type PathInfos = BTreeMap<StorePath, ValidPathInfo>;
+type LocalGraph = (StoreLayout, Vec<StorePath>, PathInfos);
+type CacheClosure = (BTreeMap<StorePath, NarInfo>, PathInfos);
+type HttpClient = Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>;
+
 fn load_local_source_graph(
     endpoint: &StoreEndpoint,
     roots: &[StorePath],
     recursive: bool,
-) -> Result<(StoreLayout, Vec<StorePath>, BTreeMap<StorePath, ValidPathInfo>), String> {
+) -> Result<LocalGraph, String> {
     let layout = endpoint
         .local_layout()
         .ok_or("expected local source store")?;
@@ -534,22 +541,31 @@ fn load_local_source_graph(
     Ok((layout, ordered, infos))
 }
 
-fn query_local_existing(layout: &StoreLayout, candidates: &[StorePath]) -> BTreeSet<StorePath> {
+fn query_local_existing(
+    layout: &StoreLayout,
+    candidates: &[StorePath],
+) -> Result<BTreeSet<StorePath>, String> {
     let mut existing = BTreeSet::new();
     let db_path = layout.db_path();
-    if !db_path.exists() {
-        return existing;
+    if !db_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(existing);
     }
-    if let Ok(reader) = LocalStoreReader::open(StoreConfig::new(&layout.store_dir, &db_path)) {
-        if let Ok(infos) = reader.query_path_infos(candidates) {
-            for sp in infos.into_keys() {
-                if fs::symlink_metadata(layout.physical_path(&sp)).is_ok() {
-                    existing.insert(sp);
-                }
+    let reader = LocalStoreReader::open(StoreConfig::new(&layout.store_dir, &db_path))
+        .map_err(|e| e.to_string())?;
+    for sp in reader
+        .query_path_infos(candidates)
+        .map_err(|e| e.to_string())?
+        .into_keys()
+    {
+        match fs::symlink_metadata(layout.physical_path(&sp)) {
+            Ok(_) => {
+                existing.insert(sp);
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("checking destination '{sp}': {e}")),
         }
     }
-    existing
+    Ok(existing)
 }
 
 fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport, String> {
@@ -567,7 +583,7 @@ fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
             dst_layout.physical_store_dir.display()
         )
     })?;
-    let existing = query_local_existing(&dst_layout, &ordered);
+    let existing = query_local_existing(&dst_layout, &ordered)?;
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();
@@ -912,7 +928,7 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_http_client() -> Result<Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>, String> {
+fn build_http_client() -> Result<HttpClient, String> {
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_connect_timeout(Some(Duration::from_secs(10)));
@@ -997,7 +1013,7 @@ fn discover_file_cache_closure(
     recursive: bool,
     check_sigs: bool,
     trusted_keys: &[TrustedKey],
-) -> Result<(BTreeMap<StorePath, NarInfo>, BTreeMap<StorePath, ValidPathInfo>), String> {
+) -> Result<CacheClosure, String> {
     if check_sigs && trusted_keys.is_empty() {
         return Err(
             "no trusted public keys configured for signature verification (pass --trusted-public-keys or --no-check-sigs)"
@@ -1007,17 +1023,29 @@ fn discover_file_cache_closure(
 
     let mut narinfos: BTreeMap<StorePath, NarInfo> = BTreeMap::new();
     let mut graph: BTreeMap<StorePath, ValidPathInfo> = BTreeMap::new();
+    if roots.len() > crate::limits::CLOSURE_PATHS {
+        return Err("too many cache closure roots".into());
+    }
     let mut queue: VecDeque<StorePath> = roots.iter().cloned().collect();
     let mut seen: BTreeSet<StorePath> = roots.iter().cloned().collect();
 
     while let Some(sp) = queue.pop_front() {
         let narinfo_path = dir.join(format!("{}.narinfo", sp.hash_part()));
-        let text = fs::read_to_string(&narinfo_path).map_err(|e| {
-            format!(
-                "path '{sp}' not found in binary cache '{}' ({e})",
-                dir.display()
-            )
-        })?;
+        let mut text = String::new();
+        fs::File::open(&narinfo_path)
+            .and_then(|f| {
+                f.take(crate::limits::MAX_NARINFO_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+            })
+            .map_err(|e| {
+                format!(
+                    "path '{sp}' not found in binary cache '{}' ({e})",
+                    dir.display()
+                )
+            })?;
+        if text.len() > crate::limits::MAX_NARINFO_BYTES {
+            return Err("oversized narinfo".into());
+        }
         let ni = if check_sigs {
             NarInfo::parse_and_verify(&text, &sp, trusted_keys)
                 .map_err(|e| format!("verifying '{sp}' from '{}': {e}", dir.display()))?
@@ -1031,6 +1059,9 @@ fn discover_file_cache_closure(
         if recursive {
             for r in &ni.references {
                 if seen.insert(r.clone()) {
+                    if seen.len() > crate::limits::CLOSURE_PATHS {
+                        return Err("cache closure limit exceeded".into());
+                    }
                     queue.push_back(r.clone());
                 }
             }
@@ -1070,7 +1101,7 @@ fn copy_file_cache_to_local(
             dst_layout.physical_store_dir.display()
         )
     })?;
-    let existing = query_local_existing(&dst_layout, &ordered);
+    let existing = query_local_existing(&dst_layout, &ordered)?;
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();
@@ -1194,7 +1225,7 @@ fn copy_http_cache_to_local(
             dst_layout.physical_store_dir.display()
         )
     })?;
-    let existing = query_local_existing(&dst_layout, &ordered);
+    let existing = query_local_existing(&dst_layout, &ordered)?;
 
     let mut report = CopyReport::default();
     let mut to_download: Vec<StorePath> = Vec::new();
@@ -1358,18 +1389,25 @@ async fn publish_narinfos_in_topo_waves(
     http: &Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
     base_url: &str,
     ordered: &[StorePath],
-    narinfo_texts: &mut HashMap<StorePath, String>,
-    deps_of: &HashMap<StorePath, Vec<StorePath>>,
+    narinfo_texts: &mut FxHashMap<StorePath, String>,
+    deps_of: &FxHashMap<StorePath, Vec<StorePath>>,
     concurrency: usize,
     req_timeout: Duration,
 ) -> Result<(), String> {
-    let to_publish: HashSet<StorePath> = narinfo_texts.keys().cloned().collect();
+    if ordered.len() > crate::limits::CLOSURE_PATHS
+        || narinfo_texts.len() > crate::limits::CLOSURE_PATHS
+    {
+        return Err("publication closure limit exceeded".into());
+    }
+    let to_publish: FxHashSet<StorePath> = narinfo_texts.keys().cloned().collect();
     if to_publish.is_empty() {
         return Ok(());
     }
 
-    let mut remaining_deps: HashMap<StorePath, usize> = HashMap::with_capacity(to_publish.len());
-    let mut dependents: HashMap<StorePath, Vec<StorePath>> = HashMap::with_capacity(to_publish.len());
+    let mut remaining_deps: FxHashMap<StorePath, usize> =
+        FxHashMap::with_capacity_and_hasher(to_publish.len(), Default::default());
+    let mut dependents: FxHashMap<StorePath, Vec<StorePath>> =
+        FxHashMap::with_capacity_and_hasher(to_publish.len(), Default::default());
     let mut ready: VecDeque<StorePath> = VecDeque::new();
 
     for sp in ordered {
@@ -1498,7 +1536,7 @@ fn copy_local_to_http_cache(
         ensure_remote_cache_info(&http, &base_url, &store_dir, req_timeout).await?;
 
         // Phase 1: Concurrent HEAD checks to skip paths already present on the cache.
-        let mut present: HashSet<StorePath> = HashSet::new();
+        let mut present: FxHashSet<StorePath> = FxHashSet::default();
         {
             let mut pending = ordered.iter().cloned();
             let mut active = FuturesUnordered::new();
@@ -1543,7 +1581,8 @@ fn copy_local_to_http_cache(
         }
 
         // Phase 2: Concurrently encode+compress+sign (on blocking pool) and PUT NAR blobs.
-        let mut narinfo_texts: HashMap<StorePath, String> = HashMap::with_capacity(missing.len());
+        let mut narinfo_texts: FxHashMap<StorePath, String> =
+            FxHashMap::with_capacity_and_hasher(missing.len(), Default::default());
         {
             let mut pending = missing.iter().cloned();
             let mut active = FuturesUnordered::new();
@@ -1608,7 +1647,7 @@ fn copy_local_to_http_cache(
         }
 
         // Phase 3: Concurrently PUT `.narinfo` records in topological dependency waves.
-        let deps_of: HashMap<StorePath, Vec<StorePath>> = missing
+        let deps_of: FxHashMap<StorePath, Vec<StorePath>> = missing
             .iter()
             .map(|sp| (sp.clone(), infos[sp].references.iter().cloned().collect()))
             .collect();
@@ -1837,7 +1876,7 @@ fn copy_cache_to_cache(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
         }
 
         // Check presence on destination.
-        let mut present: HashSet<StorePath> = HashSet::new();
+        let mut present: FxHashSet<StorePath> = FxHashSet::default();
         match &config.to {
             StoreEndpoint::FileBinaryCache { dir: dst_dir, .. } => {
                 for sp in &ordered {
@@ -1890,7 +1929,7 @@ fn copy_cache_to_cache(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
         }
 
         // Concurrently fetch/read blobs and write/PUT blobs to destination.
-        let mut narinfo_texts: HashMap<StorePath, String> = HashMap::with_capacity(missing.len());
+        let mut narinfo_texts: FxHashMap<StorePath, String> = FxHashMap::with_capacity_and_hasher(missing.len(), Default::default());
         {
             let mut pending = missing.iter().cloned();
             let mut active = FuturesUnordered::new();
@@ -2057,7 +2096,7 @@ fn copy_cache_to_cache(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
                 }
             }
             StoreEndpoint::HttpBinaryCache { base_url, .. } => {
-                let deps_of: HashMap<StorePath, Vec<StorePath>> = missing
+                let deps_of: FxHashMap<StorePath, Vec<StorePath>> = missing
                     .iter()
                     .map(|sp| {
                         (
@@ -2210,7 +2249,7 @@ fn pull_paths(
             dst_layout.physical_store_dir.display()
         )
     })?;
-    let existing = query_local_existing(&dst_layout, &ordered);
+    let existing = query_local_existing(&dst_layout, &ordered)?;
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();

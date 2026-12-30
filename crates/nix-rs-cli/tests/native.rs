@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use nix_rs_core::Hash;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

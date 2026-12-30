@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_core::{make_text_path, nar, Hash, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_store::{collect_garbage, discover_gc_roots, GcConfig, LocalStoreReader, StoreConfig};
 use rusqlite::{params, Connection};
@@ -384,4 +386,41 @@ fn gc_keep_derivations_protects_live_deriver_and_its_closure() {
         BTreeSet::from([drv.clone(), drv_dep.clone()])
     );
     assert_eq!(store.valid_paths(), BTreeSet::from([out]));
+}
+
+#[test]
+fn gc_recovers_a_live_trashed_path_and_honors_backing_refs() {
+    let store = TestStore::new();
+    let root = store.add_dir_entry("root", &[], &[], None);
+    let dep = store.add_dir_entry("dep", &[("value", b"live")], &[], None);
+    let config = GcConfig::with_root(store.root(), None);
+    symlink(root.as_str(), config.state_dir.join("gcroots/root")).unwrap();
+    let db = Connection::open(config.db_path()).unwrap();
+    db.execute_batch("CREATE TABLE ExternalRefs(referrer integer, reference_path text)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO ExternalRefs SELECT id, ?1 FROM ValidPaths WHERE path = ?2",
+        [dep.as_str(), root.as_str()],
+    )
+    .unwrap();
+    let trash = config.physical_store_dir.join(".trash");
+    fs::create_dir(&trash).unwrap();
+    // Match move_to_trash, which allows the directory's parent link to change.
+    fs::set_permissions(store.phys(&dep), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(store.phys(&dep), trash.join(dep.base_name())).unwrap();
+    let report = collect_garbage(&config).unwrap();
+    assert!(report.live_paths.contains(&dep));
+    assert_eq!(fs::read(store.phys(&dep).join("value")).unwrap(), b"live");
+    assert_eq!(fs::metadata(store.phys(&dep)).unwrap().permissions().mode() & 0o777, 0o555);
+    assert!(!trash.exists());
+}
+
+#[test]
+fn root_symlink_cycle_aborts_collection() {
+    let store = TestStore::new();
+    let config = GcConfig::with_root(store.root(), None);
+    let dep = store.add_dir_entry("dep", &[], &[], None);
+    symlink("cycle", config.state_dir.join("gcroots/cycle")).unwrap();
+    assert!(collect_garbage(&config).is_err());
+    assert!(store.phys(&dep).is_dir());
 }

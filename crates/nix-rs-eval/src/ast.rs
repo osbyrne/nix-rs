@@ -79,7 +79,8 @@ impl Param {
 
     #[inline]
     pub fn as_pattern(self) -> Option<PatternId> {
-        self.is_pattern().then(|| PatternId((self.0 & !PARAM_PATTERN_BIT) as u32))
+        self.is_pattern()
+            .then_some(PatternId((self.0 & !PARAM_PATTERN_BIT) as u32))
     }
 }
 
@@ -89,7 +90,7 @@ impl fmt::Debug for Param {
             Some(span) => f.debug_tuple("Name").field(&span).finish(),
             None => f
                 .debug_tuple("Pattern")
-                .field(&self.as_pattern().unwrap())
+                .field(&self.as_pattern().ok_or(fmt::Error)?)
                 .finish(),
         }
     }
@@ -285,7 +286,10 @@ pub(crate) struct Nodes(Vec<Node>);
 impl Nodes {
     pub fn alloc(&mut self, node: Node) -> NodeId {
         self.0.push(node);
-        NodeId(NonZeroU32::new(self.0.len() as u32).unwrap())
+        let Some(id) = u32::try_from(self.0.len()).ok().and_then(NonZeroU32::new) else {
+            unreachable!("AST node ID out of range")
+        };
+        NodeId(id)
     }
 }
 
@@ -317,10 +321,10 @@ impl<T> Default for Builder<T> {
 
 impl<T> Builder<T> {
     pub fn finish(&mut self, mark: usize, ranges: &mut Vec<(u32, u32)>) -> Slice<T> {
-        let start = self.arena.0.len() as u32;
+        let start = crate::limits::index32(self.arena.0.len());
         self.arena.0.extend(self.pending.drain(mark..));
-        let end = self.arena.0.len() as u32;
-        let index = ranges.len() as u32;
+        let end = crate::limits::index32(self.arena.0.len());
+        let index = crate::limits::index32(ranges.len());
         ranges.push((start, end));
         Slice {
             index,

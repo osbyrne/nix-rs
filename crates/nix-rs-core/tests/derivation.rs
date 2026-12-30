@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_core::{
     derivation::{
         aterm, ContentAlgorithm, ContentIngestionMethod, Derivation, HashModulo, HashModuloCache,

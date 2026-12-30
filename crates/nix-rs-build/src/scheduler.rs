@@ -44,7 +44,7 @@ pub enum BuildEvent {
 pub type BuildEventHook = Arc<dyn Fn(BuildEvent) + Send + Sync>;
 
 /// Scheduler and sandbox execution configuration.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BuildConfig {
     /// Maximum concurrent derivation builds (`0` = auto-detect host CPU count).
     pub max_jobs: usize,
@@ -63,21 +63,6 @@ pub struct BuildConfig {
     pub sandbox: SandboxConfig,
     /// Optional structured event observer.
     pub event_hook: Option<BuildEventHook>,
-}
-
-impl Default for BuildConfig {
-    fn default() -> Self {
-        Self {
-            max_jobs: 0,
-            cores_per_job: 0,
-            keep_going: false,
-            force_rebuild: false,
-            timeout: None,
-            max_silent_time: None,
-            sandbox: SandboxConfig::default(),
-            event_hook: None,
-        }
-    }
 }
 
 /// Per-derivation build summary.
@@ -115,8 +100,8 @@ pub struct BuildScheduler {
 struct WorkerState {
     /// Longest critical path first, then lowest node ID.
     ready: BinaryHeap<(usize, Reverse<usize>)>,
-    /// Remaining unsatisfied dependency count per DAG node.
-    remaining_deps: Vec<usize>,
+    /// Completed dependency count per DAG node.
+    completed_deps: Vec<usize>,
     /// Count of derivations currently executing in worker threads.
     active_jobs: usize,
     /// Total remaining nodes that have not yet finished (succeeded, skipped, or failed/blocked).
@@ -181,12 +166,12 @@ impl BuildScheduler {
         } else {
             self.config.max_jobs
         }
-        .max(1);
+        .clamp(1, crate::limits::BUILD_JOBS);
         let worker_count = max_jobs.min(dag.pending_build_count().max(1));
 
         // Seed initial state: already-valid nodes are immediately marked skipped and
         // unblock their dependents.
-        let mut remaining_deps: Vec<usize> = dag.nodes.iter().map(|n| n.deps.len()).collect();
+        let mut completed_deps: Vec<usize> = vec![0; dag.nodes.len()];
         let mut skipped = BTreeSet::new();
         let mut ready = BinaryHeap::new();
         let mut pending_nodes = 0usize;
@@ -200,7 +185,8 @@ impl BuildScheduler {
                     });
                 }
                 for &dependent in &node.dependents {
-                    remaining_deps[dependent] = remaining_deps[dependent].saturating_sub(1);
+                    completed_deps[dependent] += 1;
+                    assert!(completed_deps[dependent] <= dag.nodes[dependent].deps.len());
                 }
             } else {
                 pending_nodes += 1;
@@ -208,7 +194,7 @@ impl BuildScheduler {
         }
 
         for node in &dag.nodes {
-            if !node.already_valid && remaining_deps[node.id] == 0 {
+            if !node.already_valid && completed_deps[node.id] == node.deps.len() {
                 ready.push((node.critical_path_depth, Reverse(node.id)));
             }
         }
@@ -216,7 +202,7 @@ impl BuildScheduler {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 ready,
-                remaining_deps,
+                completed_deps,
                 active_jobs: 0,
                 pending_nodes,
                 built: BTreeMap::new(),
@@ -255,7 +241,8 @@ impl BuildScheduler {
 
         if !self.config.keep_going && !failed.is_empty() {
             if failed.len() == 1 {
-                return Err(Box::new(failed.into_iter().next().unwrap().1));
+                let mut failed = failed;
+                return Err(Box::new(failed.remove(0).1));
             }
             return Err(Box::new(BuildError::Multiple(failed)));
         }
@@ -320,6 +307,7 @@ fn worker_loop(
                     if st.blocked_nodes.contains(&id) {
                         continue;
                     }
+                    assert_eq!(st.completed_deps[id], dag.nodes[id].deps.len());
                     st.active_jobs += 1;
                     st.max_concurrency = st.max_concurrency.max(st.active_jobs);
                     let cores = if config.cores_per_job > 0 {
@@ -383,8 +371,9 @@ fn worker_loop(
                     if st.blocked_nodes.contains(&dependent) {
                         continue;
                     }
-                    st.remaining_deps[dependent] -= 1;
-                    if st.remaining_deps[dependent] == 0 {
+                    st.completed_deps[dependent] += 1;
+                    assert!(st.completed_deps[dependent] <= dag.nodes[dependent].deps.len());
+                    if st.completed_deps[dependent] == dag.nodes[dependent].deps.len() {
                         st.ready
                             .push((dag.nodes[dependent].critical_path_depth, Reverse(dependent)));
                     }

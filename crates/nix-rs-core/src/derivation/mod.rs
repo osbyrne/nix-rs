@@ -38,7 +38,7 @@ impl OutputSet {
     /// Construct an empty output set.
     #[inline]
     pub fn empty() -> Self {
-        Self::Custom(Box::new(BTreeSet::new()))
+        Self::Custom(Box::default())
     }
 
     /// Construct the single-output `["out"]` selection without heap allocation.

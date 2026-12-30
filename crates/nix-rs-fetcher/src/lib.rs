@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+mod limits;
+
 mod git;
 mod lazy_tree;
 pub mod lock;
@@ -15,7 +17,7 @@ pub use lazy_tree::{Access, LazyTree};
 
 use ignore::{WalkBuilder, WalkState};
 use nix_rs_core::{hash::HashAlgorithm, nar, Hash};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -77,7 +79,7 @@ struct DirNode {
 // directory paths remain in a map; entry names never allocate individually.
 #[derive(Default)]
 struct DirectoryArena {
-    paths: HashMap<PathBuf, u32>,
+    paths: FxHashMap<PathBuf, u32>,
     nodes: Vec<DirNode>,
     links: Vec<Link>,
     bytes: Vec<u8>,
@@ -88,21 +90,25 @@ impl DirectoryArena {
         if let Some(&id) = self.paths.get(path) {
             return id;
         }
-        let id = u32::try_from(self.nodes.len()).expect("directory arena overflow");
+        let id = u32::try_from(self.nodes.len())
+            .unwrap_or_else(|_| unreachable!("directory arena overflow"));
         self.nodes.push(DirNode { head: NONE });
         self.paths.insert(path.to_owned(), id);
         id
     }
 
     fn copy_span(&mut self, name: &[u8]) -> (u32, u32) {
-        let start = u32::try_from(self.bytes.len()).expect("directory name slab overflow");
+        let start = u32::try_from(self.bytes.len())
+            .unwrap_or_else(|_| unreachable!("directory name slab overflow"));
         self.bytes.extend_from_slice(name);
-        let len = u32::try_from(name.len()).expect("directory entry name overflow");
+        let len = u32::try_from(name.len())
+            .unwrap_or_else(|_| unreachable!("directory entry name overflow"));
         (start, len)
     }
 
     fn attach_span(&mut self, node: u32, start: u32, len: u32) {
-        let id = u32::try_from(self.links.len()).expect("directory link arena overflow");
+        let id = u32::try_from(self.links.len())
+            .unwrap_or_else(|_| unreachable!("directory link arena overflow"));
         let head = self.nodes[node as usize].head;
         self.links.push(Link {
             start,
@@ -121,7 +127,10 @@ impl DirectoryArena {
         if entry.file_type().is_some_and(|ty| ty.is_dir()) {
             self.ensure_dir(entry.path());
         } else {
-            let parent = entry.path().parent().unwrap();
+            let parent = entry
+                .path()
+                .parent()
+                .unwrap_or_else(|| unreachable!("source entry outside root"));
             let node = self.ensure_dir(parent);
             let name = entry.file_name();
             self.push_name(node, name.as_encoded_bytes());
@@ -159,7 +168,7 @@ impl Drop for Worker<'_> {
     fn drop(&mut self) {
         self.batches
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(std::mem::take(&mut self.local));
     }
 }
@@ -190,7 +199,8 @@ fn merge(root: &Path, batches: Vec<DirectoryArena>) -> DirectoryArena {
                     }
                     break;
                 }
-                let new_id = u32::try_from(dirs.nodes.len()).expect("directory arena overflow");
+                let new_id = u32::try_from(dirs.nodes.len())
+                    .unwrap_or_else(|_| unreachable!("directory arena overflow"));
                 dirs.nodes.push(DirNode { head: NONE });
                 dirs.paths.insert(cur.clone(), new_id);
                 if let Some((start, len)) = carry {
@@ -209,7 +219,10 @@ fn merge(root: &Path, batches: Vec<DirectoryArena>) -> DirectoryArena {
                     break;
                 };
                 let (start, len) = dirs.copy_span(name.as_encoded_bytes());
-                cur = cur.parent().unwrap().to_owned();
+                cur = cur
+                    .parent()
+                    .unwrap_or_else(|| unreachable!("directory outside source root"))
+                    .to_owned();
                 carry = Some((start, len));
             }
         }
@@ -234,6 +247,7 @@ fn walk(root: &Path, filter: SourceFilter) -> io::Result<DirectoryArena> {
         }
     }
 
+    let entries = std::sync::atomic::AtomicUsize::new(0);
     let batches = Mutex::new(Vec::new());
     let error = OnceLock::new();
     builder.build_parallel().run(|| {
@@ -243,6 +257,7 @@ fn walk(root: &Path, filter: SourceFilter) -> io::Result<DirectoryArena> {
         };
         let error = &error;
         let gitlinks = &gitlinks;
+        let entries = &entries;
         Box::new(move |result| {
             let entry = match result {
                 Ok(entry) => entry,
@@ -251,6 +266,15 @@ fn walk(root: &Path, filter: SourceFilter) -> io::Result<DirectoryArena> {
                     return WalkState::Quit;
                 }
             };
+            if entry.depth() > crate::limits::WALK_DEPTH
+                || entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= crate::limits::WALK_ENTRIES
+            {
+                let _ = error.set(ignore::Error::Io(io::Error::other(
+                    "source tree limit exceeded",
+                )));
+                return WalkState::Quit;
+            }
             if let Some(err) = entry.error() {
                 let _ = error.set(err.clone());
                 return WalkState::Quit;
@@ -275,5 +299,10 @@ fn walk(root: &Path, filter: SourceFilter) -> io::Result<DirectoryArena> {
         return Err(io::Error::new(kind, err));
     }
 
-    Ok(merge(root, batches.into_inner().unwrap()))
+    Ok(merge(
+        root,
+        batches
+            .into_inner()
+            .map_err(|_| io::Error::other("directory worker failed"))?,
+    ))
 }

@@ -1244,3 +1244,25 @@ fn derivation_equality_forces_only_type_and_output_path() {
     ]"#;
     assert_eq!(json(source), "[true,false,false,false]");
 }
+
+#[test]
+fn import_eviction_keeps_recent_modules_and_stable_ids() {
+    let mut imports = ImportCache::default();
+    for i in 0..crate::limits::IMPORTS {
+        imports
+            .modules_by_path
+            .put(PathBuf::from(i.to_string()), u32::try_from(i).unwrap());
+    }
+    assert_eq!(imports.modules_by_path.get(Path::new("0")), Some(&0));
+    imports.modules_by_path.put("new".into(), 42);
+    assert_eq!(imports.modules_by_path.len(), crate::limits::IMPORTS);
+    assert_eq!(imports.modules_by_path.get(Path::new("0")), Some(&0));
+    assert!(!imports.modules_by_path.contains(Path::new("1")));
+}
+
+#[test]
+#[should_panic(expected = "STATE_PENDING")]
+fn unclaimed_thunk_cannot_publish() {
+    let thunk = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
+    thunk.finish_ok(Value::Null);
+}

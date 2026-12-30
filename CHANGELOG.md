@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Changed
+- [Bounded execution](docs/ADRs/0030-bounded-execution.md) adds iterative parsing and tree traversal, deterministic lookup tables, cache and protocol limits, and release assertions across the six crates. GC recovers live staged objects and preserves backing references that become local. See [migration notes](docs/BREAKING_CHANGES.md) for new input limits.
 - The [Phase 8 audit](docs/UNSAFE_AUDIT.md) counts 23 unsafe sites across all targets, down from 33 at v0.1.5. Immutable [interned attribute sets](docs/ADRs/0028-interned-attrs.md) remove the mutable set accessors. Rust now infers `Send` for `AtomicThunk`.
 - [Single-pass output verification](docs/ADRs/0029-single-pass-reference-scanning.md) replaces `ReferenceScanner` with `RefScanSink`. Bare candidate hashes in NAR names, links and contents count as references. Completion callbacks may run concurrently.
 - [Phase 8 migration notes](docs/BREAKING_CHANGES.md) cover packed parameter, capture and formal accessors, the 24-bit instruction operand limit, the store prefix length bound and the daemon's five-minute default session deadline.

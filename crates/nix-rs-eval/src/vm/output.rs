@@ -101,7 +101,7 @@ impl WorkerVm<'_, '_> {
                             .heap
                             .copied_paths
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .entry(sp.clone())
                             .or_insert(resolved);
                         if is_git {
@@ -109,7 +109,7 @@ impl WorkerVm<'_, '_> {
                                 .heap
                                 .git_filtered_paths
                                 .write()
-                                .unwrap()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .insert(sp.clone());
                         }
                     }
@@ -127,7 +127,7 @@ impl WorkerVm<'_, '_> {
             }
             Kind::List(id) if mode.coerce_more => {
                 let items = self.list_items(id).to_vec();
-                self.pre_force_parallel_values(&items, 16, BatchKind::ForceWhnf);
+                self.pre_force_parallel_values(&items, 16, BatchKind::Whnf);
                 self.work.push(Task::Join(items.len(), " "));
                 self.work
                     .extend(items.into_iter().rev().map(|v| Task::Stringify(v, mode)));
@@ -237,41 +237,36 @@ impl WorkerVm<'_, '_> {
             self.shared.pool.submit_and_wait(
                 self,
                 to_eval,
-                BatchKind::ForceDeepRender { json, max_depth: 2 },
+                BatchKind::DeepRender { json, max_depth: 2 },
             );
         }
     }
 
     pub(super) fn render(&mut self) -> Result<()> {
-        let json = self.renders.last().unwrap().output == Output::Json;
+        let frame = self
+            .renders
+            .len()
+            .checked_sub(1)
+            .ok_or("missing render frame")?;
+        let json = self.renders[frame].output == Output::Json;
         let value = self.pop();
         match value.kind(&self.shared.heap) {
-            Kind::Null => self.renders.last_mut().unwrap().text.push_str("null"),
-            Kind::Bool(b) => {
-                self.renders
-                    .last_mut()
-                    .unwrap()
-                    .text
-                    .push_str(if b { "true" } else { "false" })
+            Kind::Null => self.renders[frame].text.push_str("null"),
+            Kind::Bool(b) => self.renders[frame]
+                .text
+                .push_str(if b { "true" } else { "false" }),
+            Kind::Int(i) => {
+                write!(self.renders[frame].text, "{i}").map_err(|_| "render formatting failed")?
             }
-            Kind::Int(i) => write!(self.renders.last_mut().unwrap().text, "{i}").unwrap(),
             Kind::Float(f) if json => {
-                self.renders
-                    .last_mut()
-                    .unwrap()
-                    .text
-                    .push_str(&json_float(f));
+                self.renders[frame].text.push_str(&json_float(f));
             }
             Kind::Float(f) => {
-                self.renders
-                    .last_mut()
-                    .unwrap()
-                    .text
-                    .push_str(&format_float(f));
+                self.renders[frame].text.push_str(&format_float(f));
             }
             Kind::String(i) => {
                 let s = self.shared.heap.strings.get(i);
-                let state = self.renders.last_mut().unwrap();
+                let state = &mut self.renders[frame];
                 quote(&mut state.text, &s.text, json);
                 if json {
                     state.context.extend_from(&s.context);
@@ -281,7 +276,7 @@ impl WorkerVm<'_, '_> {
                 if self.shared.flakes.is_some() {
                     let path = self.logical_path(self.path_entry(i))?;
                     let display = path.to_string_lossy();
-                    let state = self.renders.last_mut().unwrap();
+                    let state = &mut self.renders[frame];
                     if json {
                         quote(&mut state.text, &display, true);
                     } else {
@@ -295,22 +290,22 @@ impl WorkerVm<'_, '_> {
                             .heap
                             .copied_paths
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .entry(sp.clone())
                             .or_insert(resolved);
                     }
-                    let state = self.renders.last_mut().unwrap();
+                    let state = &mut self.renders[frame];
                     quote(&mut state.text, &ns.text, true);
                     state.context.extend_from(&ns.context);
                 } else {
                     let display = self.shared.heap.paths.get(i).to_string_lossy();
-                    self.renders.last_mut().unwrap().text.push_str(&display);
+                    self.renders[frame].text.push_str(&display);
                 }
             }
             Kind::List(id) | Kind::Set(id) => {
                 let set = matches!(value.kind(&self.shared.heap), Kind::Set(_));
                 let is_empty_list = !set && self.list_items(id).is_empty();
-                let state = self.renders.last_mut().unwrap();
+                let state = &mut self.renders[frame];
                 // The plain printer treats the outer list as a copy and
                 // prints empty lists in full at every occurrence.
                 let track = json || set || (!state.text.is_empty() && !is_empty_list);
@@ -333,7 +328,8 @@ impl WorkerVm<'_, '_> {
                             self.work.push(Task::Render);
                             self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
                         } else {
-                            self.work.push(Task::Print(*attrs.get("outPath").unwrap()));
+                            self.work
+                                .push(Task::Print(*attrs.get("outPath").ok_or("missing outPath")?));
                         }
                         return Ok(());
                     }
@@ -342,9 +338,7 @@ impl WorkerVm<'_, '_> {
                     self.pre_force_render_children(&values, json);
 
                     self.work.push(Task::Emit("}"));
-                    self.renders
-                        .last_mut()
-                        .unwrap()
+                    self.renders[frame]
                         .text
                         .push_str(if json { "{" } else { "{ " });
                     for (i, &(name, item)) in entries.into_iter().enumerate().rev() {
@@ -363,9 +357,7 @@ impl WorkerVm<'_, '_> {
                     self.pre_force_render_children(&items, json);
 
                     self.work.push(Task::Emit("]"));
-                    self.renders
-                        .last_mut()
-                        .unwrap()
+                    self.renders[frame]
                         .text
                         .push_str(if json { "[" } else { "[ " });
                     for (i, item) in items.into_iter().enumerate().rev() {
@@ -388,30 +380,23 @@ impl WorkerVm<'_, '_> {
                     .lambda_names
                     .get(&offset)
                     .map(|&s| module.program().string(s));
-                let text = &mut self.renders.last_mut().unwrap().text;
+                let text = &mut self.renders[frame].text;
                 text.push_str("«lambda");
                 if let Some(name) = name {
                     text.push(' ');
                     text.push_str(name);
                 }
-                write!(text, " @ {}:{line}:{col}»", module.source_name).unwrap();
+                write!(text, " @ {}:{line}:{col}»", module.source_name)
+                    .map_err(|_| "render formatting failed")?;
             }
-            Kind::Builtin(b) if !json => {
-                write!(
-                    self.renders.last_mut().unwrap().text,
-                    "«primop {}»",
-                    b.name()
-                )
-                .unwrap()
-            }
-            Kind::Partial(b, _) if !json => {
-                write!(
-                    self.renders.last_mut().unwrap().text,
-                    "«partially applied primop {}»",
-                    b.name()
-                )
-                .unwrap()
-            }
+            Kind::Builtin(b) if !json => write!(self.renders[frame].text, "«primop {}»", b.name())
+                .map_err(|_| "render formatting failed")?,
+            Kind::Partial(b, _) if !json => write!(
+                self.renders[frame].text,
+                "«partially applied primop {}»",
+                b.name()
+            )
+            .map_err(|_| "render formatting failed")?,
             _ => return Err("cannot convert a function to JSON".into()),
         }
         Ok(())
@@ -419,7 +404,9 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn key(&mut self, id: ArenaId) {
         let name = &self.shared.heap.strings.get(id).text;
-        let state = self.renders.last_mut().unwrap();
+        let Some(state) = self.renders.last_mut() else {
+            unreachable!("key outside render")
+        };
         let json = state.output == Output::Json;
         if !json && identifier(name) {
             state.text.push_str(name);
@@ -442,7 +429,10 @@ fn identifier(name: &str) -> bool {
 
 fn quote(out: &mut String, text: &str, json: bool) {
     if json {
-        out.push_str(&serde_json::to_string(text).unwrap());
+        out.push_str(
+            &serde_json::to_string(text)
+                .unwrap_or_else(|_| unreachable!("UTF-8 string serializes as JSON")),
+        );
     } else {
         out.push('"');
         let mut chars = text.chars().peekable();
@@ -470,11 +460,15 @@ fn json_float(f: f64) -> String {
     }
     if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) {
         let sci = format!("{f:e}");
-        let (digits, exponent) = sci.split_once('e').unwrap();
-        let exp: i32 = exponent.parse().unwrap();
+        let Some((digits, exponent)) = sci.split_once('e') else {
+            return sci;
+        };
+        let Ok(exp) = exponent.parse::<i32>() else {
+            return sci;
+        };
         format!("{digits}e{exp:+03}")
     } else {
-        serde_json::to_string(&f).unwrap()
+        serde_json::Value::from(f).to_string()
     }
 }
 
@@ -484,7 +478,9 @@ fn format_float(f: f64) -> String {
     let Some((mantissa, exponent)) = sci.split_once('e') else {
         return sci;
     };
-    let exp: i32 = exponent.parse().unwrap();
+    let Ok(exp) = exponent.parse::<i32>() else {
+        return sci;
+    };
     if !(-4..6).contains(&exp) {
         let digits = mantissa.trim_end_matches('0').trim_end_matches('.');
         format!("{digits}e{exp:+03}")

@@ -91,8 +91,14 @@ impl Source {
             let mut node = lock.node_value(id).clone();
             node.insert("inputs".into(), json!(lock.input_names(id)));
             if let Some(parent) = node.get("parent").and_then(Value::as_array) {
-                let path: Vec<_> = parent.iter().map(|p| p.as_str().unwrap()).collect();
-                node.insert("parent".into(), json!(lock.resolve(&path).unwrap()));
+                let path: Vec<_> = parent
+                    .iter()
+                    .map(|p| p.as_str().ok_or("invalid lock parent"))
+                    .collect::<Result<_, _>>()?;
+                node.insert(
+                    "parent".into(),
+                    json!(lock.resolve(&path).ok_or("unresolved lock parent")?),
+                );
             }
             nodes.insert(lock.node_name(id).to_owned(), Value::Object(node));
         }
@@ -395,7 +401,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push(digit(pair[0])? * 16 + digit(pair[1])?);
     }
     Some(out)
@@ -674,7 +680,9 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     fs::create_dir(&tree)?;
     let metadata = if let ("github", Some(rev)) = (kind, rev) {
         let archive = temp.path().join("archive");
-        let project = url.strip_prefix("https://github.com/").unwrap();
+        let project = url
+            .strip_prefix("https://github.com/")
+            .ok_or_else(|| Error::other("invalid GitHub URL"))?;
         run(Command::new("curl")
             .args([
                 "-q",

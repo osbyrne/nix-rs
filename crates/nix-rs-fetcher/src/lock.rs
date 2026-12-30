@@ -6,8 +6,10 @@
 //! arena indices instead of duplicating a second string-keyed DOM.
 
 use nix_rs_core::{Hash, HashAlgorithm};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -32,7 +34,7 @@ pub struct LockFile {
     values: Vec<Object>,
     raw_inputs: Vec<BTreeMap<String, RawInput>>,
     resolved: Vec<BTreeMap<String, NodeId>>,
-    by_name: HashMap<String, NodeId>,
+    by_name: FxHashMap<String, NodeId>,
 }
 
 type Object = Map<String, Value>;
@@ -123,8 +125,11 @@ impl LockFile {
             return Err(format!("missing root node '{root_name}'"));
         }
 
+        if nodes.len() > crate::limits::LOCK_NODES {
+            return Err("flake lock node limit exceeded".into());
+        }
         let mut names = Vec::with_capacity(nodes.len());
-        let mut by_name = HashMap::with_capacity(nodes.len());
+        let mut by_name = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for (id, node) in nodes {
             if id.is_empty() || !node.is_object() {
                 return Err(format!("invalid node '{id}'"));
@@ -143,7 +148,7 @@ impl LockFile {
             if node.get("flake").is_some_and(|v| !v.is_boolean()) {
                 return Err(format!("{id}.flake must be boolean"));
             }
-            let node_id = NodeId(names.len() as u32);
+            let node_id = NodeId(u32::try_from(names.len()).map_err(|_| "too many lock nodes")?);
             names.push(id.clone());
             by_name.insert(id.clone(), node_id);
         }
@@ -237,7 +242,7 @@ impl LockFile {
     }
 
     pub fn node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        (0..self.names.len() as u32).map(NodeId)
+        (0u32..).take(self.names.len()).map(NodeId)
     }
 
     pub fn node_name(&self, id: NodeId) -> &str {
@@ -303,9 +308,9 @@ impl LockFile {
 
     /// Re-key nodes by first input name, retaining the original follows arrays.
     pub fn to_json(&self) -> Value {
-        let mut keys = HashMap::new();
-        let mut used = HashSet::new();
-        let mut counters = HashMap::new();
+        let mut keys = FxHashMap::default();
+        let mut used = FxHashSet::default();
+        let mut counters = FxHashMap::default();
         self.walk(|id, _, input| {
             let mut key = input.to_owned();
             while !used.insert(key.clone()) {
@@ -350,7 +355,7 @@ impl LockFile {
     /// Suggest overrides only for distinct nodes, preferring a direct
     /// nixpkgs input. Different revisions may be intentional.
     pub fn deduplication_hints(&self) -> Vec<String> {
-        let mut parents: HashMap<NodeId, (NodeId, String)> = HashMap::new();
+        let mut parents: FxHashMap<NodeId, (NodeId, String)> = FxHashMap::default();
         let mut candidates = Vec::new();
         self.walk(|id, parent, input| {
             let Some((parent_id, parent_input)) = parent else {
@@ -462,24 +467,21 @@ fn resolve_follow(
         index: 0,
     }];
     let mut active = BTreeSet::from([edge]);
-    loop {
-        let Some(top) = stack.last() else {
-            break;
-        };
+    while let Some(top) = stack.last_mut() {
         let key = (top.node, top.input.clone());
         let part = aliases
             .get(&key)
             .and_then(|parts| parts.get(top.index))
             .cloned();
         let Some(part) = part else {
-            let finished = stack.pop().unwrap();
+            let finished = stack.pop().ok_or("missing follows frame")?;
             graph[finished.node.index()].insert(finished.input.clone(), finished.pos);
             active.remove(&(finished.node, finished.input));
             continue;
         };
         let pos = top.pos;
         if let Some(next) = graph[pos.index()].get(&part).copied() {
-            let frame = stack.last_mut().unwrap();
+            let frame = top;
             frame.pos = next;
             frame.index += 1;
         } else {

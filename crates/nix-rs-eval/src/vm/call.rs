@@ -15,7 +15,8 @@ use super::{
 };
 use crate::{ast::BinaryOp, bytecode::ChunkKind};
 use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -573,7 +574,7 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list".into());
                 };
                 let items = self.list_items(list);
-                self.pre_force_parallel_values(items, 64, BatchKind::ForceListToAttrs);
+                self.pre_force_parallel_values(items, 64, BatchKind::ListToAttrs);
                 let id = self.states.len();
                 self.states
                     .push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
@@ -581,7 +582,7 @@ impl WorkerVm<'_, '_> {
                         index: 0,
                         attrs: Vec::with_capacity(items.len()),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ListToAttrsElem(id));
             }
             ConcatLists => {
@@ -592,7 +593,7 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list".into());
                 };
                 let items = self.list_items(list).to_vec();
-                self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
+                self.pre_force_parallel_values(&items, 32, BatchKind::Whnf);
                 let id = self.states.len();
                 self.states
                     .push(super::BuiltinFrame::ConcatListsState(ConcatListsState {
@@ -600,7 +601,7 @@ impl WorkerVm<'_, '_> {
                         index: 0,
                         items: Vec::new(),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ConcatListsStep(id));
             }
             ToJson => {
@@ -615,7 +616,7 @@ impl WorkerVm<'_, '_> {
                 let text = self.string_no_context(val)?.to_string();
                 let parsed: serde_json::Value = serde_json::from_str(&text)
                     .map_err(|e| format!("invalid JSON in builtins.fromJSON: {e}"))?;
-                let v = self.from_json_value(parsed)?;
+                let v = self.import_json_value(parsed)?;
                 self.stack.push(v);
             }
             FromToml => {
@@ -624,7 +625,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let val = self.pop();
                 let text = self.string_no_context(val)?.to_string();
-                let v = self.from_toml_str(&text)?;
+                let v = self.parse_toml_str(&text)?;
                 self.stack.push(v);
             }
             ToXml => {
@@ -635,9 +636,9 @@ impl WorkerVm<'_, '_> {
                         out: "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n".to_owned(),
                         context: StringContext::default(),
                         pending: vec![XmlEvent::Value(value)],
-                        seen: HashSet::new(),
+                        seen: FxHashSet::default(),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ToXmlStep(id));
             }
             Placeholder => {
@@ -1010,8 +1011,8 @@ impl WorkerVm<'_, '_> {
                     GenericClosureState {
                         operator,
                         queue: VecDeque::new(),
-                        seen_ints: HashSet::new(),
-                        seen_strings: HashSet::new(),
+                        seen_ints: FxHashSet::default(),
+                        seen_strings: FxHashSet::default(),
                         seen_other: Vec::new(),
                         out: Vec::new(),
                         phase: ClosurePhase::GotStartSet,
@@ -1019,7 +1020,7 @@ impl WorkerVm<'_, '_> {
                         current_key: Value::Null,
                     },
                 ));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.stack.push(start_set);
                 self.work.push(Task::GenericClosureStep(id));
             }
@@ -1069,11 +1070,11 @@ impl WorkerVm<'_, '_> {
                 self.states
                     .push(super::BuiltinFrame::ConvertHashState(ConvertHashState {
                         attrs: set,
-                        phase: ConvertHashPhase::GotHash,
+                        phase: ConvertHashPhase::Hash,
                         hash_str: String::new(),
                         algo: None,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.stack.push(hash_val);
                 self.work.push(Task::ConvertHashStep(id));
             }
@@ -1131,7 +1132,7 @@ impl WorkerVm<'_, '_> {
                         current_set: ArenaId::from_shard0(0),
                         current_prefix: String::new(),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.stack.push(first);
                 self.work.push(Task::FindFileStep(id));
             }
@@ -1226,7 +1227,7 @@ impl WorkerVm<'_, '_> {
                     index: 0,
                     comparing: false,
                 }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ElemStep(id));
             }
             ConcatMap => {
@@ -1251,7 +1252,7 @@ impl WorkerVm<'_, '_> {
                         out: Vec::new(),
                         awaiting_list: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ConcatMapStep(id));
             }
             All | Any => {
@@ -1277,7 +1278,7 @@ impl WorkerVm<'_, '_> {
                         is_all,
                         checking: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::AllAnyStep(id));
             }
             Partition => {
@@ -1299,7 +1300,7 @@ impl WorkerVm<'_, '_> {
                         wrong: Vec::new(),
                         checking: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::PartitionStep(id));
             }
             Sort => {
@@ -1330,7 +1331,7 @@ impl WorkerVm<'_, '_> {
                     j: 1.min(len),
                     awaiting_cmp: false,
                 }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::SortStep(id));
             }
             MapAttrs => {
@@ -1347,7 +1348,9 @@ impl WorkerVm<'_, '_> {
                     .heap
                     .thunks
                     .push_n(self.worker_id, entries.len(), || {
-                        let &(k, v) = src.next().unwrap();
+                        let &(k, v) = src
+                            .next()
+                            .unwrap_or_else(|| unreachable!("attribute count mismatch"));
                         AtomicThunk::new(ThunkExpr::Apply2(f, Value::symbol(k), v))
                     });
                 let out = entries
@@ -1398,7 +1401,7 @@ impl WorkerVm<'_, '_> {
                         out: Vec::new(),
                         awaiting_set: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::CatAttrsStep(id));
             }
             GroupBy => {
@@ -1419,7 +1422,7 @@ impl WorkerVm<'_, '_> {
                         groups: BTreeMap::new(),
                         awaiting_key: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::GroupByStep(id));
             }
             ZipAttrsWith => {
@@ -1440,7 +1443,7 @@ impl WorkerVm<'_, '_> {
                         grouped: BTreeMap::new(),
                         awaiting_set: false,
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::ZipAttrsStep(id));
             }
             Add | Sub | Mul | Div => {
@@ -1536,7 +1539,7 @@ impl WorkerVm<'_, '_> {
                 let second = self.pop();
                 let first = self.pop();
                 self.stack.push(second);
-                self.deep_seen.push(HashSet::new());
+                self.deep_seen.push(FxHashSet::default());
                 self.work.push(Task::EndDeepForce);
                 self.stack.push(first);
                 self.work.push(Task::DeepForce);
@@ -1568,7 +1571,7 @@ impl WorkerVm<'_, '_> {
                 if !work_items.is_empty() {
                     self.shared
                         .pool
-                        .submit_and_wait(self, work_items, BatchKind::ForceWhnf);
+                        .submit_and_wait(self, work_items, BatchKind::Whnf);
                 }
                 self.stack.push(result);
             }
@@ -1612,7 +1615,12 @@ impl WorkerVm<'_, '_> {
                     .heap
                     .thunks
                     .push_n(self.worker_id, src.len(), || {
-                        AtomicThunk::new(ThunkExpr::Apply(f, *values.next().unwrap()))
+                        AtomicThunk::new(ThunkExpr::Apply(
+                            f,
+                            *values
+                                .next()
+                                .unwrap_or_else(|| unreachable!("list length mismatch")),
+                        ))
                     });
                 let items = (0..src.len())
                     .map(|i| Value::Thunk(base.offset(i)))
@@ -1664,7 +1672,7 @@ impl WorkerVm<'_, '_> {
                         .collect();
                     self.shared
                         .pool
-                        .submit_and_wait(self, checks.clone(), BatchKind::ForceWhnf);
+                        .submit_and_wait(self, checks.clone(), BatchKind::Whnf);
                     let id = self.states.len();
                     self.states.push(super::BuiltinFrame::ParallelFilterState(
                         ParallelFilterState {
@@ -1674,7 +1682,7 @@ impl WorkerVm<'_, '_> {
                             kept: Vec::new(),
                         },
                     ));
-                    self.work.push(Task::EndBuiltin);
+                    self.end_builtin_after_tasks(id);
                     self.work.push(Task::ParallelFilterCollect(id));
                     return Ok(());
                 }
@@ -1686,7 +1694,7 @@ impl WorkerVm<'_, '_> {
                         index: 0,
                         kept: Vec::new(),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::FilterNext(id));
             }
             HashString => {
@@ -1763,7 +1771,7 @@ impl WorkerVm<'_, '_> {
                         index: 0,
                         remove: Vec::new(),
                     }));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.work.push(Task::RemoveAttrsStep(id));
             }
             ConcatStringsSep => {
@@ -1783,7 +1791,7 @@ impl WorkerVm<'_, '_> {
                     self.push_string(String::new());
                     return Ok(());
                 }
-                self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
+                self.pre_force_parallel_values(&items, 32, BatchKind::Whnf);
                 self.work.push(Task::JoinSep(items.len(), sep_id));
                 self.work.extend(
                     items
@@ -1818,7 +1826,7 @@ impl WorkerVm<'_, '_> {
                     .heap
                     .text_files
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entry(path.clone())
                     .or_insert_with(|| content.text.as_bytes().to_vec());
                 let ctx = StringContext::from_single(ContextElement::Plain(path.clone()));
@@ -1855,7 +1863,7 @@ impl WorkerVm<'_, '_> {
                         context: existing,
                     },
                 ));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.append_context_next_entry(id);
             }
 
@@ -1953,7 +1961,7 @@ impl WorkerVm<'_, '_> {
                         to: Vec::with_capacity(to_len),
                     },
                 ));
-                self.work.push(Task::EndBuiltin);
+                self.end_builtin_after_tasks(id);
                 self.stack.push(first_val);
                 self.work.push(Task::ReplaceStringsStep(id));
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
@@ -2002,7 +2010,7 @@ impl WorkerVm<'_, '_> {
                 .heap
                 .copied_paths
                 .write()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(sp.clone())
                 .or_insert(source);
         }
@@ -2268,7 +2276,7 @@ impl WorkerVm<'_, '_> {
                         .append_contexts()
                         .current_path
                         .clone()
-                        .unwrap();
+                        .ok_or("missing context path")?;
                     self.states[id]
                         .append_contexts()
                         .context
@@ -2282,7 +2290,7 @@ impl WorkerVm<'_, '_> {
                         .append_contexts()
                         .current_path
                         .clone()
-                        .unwrap();
+                        .ok_or("missing context path")?;
                     self.states[id]
                         .append_contexts()
                         .context
@@ -2303,7 +2311,7 @@ impl WorkerVm<'_, '_> {
                     .append_contexts()
                     .current_path
                     .clone()
-                    .unwrap();
+                    .ok_or("missing context path")?;
                 self.states[id]
                     .append_contexts()
                     .context
@@ -2318,7 +2326,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_all_outputs(&mut self, id: usize) {
-        let set = self.states[id].append_contexts().current_attrs.unwrap();
+        let set = self.states[id]
+            .append_contexts()
+            .current_attrs
+            .unwrap_or_else(|| unreachable!("missing context attributes"));
         if let Some(&v) = self.set_attrs(set).get("allOutputs") {
             self.states[id].append_contexts().sub_phase = AppendSubPhase::CheckAllOutputs;
             self.stack.push(v);
@@ -2329,7 +2340,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_outputs(&mut self, id: usize) {
-        let set = self.states[id].append_contexts().current_attrs.unwrap();
+        let set = self.states[id]
+            .append_contexts()
+            .current_attrs
+            .unwrap_or_else(|| unreachable!("missing context attributes"));
         if let Some(&v) = self.set_attrs(set).get("outputs") {
             self.states[id].append_contexts().sub_phase = AppendSubPhase::CheckOutputsList;
             self.stack.push(v);
@@ -2340,7 +2354,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_next_output(&mut self, id: usize) {
-        let (list_id, idx) = self.states[id].append_contexts().outputs_list.unwrap();
+        let (list_id, idx) = self.states[id]
+            .append_contexts()
+            .outputs_list
+            .unwrap_or_else(|| unreachable!("missing context output list"));
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
             self.states[id].append_contexts().outputs_list = Some((list_id, idx + 1));
@@ -2353,7 +2370,7 @@ impl WorkerVm<'_, '_> {
         }
     }
 
-    pub(super) fn from_json_value(&mut self, value: serde_json::Value) -> Result<Value> {
+    pub(super) fn import_json_value(&mut self, value: serde_json::Value) -> Result<Value> {
         // Explicit stack conversion to keep deep JSON on the heap.
         enum Frame {
             Array(Vec<serde_json::Value>, Vec<Value>),
@@ -2393,7 +2410,7 @@ impl WorkerVm<'_, '_> {
                         Some(Value::List(id))
                     } else {
                         elems.reverse();
-                        let next = elems.pop().unwrap();
+                        let next = elems.pop().ok_or("missing list element")?;
                         stack.push(Frame::Array(elems, Vec::new()));
                         current = Some(next);
                         None
@@ -2406,7 +2423,7 @@ impl WorkerVm<'_, '_> {
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
                         pairs.reverse();
-                        let (k, v) = pairs.pop().unwrap();
+                        let (k, v) = pairs.pop().ok_or("missing attribute pair")?;
                         if k.contains('\0') {
                             return Err("JSON object key contains NUL byte".into());
                         }

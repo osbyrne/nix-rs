@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use nix_rs_fetcher::lock::LockFile;
 use serde_json::{json, Value};
 

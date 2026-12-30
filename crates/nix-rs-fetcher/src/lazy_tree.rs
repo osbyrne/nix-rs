@@ -2,11 +2,12 @@
 
 mod cache;
 
+use rustc_hash::FxHashMap;
 use cache::Archive;
 use nix_rs_core::{nar, Hash, StorePath};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{fstat, open, openat, statat, AtFlags, FileType, Mode, OFlags};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -29,8 +30,8 @@ struct Source {
     root: PathBuf,
     root_fd: OwnedFd,
     accesses: Mutex<BTreeSet<Access>>,
-    archives: Mutex<HashMap<PathBuf, Archive>>,
-    flights: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    archives: Mutex<FxHashMap<PathBuf, Archive>>,
+    flights: Mutex<FxHashMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
 /// A view of one file or subtree, with shared tracking across clones and slices.
@@ -123,12 +124,18 @@ impl LazyTree {
             .clone()
     }
 
-    fn record(&self, operation: fn(PathBuf) -> Access) {
-        self.source
+    fn record(&self, operation: fn(PathBuf) -> Access) -> io::Result<()> {
+        let mut accesses = self
+            .source
             .accesses
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(operation(self.relative.clone()));
+            .unwrap_or_else(|e| e.into_inner());
+        let access = operation(self.relative.clone());
+        if accesses.len() >= crate::limits::WALK_ENTRIES && !accesses.contains(&access) {
+            return Err(io::Error::other("lazy tree access limit exceeded"));
+        }
+        accesses.insert(access);
+        Ok(())
     }
 
     // Resolve the parent directory once from the pinned root descriptor. The
@@ -172,7 +179,7 @@ impl LazyTree {
     /// Read a regular file as bytes. Special files and symlinks are rejected.
     pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         let view = self.subpath(path)?;
-        view.record(Access::ReadFile);
+        view.record(Access::ReadFile)?;
         let Located::Child { parent, name } = view.resolve_node()? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -203,16 +210,19 @@ impl LazyTree {
                 "expected a regular file",
             ));
         }
-        let mut file = File::from(fd);
+        let mut file = File::from(fd).take(crate::limits::FILE_BYTES + 1);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > crate::limits::FILE_BYTES {
+            return Err(io::Error::other("lazy tree file size limit exceeded"));
+        }
         Ok(bytes)
     }
 
     /// List direct child names in raw Unix byte order.
     pub fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<Vec<OsString>> {
         let view = self.subpath(path)?;
-        view.record(Access::ReadDir);
+        view.record(Access::ReadDir)?;
         let fd = match view.resolve_node()? {
             Located::Root => rustix::io::dup(self.source.root_fd.as_fd())?,
             Located::Child { parent, name } => openat(
@@ -228,13 +238,16 @@ impl LazyTree {
                 other => io::Error::from(other),
             })?,
         };
-        let mut dir = rustix::fs::Dir::read_from(&fd)?;
+        let dir = rustix::fs::Dir::read_from(&fd)?;
         let mut names = Vec::new();
-        while let Some(entry) = dir.next() {
+        for entry in dir {
             let entry = entry?;
             let raw = entry.file_name().to_bytes();
             if raw == b"." || raw == b".." {
                 continue;
+            }
+            if names.len() >= crate::limits::WALK_ENTRIES {
+                return Err(io::Error::other("lazy tree directory limit exceeded"));
             }
             names.push(OsStr::from_bytes(raw).to_os_string());
         }
@@ -246,7 +259,7 @@ impl LazyTree {
     pub fn path_exists(&self, path: impl AsRef<Path>) -> io::Result<bool> {
         use io::ErrorKind::{NotADirectory, NotFound};
         let view = self.subpath(path)?;
-        view.record(Access::PathExists);
+        view.record(Access::PathExists)?;
         match view.stat_target() {
             Ok(_) => Ok(true),
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
@@ -270,19 +283,28 @@ impl LazyTree {
             .archives
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if archives.len() >= crate::limits::CACHE_ENTRIES {
+            archives.clear();
+        }
         archives.insert(self.relative.clone(), archive);
     }
 
-    fn flight(&self) -> Arc<Mutex<()>> {
+    fn flight(&self) -> io::Result<Arc<Mutex<()>>> {
         let mut flights = self
             .source
             .flights
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        flights
+        if flights.len() >= crate::limits::CACHE_ENTRIES && !flights.contains_key(&self.relative) {
+            flights.retain(|_, flight| Arc::strong_count(flight) > 1);
+            if flights.len() >= crate::limits::CACHE_ENTRIES {
+                return Err(io::Error::other("too many concurrent archive requests"));
+            }
+        }
+        Ok(flights
             .entry(self.relative.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .clone())
     }
 
     fn encode_node(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -298,12 +320,12 @@ impl LazyTree {
 
     /// SHA-256 of the canonical NAR rooted at this slice. No store writes.
     pub fn nar_hash(&self) -> io::Result<Hash> {
-        self.record(Access::NarHash);
+        self.record(Access::NarHash)?;
         self.stat_target()?;
         if let Some(archive) = self.cached_archive() {
             return Ok(archive.hash);
         }
-        let flight = self.flight();
+        let flight = self.flight()?;
         let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(archive) = self.cached_archive() {
             return Ok(archive.hash);
@@ -318,7 +340,7 @@ impl LazyTree {
     /// Supply an existing, trusted, dedicated cache directory disjoint from the source.
     /// The returned path is logical and is not registered with the host daemon.
     pub fn ingest(&self, cache_dir: impl AsRef<Path>, name: &str) -> io::Result<StorePath> {
-        self.record(Access::Ingest);
+        self.record(Access::Ingest)?;
         self.stat_target()?;
         let cache_dir = cache_dir.as_ref().canonicalize()?;
         if cache_dir.starts_with(&self.source.root) || self.source.root.starts_with(&cache_dir) {
@@ -327,7 +349,7 @@ impl LazyTree {
                 "overlapping source and cache directories",
             ));
         }
-        let flight = self.flight();
+        let flight = self.flight()?;
         let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
         let (store_path, archive) = cache::ingest(
             &cache_dir,

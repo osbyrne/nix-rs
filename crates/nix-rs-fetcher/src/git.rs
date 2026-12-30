@@ -2,7 +2,9 @@
 //! indexes and different object ID formats. Discovery and NAR I/O stay in Rust.
 
 use ignore::WalkBuilder;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
+
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -22,7 +24,7 @@ fn invalid_record(message: &str) -> io::Error {
     )
 }
 
-pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<HashSet<PathBuf>> {
+pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<FxHashSet<PathBuf>> {
     let output = Command::new("git")
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -48,8 +50,8 @@ pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<HashS
         )));
     }
 
-    let mut index = HashMap::new();
-    let mut links = HashSet::new();
+    let mut index = FxHashMap::default();
+    let mut links = FxHashSet::default();
     // --stage -z prints MODE SP OID SP STAGE TAB RAW_PATH NUL. Only the
     // first tab separates fields. Tabs, newlines and non-UTF8 names are legal.
     for record in output

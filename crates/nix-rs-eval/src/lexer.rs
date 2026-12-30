@@ -236,11 +236,8 @@ fn mask_uri(word: u64) -> u64 {
 
 #[inline]
 fn run_class(bytes: &[u8], mut at: usize, mask: fn(u64) -> u64, flag: u8) -> usize {
-    let mut chunks = bytes[at..].chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    for chunk in bytes[at..].as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
         if mask(word) != SWAR_HI {
             break;
         }
@@ -270,13 +267,13 @@ impl<'s> Lexer<'s> {
     }
 
     fn emit(&mut self, kind: TokenKind, end: usize) -> Token {
-        let start = self.pos as u32;
+        let start = crate::limits::index32(self.pos);
         self.pos = end;
         Token {
             kind,
             span: Span {
                 start,
-                end: end as u32,
+                end: crate::limits::index32(end),
             },
         }
     }
@@ -285,8 +282,8 @@ impl<'s> Lexer<'s> {
         SyntaxError::new(
             self.source,
             Span {
-                start: start as u32,
-                end: (start + len) as u32,
+                start: crate::limits::index32(start),
+                end: crate::limits::index32(start + len),
             },
             message,
         )
@@ -315,7 +312,8 @@ impl<'s> Lexer<'s> {
     }
 
     fn interpolation(&mut self) -> Token {
-        self.modes.push(Mode::Interpolation(self.pos as u32));
+        self.modes
+            .push(Mode::Interpolation(crate::limits::index32(self.pos)));
         self.emit(TokenKind::Interpolation, self.pos + 2)
     }
 
@@ -402,8 +400,6 @@ impl<'s> Lexer<'s> {
                     return Err(self.error(i, 2, "empty path component"));
                 }
                 i += 1;
-            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                break;
             } else {
                 break;
             }
@@ -551,7 +547,7 @@ impl<'s> Lexer<'s> {
         let pair = match rest.as_bytes().get(..2) {
             Some(b"${") => return Ok(self.interpolation()),
             Some(b"''") => {
-                self.modes.push(Mode::Indented(i as u32));
+                self.modes.push(Mode::Indented(crate::limits::index32(i)));
                 let newline = run(bytes, i + 2, |c| c == b' ');
                 let end = match bytes.get(newline) {
                     Some(b'\n') => newline + 1,
@@ -579,7 +575,7 @@ impl<'s> Lexer<'s> {
         }
         let kind = match b {
             b'"' => {
-                self.modes.push(Mode::String(i as u32));
+                self.modes.push(Mode::String(crate::limits::index32(i)));
                 Quote
             }
             b'{' => {
@@ -611,7 +607,7 @@ impl<'s> Lexer<'s> {
             _ => {
                 return Err(self.error(
                     i,
-                    rest.chars().next().unwrap().len_utf8(),
+                    rest.chars().next().map_or(0, char::len_utf8),
                     "unexpected character",
                 ))
             }
@@ -620,7 +616,10 @@ impl<'s> Lexer<'s> {
     }
 
     fn scan(&mut self) -> Result<Token, SyntaxError> {
-        if self.source.len() > i32::MAX as usize {
+        if self.modes.len() > crate::limits::PARSE_FRAMES {
+            return Err(self.error(self.pos, 0, "lexer nesting limit exceeded"));
+        }
+        if self.source.len() > crate::limits::SOURCE_BYTES {
             return Err(self.error(0, 0, "source too large for 31-bit byte offsets"));
         }
         match self.modes.last().copied() {

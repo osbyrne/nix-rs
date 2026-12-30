@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod limits;
+
 pub mod cas;
 pub mod copy;
 pub mod daemon;

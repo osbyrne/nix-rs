@@ -76,7 +76,10 @@ impl<W> Sha256Writer<W> {
 
     pub(crate) fn finish(self) -> (Hash, u64) {
         let digest = self.hash.finish();
-        let bytes: [u8; 32] = digest.as_ref().try_into().expect("SHA-256 is 32 bytes");
+        let bytes: [u8; 32] = digest
+            .as_ref()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("SHA-256 is 32 bytes"));
         (Hash::Sha256(bytes), self.bytes)
     }
 }
@@ -115,7 +118,10 @@ impl<'a, R: Read + ?Sized> Sha256BoundedReader<'a, R> {
 
     pub(crate) fn finish(self) -> (Hash, u64) {
         let digest = self.hash.finish();
-        let bytes: [u8; 32] = digest.as_ref().try_into().expect("SHA-256 is 32 bytes");
+        let bytes: [u8; 32] = digest
+            .as_ref()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("SHA-256 is 32 bytes"));
         (Hash::Sha256(bytes), self.bytes)
     }
 }

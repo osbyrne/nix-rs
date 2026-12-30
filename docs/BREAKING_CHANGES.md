@@ -8,6 +8,28 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Resource limits and collection failures
+
+- Previously a caller could raise serve limits beyond the defaults and keep
+  sending frames until the connection closed. SSH serve and the daemon now
+  cap sessions at 128 GiB per direction and one million commands. Metadata
+  frames are limited to 256 MiB and individual NARs to 8 GiB. Split large
+  imports and queries, reconnect between batches and reduce oversized objects.
+- Previously traversal limits varied by entry point. Core NAR operations now
+  accept up to 1,024 nested directories, serve accepts 512, and store
+  symlink resolution allows 64 hops. Simplify deeper trees and shorten
+  symlink chains. Flatten Hydra job groups beyond 64 levels. Split build
+  graphs above one million nodes or eight million dependency edges.
+- Previously imports and compiled regular expressions could remain cached
+  for an entire evaluation. A worker now retains up to 256 regexes per
+  match mode. The shared import caches retain 16,384 entries each. Evicted
+  imports may be evaluated again. Keep input files stable during evaluation
+  and split workloads exceeding 262,144 compiled import modules. Lazy source
+  reads above 512 MiB require a smaller input or a streaming archive operation.
+- GC now reports unreadable root directories, symlink cycles and conflicting
+  crash-recovery paths that could previously be skipped. Repair permissions,
+  break cycles or reconcile the affected store and trash entries before retrying.
+
 ### Native command dispatch, stores and development environments
 
 - Previously `develop --phase` embedded arbitrary text in a Bash script. Supply a Bash identifier such as `buildPhase`. Use `develop -c bash -c '...'` for intentional shell code. Generated Bash arrays now use global declarations so they survive a function returning. Use a modern Bash and remove any reliance on function-local arrays when sourcing `print-dev-env`.

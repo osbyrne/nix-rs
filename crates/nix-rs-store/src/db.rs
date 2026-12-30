@@ -17,7 +17,8 @@ use crate::path_info::{ContentAddress, ValidPathInfo};
 use crate::util::sql_placeholders;
 use nix_rs_core::{Hash, StorePath, StorePathError, DEFAULT_STORE_DIR};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, Row, TransactionBehavior};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -465,7 +466,8 @@ impl LocalStoreReader {
         self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let select = valid_paths_select_cols("ValidPaths", has_prov);
-            let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::with_capacity(paths.len());
+            let mut by_id: FxHashMap<i64, ValidPathInfo> =
+                FxHashMap::with_capacity_and_hasher(paths.len(), Default::default());
 
             for chunk in paths.chunks(SQL_CHUNK_SIZE) {
                 let placeholders = sql_placeholders(chunk.len());
@@ -520,7 +522,7 @@ impl LocalStoreReader {
         self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let select = valid_paths_select_cols("v", has_prov);
-            let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::new();
+            let mut by_id: FxHashMap<i64, ValidPathInfo> = FxHashMap::default();
             let mut edges: Vec<(i64, i64)> = Vec::new();
 
             for chunk in roots.chunks(SQL_CHUNK_SIZE) {
@@ -556,8 +558,10 @@ impl LocalStoreReader {
                 }
             }
 
-            let id_to_path: HashMap<i64, StorePath> =
-                by_id.iter().map(|(&id, info)| (id, info.path.clone())).collect();
+            let id_to_path: FxHashMap<i64, StorePath> = by_id
+                .iter()
+                .map(|(&id, info)| (id, info.path.clone()))
+                .collect();
             for (referrer, reference) in edges {
                 if let Some(ref_path) = id_to_path.get(&reference) {
                     if let Some(info) = by_id.get_mut(&referrer) {
@@ -595,7 +599,7 @@ impl LocalStoreReader {
             let sql = format!("SELECT {select} FROM ValidPaths");
             let mut stmt = tx.prepare(&sql)?;
             let mut rows = stmt.query([])?;
-            let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::new();
+            let mut by_id: FxHashMap<i64, ValidPathInfo> = FxHashMap::default();
             while let Some(row) = rows.next()? {
                 let (id, info) = parse_valid_path_row(row, &store_dir, has_prov)?;
                 by_id.insert(id, info);
@@ -603,8 +607,10 @@ impl LocalStoreReader {
             drop(rows);
             drop(stmt);
 
-            let id_to_path: HashMap<i64, StorePath> =
-                by_id.iter().map(|(&id, info)| (id, info.path.clone())).collect();
+            let id_to_path: FxHashMap<i64, StorePath> = by_id
+                .iter()
+                .map(|(&id, info)| (id, info.path.clone()))
+                .collect();
             let mut ref_stmt = tx.prepare("SELECT referrer, reference FROM Refs")?;
             let mut ref_rows = ref_stmt.query([])?;
             while let Some(row) = ref_rows.next()? {

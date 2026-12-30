@@ -51,7 +51,7 @@ pub fn run_app(
     let (store, host_store_dir) = open_build_store(opts.stores.store.as_ref(), opts.eval.impure)?;
     let mut artifacts = EvalArtifacts::default();
     let raw = opts.targets.first().map(String::as_str).unwrap_or(".");
-    let resolved = if !opts.eval.from_expression() && looks_like_drv_installable(raw) {
+    let resolved = if !opts.eval.uses_expression() && looks_like_drv_installable(raw) {
         let (target, order) = parse_drv_target(raw, &store)?;
         let drv = store
             .load_derivation(&target.drv_path)
@@ -72,7 +72,7 @@ pub fn run_app(
             pname,
             name,
         }
-    } else if let Some(sp) = (!opts.eval.from_expression() && !raw.contains('#'))
+    } else if let Some(sp) = (!opts.eval.uses_expression() && !raw.contains('#'))
         .then(|| direct_path(raw, store.store_dir(), Some(store.physical_store_dir())))
         .flatten()
     {

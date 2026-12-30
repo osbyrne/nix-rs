@@ -6,13 +6,21 @@ use crate::db::{StoreError, StoreResult};
 use crate::path_info::ValidPathInfo;
 use nix_rs_core::StorePath;
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 
 /// Compact dense node index into a [`StoreGraph`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PathId(pub u32);
 
 impl PathId {
+    pub(crate) fn from_index(index: usize) -> Self {
+        let Ok(id) = u32::try_from(index) else {
+            unreachable!("store graph exceeds u32")
+        };
+        Self(id)
+    }
+
     #[inline]
     pub const fn index(self) -> usize {
         self.0 as usize
@@ -34,6 +42,8 @@ pub struct StoreGraph {
     offsets: Vec<u32>,
     /// Flat outgoing reference edges indexed by `offsets`.
     edges: Vec<PathId>,
+    /// References into a backing store that have no local database row.
+    pub(crate) external: Vec<(PathId, StorePath)>,
 }
 
 impl StoreGraph {
@@ -46,6 +56,7 @@ impl StoreGraph {
             derivers: Vec::new(),
             offsets: vec![0],
             edges: Vec::new(),
+            external: Vec::new(),
         }
     }
 
@@ -69,9 +80,10 @@ impl StoreGraph {
             total_edges += info.references.len();
         }
 
-        let mut idx_by_path: HashMap<&str, PathId> = HashMap::with_capacity(n);
+        let mut idx_by_path: FxHashMap<&str, PathId> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
         for (i, sp) in paths.iter().enumerate() {
-            idx_by_path.insert(sp.as_str(), PathId(i as u32));
+            idx_by_path.insert(sp.as_str(), PathId::from_index(i));
         }
 
         let mut derivers = Vec::with_capacity(n);
@@ -86,7 +98,7 @@ impl StoreGraph {
                 .and_then(|d| idx_by_path.get(d.as_str()).copied());
             derivers.push(drv_id);
 
-            let self_id = PathId(i as u32);
+            let self_id = PathId::from_index(i);
             // `info.references` is a BTreeSet<StorePath>, already sorted ascending.
             for r in &info.references {
                 if let Some(&target) = idx_by_path.get(r.as_str()) {
@@ -96,7 +108,8 @@ impl StoreGraph {
                 }
             }
             offsets.push(
-                u32::try_from(edges.len()).expect("store graph edge count exceeds u32::MAX"),
+                u32::try_from(edges.len())
+                    .unwrap_or_else(|_| unreachable!("store graph edge count exceeds u32::MAX")),
             );
         }
 
@@ -107,6 +120,7 @@ impl StoreGraph {
             derivers,
             offsets,
             edges,
+            external: Vec::new(),
         }
     }
 
@@ -132,6 +146,11 @@ impl StoreGraph {
                 let path = StorePath::parse_in(store_dir, &path_str)?;
                 let deriver: Option<String> = row.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty());
                 let nar_size: u64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64;
+                if nodes.len() >= crate::limits::TREE_ITEMS {
+                    return Err(StoreError::InvalidData(
+                        "store graph node limit exceeded".into(),
+                    ));
+                }
                 nodes.push(RawNode {
                     db_id,
                     path,
@@ -158,10 +177,11 @@ impl StoreGraph {
         let mut db_ids = Vec::with_capacity(n);
         let mut nar_sizes = Vec::with_capacity(n);
         let mut raw_derivers: Vec<Option<String>> = Vec::with_capacity(n);
-        let mut pid_by_db_id: HashMap<i64, PathId> = HashMap::with_capacity(n);
+        let mut pid_by_db_id: FxHashMap<i64, PathId> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
 
         for (i, node) in nodes.into_iter().enumerate() {
-            let pid = PathId(i as u32);
+            let pid = PathId::from_index(i);
             pid_by_db_id.insert(node.db_id, pid);
             paths.push(node.path);
             db_ids.push(node.db_id);
@@ -176,7 +196,7 @@ impl StoreGraph {
                 paths
                     .binary_search_by(|p| p.as_str().cmp(s.as_str()))
                     .ok()
-                    .map(|i| PathId(i as u32))
+                    .map(PathId::from_index)
             });
             derivers.push(drv_pid);
         }
@@ -194,12 +214,41 @@ impl StoreGraph {
                     pid_by_db_id.get(&reference_db),
                 ) {
                     if u != v {
+                        if raw_edges.len() >= crate::limits::GRAPH_EDGES {
+                            return Err(StoreError::InvalidData(
+                                "store graph edge limit exceeded".into(),
+                            ));
+                        }
                         raw_edges.push((u, v));
                     }
                 }
             }
         }
 
+        // A backing-store reference may have become local since registration.
+        let mut external = Vec::new();
+        if crate::layout::detect_external_refs_table(conn)? {
+            let mut stmt = conn.prepare("SELECT referrer, reference_path FROM ExternalRefs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if raw_edges.len() + external.len() >= crate::limits::GRAPH_EDGES {
+                    return Err(StoreError::InvalidData(
+                        "store graph edge limit exceeded".into(),
+                    ));
+                }
+                let from: i64 = row.get(0)?;
+                let target: String = row.get(1)?;
+                let Some(&u) = pid_by_db_id.get(&from) else {
+                    continue;
+                };
+                let sp = StorePath::parse_in(store_dir, &target)?;
+                match paths.binary_search(&sp).map(PathId::from_index) {
+                    Ok(v) if u != v => raw_edges.push((u, v)),
+                    Ok(_) => {}
+                    Err(_) => external.push((u, sp)),
+                }
+            }
+        }
         let mut degrees = vec![0u32; n];
         for &(u, _) in &raw_edges {
             degrees[u.index()] += 1;
@@ -241,6 +290,7 @@ impl StoreGraph {
             derivers,
             offsets,
             edges,
+            external,
         })
     }
 
@@ -282,10 +332,7 @@ impl StoreGraph {
     /// Look up a `StorePath` by binary search on the sorted node array (O(log N), zero allocs).
     #[inline]
     pub fn find(&self, path: &StorePath) -> Option<PathId> {
-        self.paths
-            .binary_search(path)
-            .ok()
-            .map(|i| PathId(i as u32))
+        self.paths.binary_search(path).ok().map(PathId::from_index)
     }
 
     /// Sorted outgoing reference slice for `id` (self-loops excluded).
@@ -301,6 +348,7 @@ impl StoreGraph {
     ///
     /// Matches upstream Nix's `Store::topoSortPaths`: iterates roots in ascending
     /// `StorePath` order with iterative post-order DFS over sorted references.
+    #[must_use]
     pub fn topo_sort(&self) -> Vec<PathId> {
         let n = self.len();
         if n == 0 {
@@ -311,7 +359,7 @@ impl StoreGraph {
         let mut order = Vec::with_capacity(n);
         let mut stack: Vec<(u32, u32)> = Vec::new();
 
-        for start in 0..n as u32 {
+        for start in 0..PathId::from_index(n).0 {
             if state[start as usize] != 0 {
                 continue;
             }
@@ -414,7 +462,7 @@ impl StoreGraph {
             for (out_idx, drv_opt) in self.derivers.iter().enumerate() {
                 if let Some(drv) = drv_opt {
                     let pos = cursor[drv.index()] as usize;
-                    edges[pos] = PathId(out_idx as u32);
+                    edges[pos] = PathId::from_index(out_idx);
                     cursor[drv.index()] += 1;
                 }
             }
@@ -469,6 +517,7 @@ impl StoreGraph {
     /// On acyclic graphs every SCC is a singleton and the emitted order equals
     /// exact reverse post-order DFS (`topo_sort().rev()`), with zero redundant
     /// second pass.
+    #[must_use]
     pub fn reverse_topo_sccs(&self, include: &[bool]) -> Vec<Vec<PathId>> {
         let n = self.len();
         debug_assert_eq!(include.len(), n);
@@ -485,7 +534,7 @@ impl StoreGraph {
         let mut call_stack: Vec<(u32, u32)> = Vec::new();
         let mut sccs: Vec<Vec<PathId>> = Vec::new();
 
-        for start in 0..n as u32 {
+        for start in 0..PathId::from_index(n).0 {
             let s = start as usize;
             if !include[s] || indices[s] != UNVISITED {
                 continue;

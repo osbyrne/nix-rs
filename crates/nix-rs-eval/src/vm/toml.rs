@@ -259,9 +259,10 @@ impl<'a> Parser<'a> {
                     .or_insert_with(|| Entry::ArrayOfTables(Vec::new()));
                 match entry {
                     Entry::ArrayOfTables(list) => {
-                        let mut node = TableNode::default();
-                        node.explicit_header = true;
-                        list.push(node);
+                        list.push(TableNode {
+                            explicit_header: true,
+                            ..Default::default()
+                        });
                         return Ok(());
                     }
                     _ => return Err(format!("cannot redefine '{seg}' as array of tables")),
@@ -306,9 +307,10 @@ impl<'a> Parser<'a> {
                 return Ok(());
             } else {
                 let entry = cur.entries.entry(seg.clone()).or_insert_with(|| {
-                    let mut t = TableNode::default();
-                    t.defined_via_dotted = true;
-                    Entry::Table(t)
+                    Entry::Table(TableNode {
+                        defined_via_dotted: true,
+                        ..Default::default()
+                    })
                 });
                 match entry {
                     Entry::Table(t) => {
@@ -484,7 +486,10 @@ impl<'a> Parser<'a> {
                 out.push('\n');
                 self.pos += 2;
             } else {
-                let ch = self.src[self.pos..].chars().next().unwrap();
+                let ch = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or("unexpected end of TOML string")?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -538,7 +543,10 @@ impl<'a> Parser<'a> {
                 out.push('\n');
                 self.pos += 2;
             } else {
-                let ch = self.src[self.pos..].chars().next().unwrap();
+                let ch = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or("unexpected end of TOML string")?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }

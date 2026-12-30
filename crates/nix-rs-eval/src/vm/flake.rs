@@ -1,19 +1,19 @@
 //! Evaluate the flake fixed point using ordinary VM functions and thunks.
 //! The private source primitive is only passed to the driver, never installed
 //! in the environment of an imported module.
-use std::sync::RwLock;
 use super::{context::ContextElement, *};
 use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath};
 use nix_rs_fetcher::flake::{parse_url, Source};
 use serde_json::{json, Value as Json};
 use std::io;
+use std::sync::RwLock;
 
 pub(super) struct Sources {
     store_dir: String,
     pub request: Json,
     offline: bool,
     trees: RwLock<Vec<Arc<Source>>>,
-    mounts: RwLock<HashMap<PathBuf, (PathBuf, bool)>>,
+    mounts: RwLock<FxHashMap<PathBuf, (PathBuf, bool)>>,
 }
 
 /// Apply a Nix function `request: outputs: ...` to a flake's outputs.
@@ -57,7 +57,7 @@ impl Sources {
     pub(super) fn mounted_store_paths(&self) -> Vec<(StorePath, PathBuf, bool)> {
         self.mounts
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(|(store, (root, is_git))| {
                 StorePath::parse_in(&self.store_dir, store.to_str()?)
@@ -71,7 +71,7 @@ impl Sources {
         if let Some(store) = tree.root.to_str().and_then(|s| StorePath::parse_in(&self.store_dir, s).ok()) {
             self.mounts
                 .write()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(store.as_str().into(), (tree.root.clone(), tree.is_git()));
             return Ok(store);
         }
@@ -79,7 +79,7 @@ impl Sources {
         let store = make_fixed_output_path(&self.store_dir, "source", FileIngestionMethod::Recursive, &hash).map_err(|e| e.to_string())?;
         self.mounts
             .write()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(store.as_str().into(), (tree.root.clone(), tree.is_git()));
         Ok(store)
     }
@@ -87,7 +87,7 @@ impl Sources {
     fn physical(&self, path: &Path) -> PathBuf {
         self.mounts
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find_map(|(store, (root, _))| path.strip_prefix(store).ok().map(|rel| root.join(rel)))
             .unwrap_or_else(|| path.to_owned())
@@ -109,7 +109,7 @@ impl WorkerVm<'_, '_> {
         let tree = sources
             .trees
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|tree| tree.root == resolved)
             .cloned();
@@ -139,12 +139,14 @@ impl WorkerVm<'_, '_> {
             let tree = sources
                 .trees
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|tree| path.starts_with(&tree.root))
                 .cloned();
             if let Some(tree) = tree {
-                let relative = path.strip_prefix(&tree.root).unwrap();
+                let relative = path
+                    .strip_prefix(&tree.root)
+                    .map_err(|_| "invalid flake prefix")?;
                 let mut logical = PathBuf::from(sources.mount(&tree)?.as_str());
                 if !relative.as_os_str().is_empty() {
                     logical.push(relative);
@@ -156,8 +158,12 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn source_hash(&mut self, id: usize, path: bool) -> Result<()> {
-        let sources = self.shared.flakes.as_ref().unwrap();
-        let tree = sources.trees.read().unwrap()[id].clone();
+        let sources = self.shared.flakes.as_ref().ok_or("missing flake sources")?;
+        let tree = sources
+            .trees
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[id]
+            .clone();
         if path {
             let store = sources.mount(&tree)?;
             self.push_nix_string(NixString::with_context(
@@ -172,15 +178,23 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn flake_source(&mut self, request: &str) -> Result<()> {
         let req: Json = serde_json::from_str(request).map_err(|e| e.to_string())?;
-        let sources = self.shared.flakes.as_ref().unwrap();
+        let sources = self.shared.flakes.as_ref().ok_or("missing flake sources")?;
         let (id, source) = if req["root"] == true {
-            (0, sources.trees.read().unwrap()[0].clone())
+            (
+                0,
+                sources
+                    .trees
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+                    .clone(),
+            )
         } else {
-            let parent = req["parent"].as_u64().ok_or("missing flake parent")? as usize;
+            let parent = usize::try_from(req["parent"].as_u64().ok_or("missing flake parent")?)
+                .map_err(|_| "invalid flake parent")?;
             let base = sources
                 .trees
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(parent)
                 .cloned()
                 .ok_or("invalid flake parent")?;
@@ -195,7 +209,13 @@ impl WorkerVm<'_, '_> {
             let tree = base
                 .fetch_input(&attrs, sources.offline)
                 .map_err(|e| format!("cannot fetch flake input: {e}"))?;
-            let mut trees = sources.trees.write().unwrap();
+            let mut trees = sources
+                .trees
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if trees.len() >= crate::limits::IMPORTS {
+                return Err("flake input limit exceeded".into());
+            }
             let id = trees.len();
             let source = Arc::new(tree);
             trees.push(source.clone());
@@ -205,7 +225,7 @@ impl WorkerVm<'_, '_> {
         if let Some(rev) = info["rev"].as_str() {
             info["shortRev"] = json!(rev.chars().take(7).collect::<String>());
         }
-        let info = self.from_json_value(info)?.set()?;
+        let info = self.import_json_value(info)?.set()?;
         let mut info = self.set_attrs(info).to_builder();
         info.insert(
             "outPath".into(),
@@ -223,10 +243,10 @@ impl WorkerVm<'_, '_> {
         let file = source.root.join(&source.dir).join("flake.nix");
         let mut data = AttrBuilder::new();
         data.insert("id".into(), self.int(id as i64));
-        data.insert("file".into(), self.from_json_value(json!(file))?);
-        data.insert("dir".into(), self.from_json_value(json!(source.dir))?);
+        data.insert("file".into(), self.import_json_value(json!(file))?);
+        data.insert("dir".into(), self.import_json_value(json!(source.dir))?);
         data.insert("info".into(), Value::Set(self.alloc_set(info)));
-        data.insert("lock".into(), self.from_json_value(json!(lock))?);
+        data.insert("lock".into(), self.import_json_value(json!(lock))?);
         self.push_set(data);
         Ok(())
     }
@@ -240,7 +260,10 @@ impl WorkerVm<'_, '_> {
         };
         let path = sources.physical(path);
         if !self.shared.impure {
-            let trees = sources.trees.read().unwrap();
+            let trees = sources
+                .trees
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let allowed = |p: &Path| trees.iter().any(|s| p.starts_with(&s.root));
             if !allowed(&path) || path.canonicalize().is_ok_and(|p| !allowed(&p)) {
                 return Err(format!(
@@ -258,7 +281,10 @@ impl WorkerVm<'_, '_> {
             return Ok(src.as_bytes().to_vec());
         }
         if let Some(sources) = &self.shared.flakes {
-            let trees = sources.trees.read().unwrap();
+            let trees = sources
+                .trees
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for tree in trees.iter() {
                 if let Ok(rel) = path.strip_prefix(&tree.root) {
                     return tree.tree.read_file(rel);

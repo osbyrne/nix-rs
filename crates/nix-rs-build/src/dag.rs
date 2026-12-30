@@ -109,6 +109,12 @@ impl BuildDag {
                 return Ok(id);
             }
 
+            if nodes.len() >= crate::limits::DAG_NODES {
+                return Err(Box::new(BuildError::DerivationLoad {
+                    path: drv_path.clone(),
+                    reason: "build DAG node limit exceeded".into(),
+                }));
+            }
             let drv = store.load_shared_derivation(drv_path)?;
             if drv
                 .input_drvs
@@ -157,6 +163,7 @@ impl BuildDag {
             Ok(id)
         };
 
+        let mut roots = BTreeSet::new();
         for target in targets {
             let id = ensure_node(
                 &target.drv_path,
@@ -166,18 +173,25 @@ impl BuildDag {
                 &mut expanded,
                 &mut work_queue,
             )?;
-            if !root_ids.contains(&id) {
+            if roots.insert(id) {
                 root_ids.push(id);
             }
         }
 
         // Expand dependencies of every node that needs to be built.
+        let mut edges_left = crate::limits::DAG_EDGES;
         while let Some(id) = work_queue.pop_front() {
             if expanded[id] || nodes[id].already_valid {
                 continue;
             }
             expanded[id] = true;
 
+            edges_left = edges_left
+                .checked_sub(nodes[id].derivation.input_drvs.len())
+                .ok_or_else(|| BuildError::DerivationLoad {
+                    path: nodes[id].drv_path.clone(),
+                    reason: "build DAG edge limit exceeded".into(),
+                })?;
             let input_drvs: Vec<(StorePath, BTreeSet<String>)> = nodes[id]
                 .derivation
                 .input_drvs
@@ -195,9 +209,8 @@ impl BuildDag {
                     &mut expanded,
                     &mut work_queue,
                 )?;
-                if !dep_ids.contains(&dep_id) {
-                    dep_ids.push(dep_id);
-                }
+                // input_drvs has unique StorePath keys.
+                dep_ids.push(dep_id);
             }
             nodes[id].deps = dep_ids;
         }
@@ -234,6 +247,7 @@ impl BuildDag {
             }
         }
 
+        assert_eq!(topo_order.len(), nodes.len());
         // Compute critical-path depth (distance to furthest downstream root) in reverse topo order.
         for &u in topo_order.iter().rev() {
             let depth = nodes[u]

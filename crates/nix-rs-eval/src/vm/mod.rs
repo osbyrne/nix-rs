@@ -6,6 +6,8 @@
 #[forbid(unsafe_code)]
 mod attrs;
 use attrs::{Attrs, SymId};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 #[forbid(unsafe_code)]
 mod builtins_ext;
 #[forbid(unsafe_code)]
@@ -42,7 +44,7 @@ use call::{
     AppendContextState, Builtin, ConcatListsState, FilterState, ListToAttrsState,
     ParallelFilterState, RemoveAttrsState,
 };
-use context::{clean_path, normalize_path, NixString, StringContext};
+use context::{normalize_path, NixString, StringContext};
 use derivation::{DrvBuild, DrvWrapperState};
 use heap::{
     ArenaId, AtomicThunk, ClaimResult, EvalCell, SharedHeap, ThunkExpr, MAX_WORKERS,
@@ -52,7 +54,7 @@ pub use output::Output;
 use pool::{BatchKind, PoolShutdownGuard, WorkStealingPool};
 use regex::CompiledRegex;
 pub use search_path::{host_system, parse_nix_path, SearchPathEntry};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -94,7 +96,7 @@ impl From<&str> for EvalError {
 }
 
 type Result<T> = std::result::Result<T, EvalError>;
-const MAX_WORK: usize = 1_000_000;
+use crate::limits::MAX_WORK;
 type AttrBuilder = BTreeMap<Arc<str>, Value>;
 
 /// Configuration for [evaluate_with_options].
@@ -255,6 +257,8 @@ struct Closure {
 
 #[derive(Clone, Copy)]
 struct Frame {
+    stack_base: u32,
+    owned_base: u32,
     closure: Closure,
     locals: usize,
     pc: u32,
@@ -263,7 +267,7 @@ struct Frame {
 
 enum ProgramStorage<'env> {
     Borrowed(&'env Program),
-    Owned(Program),
+    Owned(Box<Program>),
 }
 
 impl ProgramStorage<'_> {
@@ -318,17 +322,37 @@ impl<'env> Module<'env> {
     }
 }
 
-#[derive(Default)]
+type Cache<K, V> = lru::LruCache<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
+
+fn cache<K: std::hash::Hash + Eq, V>(capacity: usize) -> Cache<K, V> {
+    let Some(cap) = std::num::NonZeroUsize::new(capacity) else {
+        unreachable!("cache capacities are positive");
+    };
+    Cache::with_hasher(cap, Default::default())
+}
+
 struct ImportCache {
-    modules_by_path: HashMap<PathBuf, u32>,
-    values_by_path: HashMap<PathBuf, Value>,
+    modules_by_path: Cache<PathBuf, u32>,
+    values_by_path: Cache<PathBuf, Value>,
+    // IDs escape into closures and cannot be recycled when a lookup is evicted.
+    module_count: usize,
+}
+
+impl Default for ImportCache {
+    fn default() -> Self {
+        Self {
+            modules_by_path: cache(crate::limits::IMPORTS),
+            values_by_path: cache(crate::limits::IMPORTS),
+            module_count: 0,
+        }
+    }
 }
 
 struct RenderState {
     text: String,
     context: StringContext,
     output: Output,
-    seen: HashSet<(bool, ArenaId)>,
+    seen: FxHashSet<(bool, ArenaId)>,
 }
 
 impl RenderState {
@@ -337,7 +361,7 @@ impl RenderState {
             text: String::new(),
             context: StringContext::default(),
             output,
-            seen: HashSet::new(),
+            seen: FxHashSet::default(),
         }
     }
 }
@@ -347,7 +371,11 @@ impl RenderState {
 #[derive(Clone, Copy)]
 enum Task {
     Run(Frame),
-    EndBuiltin,
+    EndBuiltin {
+        id: usize,
+        stack_base: usize,
+        owned_base: usize,
+    },
     ForceTop,
     DeepForce,
     EndDeepForce,
@@ -450,7 +478,7 @@ builtin_frames! {
     generic_closures => GenericClosureState,
     find_files => FindFileState,
     convert_hashes => ConvertHashState,
-    to_xmls => ToXmlState,
+    xml_states => ToXmlState,
 }
 
 struct SharedState<'env> {
@@ -458,9 +486,9 @@ struct SharedState<'env> {
     physical_store_dir: PathBuf,
     root_module: Module<'env>,
     modules: heap::ShardedArena<Module<'static>>,
-    import_cache: Mutex<ImportCache>,
+    import_cache: std::sync::LazyLock<Mutex<ImportCache>>,
     flakes: Option<flake::Sources>,
-    registry: OnceLock<HashMap<String, PathBuf>>,
+    registry: OnceLock<FxHashMap<String, PathBuf>>,
     root_base_dir: PathBuf,
     impure: bool,
     nix_path: Vec<SearchPathEntry>,
@@ -473,11 +501,11 @@ struct SharedState<'env> {
 }
 
 impl<'env> SharedState<'env> {
-    fn new(program: &'env Program, config: &EvalConfig, num_workers: usize) -> Self {
-        let root_base_dir = config
-            .base_dir
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+    fn new(program: &'env Program, config: &EvalConfig, num_workers: usize) -> std::io::Result<Self> {
+        let root_base_dir = match &config.base_dir {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()?,
+        };
         let source_name: Arc<str> = config.source_name.as_deref().unwrap_or("«string»").into();
         let heap = SharedHeap::new(num_workers);
         for name in [
@@ -529,10 +557,10 @@ impl<'env> SharedState<'env> {
                 call::build_globals(&heap, &config.nix_path, current_system, &config.store_dir),
             ),
         );
-        Self {
+        Ok(Self {
             modules,
             root_module,
-            import_cache: Mutex::new(ImportCache::default()),
+            import_cache: std::sync::LazyLock::new(Mutex::default),
             flakes: None,
             registry: OnceLock::new(),
             root_base_dir,
@@ -547,7 +575,7 @@ impl<'env> SharedState<'env> {
             heap,
             globals,
             pool: WorkStealingPool::new(num_workers),
-        }
+        })
     }
 }
 
@@ -556,15 +584,15 @@ struct WorkerVm<'scope, 'env> {
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
     drv_hashes: nix_rs_core::derivation::HashModuloCache,
-    regex_cache: [HashMap<String, CompiledRegex>; 2],
+    regex_cache: [Option<Cache<String, CompiledRegex>>; 2],
     locals: Vec<Value>,
     fields: Vec<(SymId, Value)>,
     set_marks: Vec<usize>,
     stack: Vec<Value>,
     work: Vec<Task>,
     renders: Vec<RenderState>,
-    coercing: HashSet<(bool, ArenaId)>,
-    deep_seen: Vec<HashSet<(bool, ArenaId)>>,
+    coercing: FxHashSet<(bool, ArenaId)>,
+    deep_seen: Vec<FxHashSet<(bool, ArenaId)>>,
     comparisons: Vec<ops::Comparison>,
     order_comparisons: Vec<ops::OrderCompare>,
     states: Vec<BuiltinFrame>,
@@ -638,7 +666,8 @@ pub fn evaluate_file_with_artifacts(
     if target.is_dir() {
         target = target.join("default.nix");
     }
-    let canon = fs::canonicalize(&target).unwrap_or_else(|_| clean_path(&target));
+    let canon = fs::canonicalize(&target)
+        .map_err(|e| format!("cannot read file '{}': {e}", target.display()))?;
     let source = fs::read_to_string(&canon)
         .map_err(|e| format!("cannot read file '{}': {e}", canon.display()))?;
     let ast = crate::parser::parse_file(&source)
@@ -680,7 +709,10 @@ fn run_program_with_artifacts(
 ) -> std::result::Result<EvalOutput, String> {
     let num_workers = resolve_threads(config.threads);
     // Keep SharedState heap-allocated so evaluate() stays safe on small thread stacks (e.g. 256 KiB).
-    let mut shared = Box::new(SharedState::new(program, config, num_workers));
+    let mut shared = Box::new(
+        SharedState::new(program, config, num_workers)
+            .map_err(|e| format!("resolving evaluation directory: {e}"))?,
+    );
     shared.flakes = flakes;
 
     let rendered = std::thread::scope(|scope| {
@@ -688,7 +720,7 @@ fn run_program_with_artifacts(
         let mut vm = WorkerVm::new_main(&shared, scope, config.output);
         if let Some(sources) = &shared.flakes {
             let request = vm
-                .from_json_value(sources.request.clone())
+                .import_json_value(sources.request.clone())
                 .map_err(|e| e.message)?;
             vm.work.push(Task::Apply(request));
             vm.work
@@ -721,8 +753,9 @@ fn run_program_with_artifacts(
                 ));
             }
         }
-        debug_assert!(vm.locals.is_empty() && vm.states.is_empty());
-        debug_assert!(vm.set_marks.is_empty() && vm.fields.is_empty());
+        assert!(vm.owned_thunks.is_empty());
+        assert!(vm.locals.is_empty() && vm.states.is_empty());
+        assert!(vm.set_marks.is_empty() && vm.fields.is_empty());
         if config.output == Output::Raw {
             return Ok(vm
                 .nix_string(vm.stack[0])
@@ -730,13 +763,30 @@ fn run_program_with_artifacts(
                 .text
                 .to_string());
         }
-        Ok(vm.renders.pop().unwrap().text)
+        Ok(vm.renders.pop().ok_or("missing render frame")?.text)
     })?;
 
-    let derivations = std::mem::take(&mut *shared.heap.derivations.write().unwrap());
-    let mut copied_paths = std::mem::take(&mut *shared.heap.copied_paths.write().unwrap());
-    let mut git_filtered_paths =
-        std::mem::take(&mut *shared.heap.git_filtered_paths.write().unwrap());
+    let derivations = std::mem::take(
+        &mut *shared
+            .heap
+            .derivations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mut copied_paths = std::mem::take(
+        &mut *shared
+            .heap
+            .copied_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mut git_filtered_paths = std::mem::take(
+        &mut *shared
+            .heap
+            .git_filtered_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     if let Some(sources) = &shared.flakes {
         for (sp, root, is_git) in sources.mounted_store_paths() {
             copied_paths.entry(sp.clone()).or_insert(root);
@@ -745,7 +795,13 @@ fn run_program_with_artifacts(
             }
         }
     }
-    let text_files = std::mem::take(&mut *shared.heap.text_files.write().unwrap());
+    let text_files = std::mem::take(
+        &mut *shared
+            .heap
+            .text_files
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
 
     Ok(EvalOutput {
         rendered,
@@ -783,14 +839,14 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             shared,
             scope,
             drv_hashes: Default::default(),
-            regex_cache: Default::default(),
+            regex_cache: [None, None],
             locals: Vec::new(),
             fields: Vec::new(),
             set_marks: Vec::new(),
             stack: Vec::new(),
             work: Vec::new(),
             renders: Vec::new(),
-            coercing: HashSet::new(),
+            coercing: FxHashSet::default(),
             deep_seen: Vec::new(),
             comparisons: Vec::new(),
             order_comparisons: Vec::new(),
@@ -815,7 +871,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     #[inline]
     fn pop(&mut self) -> Value {
-        self.stack.pop().expect("compiler emitted stack underflow")
+        let Some(value) = self.stack.pop() else {
+            unreachable!("compiler emitted stack underflow")
+        };
+        value
     }
 
     #[inline]
@@ -839,13 +898,17 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     fn push_frozen(&mut self, attrs: Attrs) {
+        assert!(attrs.windows(2).all(|p| p[0].0 < p[1].0));
         self.stack.push(Value::Set(
             self.shared.heap.sets.push(self.worker_id, attrs),
         ));
     }
 
     fn finish_set(&mut self) {
-        let start = self.set_marks.pop().unwrap();
+        let start = self
+            .set_marks
+            .pop()
+            .unwrap_or_else(|| unreachable!("missing attribute set mark"));
         self.fields[start..].sort_unstable_by_key(|x| x.0);
         let attrs = self.fields[start..].into();
         self.fields.truncate(start);
@@ -944,6 +1007,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let locals = self.locals.len();
         self.locals.resize(locals + count, Value::EMPTY);
         self.work.push(Task::Run(Frame {
+            stack_base: u32::try_from(self.stack.len())
+                .unwrap_or_else(|_| unreachable!("operand stack limit")),
+            owned_base: u32::try_from(self.owned_thunks.len())
+                .unwrap_or_else(|_| unreachable!("thunk stack limit")),
             closure,
             locals,
             span: chunk.spans_start,
@@ -1021,7 +1088,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let offset = self.offset;
         let catchable = err.catchable;
         while self.owned_thunks.len() > base {
-            let id = self.owned_thunks.pop().unwrap();
+            let Some(id) = self.owned_thunks.pop() else {
+                unreachable!("thunk ownership underflow")
+            };
             self.finish_thunk_err(id, program, offset, msg.clone(), catchable);
         }
     }
@@ -1043,7 +1112,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
 
         let stripe = self.shared.heap.wait_stripe(id);
-        let mut guard = stripe.mutex.lock().unwrap();
+        let mut guard = stripe
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(done) = thunk.try_read_finished() {
                 drop(guard);
@@ -1087,7 +1159,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             guard = stripe
                 .cv
                 .wait_timeout(guard, Duration::from_millis(2))
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
     }
@@ -1201,7 +1273,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 err = Some(EvalError::fatal("evaluation stack limit exceeded"));
                 break;
             }
-            let task = self.work.pop().unwrap();
+            let Some(task) = self.work.pop() else {
+                unreachable!("missing task")
+            };
             if let Err(e) = self.step(task) {
                 err = Some(e);
                 break;
@@ -1217,13 +1291,13 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             self.work.truncate(work_base);
             Err(e)
         } else {
-            let val = self.stack.pop().unwrap();
-            debug_assert_eq!(self.locals.len(), locals_base);
-            debug_assert_eq!(self.states.len(), state_depth);
-            debug_assert_eq!(self.set_marks.len(), sets_base);
-            debug_assert_eq!(self.fields.len(), fields_base);
-            debug_assert_eq!(self.stack.len(), stack_base);
-            debug_assert_eq!(self.owned_thunks.len(), owned_base);
+            let val = self.pop();
+            assert_eq!(self.locals.len(), locals_base);
+            assert_eq!(self.states.len(), state_depth);
+            assert_eq!(self.set_marks.len(), sets_base);
+            assert_eq!(self.fields.len(), fields_base);
+            assert_eq!(self.stack.len(), stack_base);
+            assert_eq!(self.owned_thunks.len(), owned_base);
             Ok(val)
         };
 
@@ -1243,10 +1317,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     /// exact deterministic errors in canonical order.
     fn run_batch_item(&mut self, item: Value, kind: BatchKind) {
         match kind {
-            BatchKind::ForceWhnf => {
+            BatchKind::Whnf => {
                 let _ = self.eval_value_to_whnf(item);
             }
-            BatchKind::ForceListToAttrs => {
+            BatchKind::ListToAttrs => {
                 if let Ok(Kind::Set(set_id)) = self
                     .eval_value_to_whnf(item)
                     .map(|v| v.kind(&self.shared.heap))
@@ -1256,7 +1330,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     }
                 }
             }
-            BatchKind::ForceDeepRender { json, max_depth } => {
+            BatchKind::DeepRender { json, max_depth } => {
                 self.force_deep_for_render(item, json, max_depth);
             }
         }
@@ -1266,7 +1340,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     /// in JSON mode) without spawning nested batches.
     fn force_deep_for_render(&mut self, root: Value, json: bool, max_depth: u8) {
         let mut queue: Vec<(Value, u8)> = vec![(root, max_depth)];
-        let mut visited: HashSet<(bool, ArenaId)> = HashSet::new();
+        let mut visited: FxHashSet<(bool, ArenaId)> = FxHashSet::default();
         let mut budget: usize = 512;
 
         while let Some((val, depth)) = queue.pop() {
@@ -1314,11 +1388,27 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
     }
 
+    fn end_builtin_after_tasks(&mut self, id: usize) {
+        assert_eq!(self.states.len(), id + 1);
+        self.work.push(Task::EndBuiltin {
+            id,
+            stack_base: self.stack.len(),
+            owned_base: self.owned_thunks.len(),
+        });
+    }
+
     fn step(&mut self, task: Task) -> Result<()> {
         match task {
             Task::Run(frame) => return self.run(frame),
-            Task::EndBuiltin => {
-                self.states.pop().expect("missing builtin frame");
+            Task::EndBuiltin {
+                id,
+                stack_base,
+                owned_base,
+            } => {
+                assert_eq!(self.states.len(), id + 1);
+                assert_eq!(self.stack.len(), stack_base + 1);
+                assert_eq!(self.owned_thunks.len(), owned_base);
+                self.states.pop();
             }
             Task::ForceTop => {
                 let top = self.stack.len() - 1;
@@ -1365,20 +1455,29 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(Task::Render);
             }
             Task::FinishToJson => {
-                let rendered = self.renders.pop().unwrap();
+                let rendered = self.renders.pop().ok_or("missing render frame")?;
                 self.push_nix_string(NixString::with_context(rendered.text, rendered.context));
             }
             Task::FinishTrace(is_warn) => {
-                let rendered = self.renders.pop().unwrap();
+                let rendered = self.renders.pop().ok_or("missing render frame")?;
                 if is_warn {
                     eprintln!("evaluation warning: {}", rendered.text);
                 } else {
                     eprintln!("trace: {}", rendered.text);
                 }
             }
-            Task::Emit(text) => self.renders.last_mut().unwrap().text.push_str(text),
+            Task::Emit(text) => self
+                .renders
+                .last_mut()
+                .ok_or("missing render frame")?
+                .text
+                .push_str(text),
             Task::Unmark(set, id) => {
-                self.renders.last_mut().unwrap().seen.remove(&(set, id));
+                self.renders
+                    .last_mut()
+                    .ok_or("missing render frame")?
+                    .seen
+                    .remove(&(set, id));
             }
             Task::EndCoerce(set, id) => {
                 self.coercing.remove(&(set, id));
@@ -1409,15 +1508,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::GenericClosureStep(id) => return self.generic_closure_step(id),
             Task::FindFileStep(id) => return self.find_file_step(id),
             Task::ConvertHashStep(id) => return self.convert_hash_step(id),
-            Task::ToXmlStep(id) => return self.to_xml_step(id),
-            Task::ToXmlValue(id) => return self.to_xml_value(id),
+            Task::ToXmlStep(id) => return self.xml_step(id),
+            Task::ToXmlValue(id) => return self.xml_value(id),
             _ if !self.ready(self.stack.len() - 1, task)? => {}
             Task::CompareSetType(a, b, right) => return self.compare_set_type(a, b, right),
             Task::Memoize(id, slot) => {
                 // Force through chains of aliases before clearing a blackhole.
                 let result = self.pop();
                 let popped_owned = self.owned_thunks.pop();
-                debug_assert_eq!(popped_owned, Some(id));
+                assert_eq!(popped_owned, Some(id));
                 self.finish_thunk_ok(id, result);
                 self.stack[slot] = result;
             }
@@ -1462,22 +1561,32 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let val = self.pop();
         match val.kind(&self.shared.heap) {
             Kind::List(id) => {
-                if !self.deep_seen.last_mut().unwrap().insert((false, id)) {
+                if !self
+                    .deep_seen
+                    .last_mut()
+                    .ok_or("missing deep force frame")?
+                    .insert((false, id))
+                {
                     return Ok(());
                 }
                 let items = self.list_items(id).to_vec();
-                self.pre_force_parallel_values(&items, 16, BatchKind::ForceWhnf);
+                self.pre_force_parallel_values(&items, 16, BatchKind::Whnf);
                 for item in items.into_iter().rev() {
                     self.stack.push(item);
                     self.work.push(Task::DeepForce);
                 }
             }
             Kind::Set(id) => {
-                if !self.deep_seen.last_mut().unwrap().insert((true, id)) {
+                if !self
+                    .deep_seen
+                    .last_mut()
+                    .ok_or("missing deep force frame")?
+                    .insert((true, id))
+                {
                     return Ok(());
                 }
                 let values: Vec<Value> = self.set_attrs(id).values().copied().collect();
-                self.pre_force_parallel_values(&values, 16, BatchKind::ForceWhnf);
+                self.pre_force_parallel_values(&values, 16, BatchKind::Whnf);
                 for v in values.into_iter().rev() {
                     self.stack.push(v);
                     self.work.push(Task::DeepForce);
@@ -1552,7 +1661,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .get(frame.span as usize + 1)
                     .is_some_and(|s| s.0 <= frame.pc)
                 {
-                    frame.span = (spans.partition_point(|s| s.0 <= frame.pc) - 1) as u32;
+                    frame.span =
+                        crate::limits::index32(spans.partition_point(|s| s.0 <= frame.pc) - 1);
                 }
             }
             let span_start = spans[frame.span as usize].1;
@@ -1612,6 +1722,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             let capture = |i: u32| *heap.captures.get(frame.closure.captures.offset(i as usize));
             match op.opcode() {
                 Return => {
+                    assert_eq!(self.stack.len(), frame.stack_base as usize + 1);
+                    assert_eq!(self.owned_thunks.len(), frame.owned_base as usize);
                     self.locals.truncate(frame.locals);
                     return Ok(());
                 }
@@ -1727,7 +1839,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     };
                     let mut spec_iter = cap_specs.iter();
                     let captures = heap.captures.push_n(self.worker_id, cap_specs.len(), || {
-                        let spec = *spec_iter.next().unwrap();
+                        let spec = *spec_iter
+                            .next()
+                            .unwrap_or_else(|| unreachable!("missing formal parameter"));
                         match spec.local_slot() {
                             Some(slot) => self.capture_local(local(slot)),
                             None => capture(spec.index()),
@@ -1783,7 +1897,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     if key != Value::Null {
                         let name = self.string_no_context(key)?;
                         let sym = heap.intern(self.worker_id, name);
-                        let start = *self.set_marks.last().unwrap();
+                        let start = *self.set_marks.last().ok_or("missing attribute set mark")?;
                         if self.fields[start..].iter().any(|x| x.0 == sym) {
                             return Err(format!("attribute '{name}' already defined").into());
                         }
@@ -1793,7 +1907,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 ApplyOverrides => {
                     self.finish_set();
                     let set = self.stack[n - 1].set()?;
-                    let overrides = *self.set_attrs(set).get("__overrides").unwrap();
+                    let overrides = *self
+                        .set_attrs(set)
+                        .get("__overrides")
+                        .ok_or("missing overrides attribute")?;
                     self.stack.push(overrides);
                     self.work.push(Task::Run(frame));
                     self.work.push(Task::Overrides);
@@ -1884,11 +2001,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     }
                 }
                 Unary => {
-                    let unary = decode_unary(op.arg()).expect("valid unary opcode argument");
+                    let unary = decode_unary(op.arg()).ok_or("invalid unary opcode argument")?;
                     self.unary(unary)?;
                 }
                 Binary => {
-                    let binary = decode_binary(op.arg()).expect("valid binary opcode argument");
+                    let binary = decode_binary(op.arg()).ok_or("invalid binary opcode argument")?;
                     let mark = self.work.len();
                     self.binary(binary)?;
                     if self.work.len() > mark {

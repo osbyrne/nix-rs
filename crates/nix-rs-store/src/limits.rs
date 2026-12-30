@@ -1,0 +1,35 @@
+//! Compile-time resource limits for input and working storage.
+
+pub(crate) const MAX_HOPS: usize = 64;
+pub(crate) const MAX_TREE_DEPTH: usize = 1024;
+pub(crate) const MAX_POOLED_BUFFERS: usize = 24;
+pub(crate) const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+pub(crate) const CACHE_ENTRIES: usize = 1 << 20;
+pub(crate) const INFLIGHT: usize = 65_536;
+pub(crate) const CAS_ENTRIES: usize = 4_194_304;
+pub(crate) const DAEMON_WORKERS: usize = 1024;
+pub(crate) const SESSION_BYTES: u64 = 128 << 30;
+pub(crate) const SESSION_COMMANDS: usize = 1_000_000;
+pub(crate) const INFO_FRAME_BYTES: u64 = 256 << 20;
+pub(crate) const SET_COUNT: usize = 100_000;
+pub(crate) const SET_BYTES: usize = 32 << 20;
+pub(crate) const STRING_BYTES: usize = 1 << 20;
+pub(crate) const NAR_BYTES: u64 = 8 << 30;
+pub(crate) const NAR_DEPTH: usize = 512;
+pub(crate) const NAR_ITEMS: usize = 1_000_000;
+pub(crate) const IMPORT_PATHS: usize = 100_000;
+pub(crate) const GC_ROOT_ENTRIES: usize = 4_194_304;
+pub(crate) const TREE_ITEMS: usize = 16_777_216;
+pub(crate) const CAS_OBJECT_BYTES: u64 = 512 << 20;
+pub(crate) const GC_DB_BATCH_SIZE: usize = 250;
+pub(crate) const DEDUP_ENTRIES: usize = 4096;
+pub(crate) const BLOCK_QUEUE: usize = 4;
+pub(crate) const FILE_QUEUE: usize = 8;
+pub(crate) const FILE_BLOCK_QUEUE: usize = 2;
+pub(crate) const CLOSURE_PATHS: usize = 4_194_304;
+pub(crate) const GRAPH_EDGES: usize = 1 << 28;
+pub(crate) const PIPE_CHUNK: usize = 128 * 1024;
+pub(crate) const PIPE_SLOTS: usize = 4;
+pub(crate) const NAR_COPY_BUF: usize = 64 * 1024;
+pub(crate) const CAS_NAME_LEN: usize = 4096;
+pub(crate) const CAS_CHUNK_BYTES: usize = 16 << 20;

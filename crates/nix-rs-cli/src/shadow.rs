@@ -60,7 +60,12 @@ pub fn verify(
         .spawn()
         .map_err(|e| format!("failed to start shadow bootstrap: {e}"))?;
     let mut verifier = Verifier {
-        reference: BufReader::new(child.stdout.take().unwrap()),
+        reference: BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or("missing piped bootstrap stdout")?,
+        ),
         output: out,
         offset: 0,
         mismatch: false,

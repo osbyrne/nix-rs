@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_types)
+)]
+
 //! Comprehensive P8-02 hardening & performance verification tests covering:
 //! - SQLite `ultimate` preservation over `NULL` and signature set merging
 //! - File cache `NarInfo.url` traversal/absolute/NUL rejection

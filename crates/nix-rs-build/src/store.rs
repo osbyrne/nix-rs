@@ -201,16 +201,21 @@ impl LocalBuildStore {
     /// Insert an in-memory derivation so it can be scheduled without writing a `.drv`
     /// file to disk first.
     pub fn insert_derivation(&self, path: StorePath, drv: Derivation) {
-        self.in_memory_drvs
+        let mut drvs = self
+            .in_memory_drvs
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path, Arc::new(drv));
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            drvs.len() < crate::limits::DAG_NODES || drvs.contains_key(&path),
+            "derivation registry full"
+        );
+        drvs.insert(path, Arc::new(drv));
     }
 
     /// Write a derivation ATerm into the local physical store and register it in memory.
     pub fn write_derivation(&self, path: &StorePath, drv: &Derivation) -> BuildResult<PathBuf> {
         let dest = self.local_physical_path(path);
-        if fs::symlink_metadata(&dest).is_err() {
+        if !present(&dest)? {
             // Concurrent evaluations can publish the same .drv. Never expose
             // a partially written file or overwrite another publisher's result.
             let publish = || -> std::io::Result<()> {
@@ -227,7 +232,14 @@ impl LocalBuildStore {
             };
             publish().map_err(|e| BuildError::io(format!("publishing '{}'", dest.display()), e))?;
         }
-        self.insert_derivation(path.clone(), drv.clone());
+        // The on-disk derivation remains authoritative if the cache is full.
+        let mut drvs = self
+            .in_memory_drvs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if drvs.len() < crate::limits::DAG_NODES || drvs.contains_key(path) {
+            drvs.insert(path.clone(), Arc::new(drv.clone()));
+        }
         Ok(dest)
     }
 
@@ -266,6 +278,9 @@ impl LocalBuildStore {
             .in_memory_drvs
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= crate::limits::DAG_NODES {
+            return Ok(cache.get(path).cloned().unwrap_or_else(|| Arc::new(drv)));
+        }
         Ok(cache
             .entry(path.clone())
             .or_insert_with(|| Arc::new(drv))
@@ -324,12 +339,21 @@ impl LocalBuildStore {
             .transpose()
             .map_err(|e| BuildError::Store(e.to_string()))?;
         let mut db = self.db_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
+        if infos.len() > crate::limits::TREE_ITEMS - reg.len()
+            && infos
+                .iter()
+                .filter(|info| !reg.contains_key(&info.path))
+                .count()
+                > crate::limits::TREE_ITEMS - reg.len()
+        {
+            return Err(BuildError::Store("output registry full".into()).into());
+        }
         if let Some(writer) = db.as_mut() {
             writer
                 .register_valid_paths(infos)
                 .map_err(|e| BuildError::Store(e.to_string()))?;
         }
-        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
         for info in infos {
             reg.insert(info.path.clone(), info.clone());
         }
@@ -385,8 +409,16 @@ impl LocalBuildStore {
         };
         let mut visited: BTreeMap<StorePath, PathBuf> = BTreeMap::new();
         let mut queue: VecDeque<StorePath> = VecDeque::new();
+        let mut remaining = crate::limits::DAG_EDGES;
+        let mut enqueue = |queue: &mut VecDeque<StorePath>, path| -> BuildResult<()> {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| BuildError::Store("build closure work limit exceeded".into()))?;
+            queue.push_back(path);
+            Ok(())
+        };
         for root in roots {
-            queue.push_back(root);
+            enqueue(&mut queue, root)?;
         }
 
         // Batch-expand backing store queries whenever we encounter paths not in our local registry.
@@ -409,7 +441,7 @@ impl LocalBuildStore {
                 if let Some(refs) = local_refs {
                     for r in refs {
                         if !visited.contains_key(&r) {
-                            queue.push_back(r);
+                            enqueue(&mut queue, r)?;
                         }
                     }
                 } else {
@@ -427,13 +459,19 @@ impl LocalBuildStore {
                         .map_err(|e| BuildError::Store(e.to_string()))?;
                     for (p, info) in closure {
                         if !visited.contains_key(&p) {
+                            if visited.len() >= crate::limits::DAG_EDGES {
+                                return Err(BuildError::Store(
+                                    "build closure path limit exceeded".into(),
+                                )
+                                .into());
+                            }
                             visited.insert(p.clone(), resolve(&p)?);
                         }
-                        queue.extend(
-                            info.references
-                                .into_iter()
-                                .filter(|r| !visited.contains_key(r)),
-                        );
+                        for r in info.references {
+                            if !visited.contains_key(&r) {
+                                enqueue(&mut queue, r)?;
+                            }
+                        }
                     }
                 }
             }
@@ -451,6 +489,9 @@ impl LocalBuildStore {
             .load_all_valid_paths(&self.layout.store_dir)
             .map_err(|e| BuildError::Store(e.to_string()))?;
 
+        if loaded.len() > crate::limits::TREE_ITEMS {
+            return Err(BuildError::Store("output registry full".into()).into());
+        }
         *self.registered.get_mut().unwrap_or_else(|e| e.into_inner()) = loaded;
         Ok(())
     }

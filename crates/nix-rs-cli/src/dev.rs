@@ -613,7 +613,7 @@ fn saved_profile(path: &Path) -> Option<DevEnv> {
 }
 
 fn resolve_dev_env(build: &BuildOptions, opts: &DevFlags) -> Result<ResolvedDevEnv, String> {
-    if !build.eval.from_expression() {
+    if !build.eval.uses_expression() {
         if let Some(env) = build
             .targets
             .first()
@@ -723,10 +723,13 @@ fn compute_or_load_dev_env(
 
     if !opts.refresh {
         if let Some(path) = &cache_path {
-            if let Ok(raw) = fs::read_to_string(path) {
-                if let Ok(cached) = DevEnv::from_json_str(&raw) {
-                    return Ok(cached);
-                }
+            match fs::read_to_string(path) {
+                Ok(raw) => match DevEnv::from_json_str(&raw) {
+                    Ok(cached) => return Ok(cached),
+                    Err(e) => eprintln!("warning: invalid dev environment cache: {e}"),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("reading dev environment cache: {e}")),
             }
         }
     }
@@ -985,9 +988,12 @@ fn write_profile_generation(profile: &Path, env: &DevEnv) -> Result<(), String> 
         .lock()
         .map_err(|e| format!("locking profile directory: {e}"))?;
     let mut max_gen: u64 = 0;
-    if let Ok(entries) = fs::read_dir(parent) {
+    {
+        let entries =
+            fs::read_dir(parent).map_err(|e| format!("reading profile directory: {e}"))?;
         let prefix = format!("{base_name}-");
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("reading profile generation: {e}"))?;
             if let Some(name) = entry.file_name().to_str() {
                 if let Some(rest) = name
                     .strip_prefix(&prefix)

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 /// Maximum number of concurrent worker shards (fits cleanly in a u64 bitmask).
-pub(super) const MAX_WORKERS: usize = 64;
+pub(super) use crate::limits::MAX_WORKERS;
 
 /// Sentinel worker ID indicating no worker owns a thunk.
 pub(super) const NO_WORKER: u16 = u16::MAX;
@@ -40,7 +40,7 @@ pub(super) struct ArenaId(pub(super) u64);
 impl ArenaId {
     #[inline]
     pub(super) const fn new(shard: usize, index: usize) -> Self {
-        debug_assert!(shard < MAX_WORKERS);
+        assert!(shard < MAX_WORKERS);
         assert!((index as u64) <= INDEX_MASK);
         Self(((shard as u64) << INDEX_BITS) | (index as u64))
     }
@@ -134,6 +134,7 @@ impl<T> Shard<T> {
     #[inline]
     fn push(&self, value: T) -> usize {
         let index = self.len.load(Ordering::Relaxed);
+        assert!(index < crate::limits::ARENA_ITEMS);
         let (bucket, offset) = bucket_location(index);
         let base = self.ensure_bucket(bucket);
         // SAFETY: `offset < bucket_cap(bucket)` by `bucket_location`, `base` points
@@ -151,6 +152,7 @@ impl<T> Shard<T> {
     #[inline]
     fn push_n(&self, count: usize, mut make: impl FnMut() -> T) -> usize {
         let start = self.len.load(Ordering::Relaxed);
+        assert!(count <= crate::limits::ARENA_ITEMS - start);
         for i in 0..count {
             let idx = start + i;
             let (bucket, offset) = bucket_location(idx);
@@ -172,7 +174,7 @@ impl<T> Shard<T> {
     fn get(&self, index: usize) -> &T {
         let (bucket, offset) = bucket_location(index);
         let base = self.buckets[bucket].load(Ordering::Acquire);
-        debug_assert!(!base.is_null(), "arena index {index} out of bounds");
+        assert!(!base.is_null(), "arena index {index} out of bounds");
         // SAFETY: `index` came from a previously returned `ArenaId` whose
         // publication synchronized-with `push`/`push_n`, and `buckets[bucket]`
         // was loaded with `Ordering::Acquire`, so `base.add(offset)` is in-bounds,
@@ -184,8 +186,8 @@ impl<T> Shard<T> {
 impl<T> Drop for Shard<T> {
     fn drop(&mut self) {
         let len = *self.len.get_mut();
-        for b in 0..NUM_BUCKETS {
-            let ptr = *self.buckets[b].get_mut();
+        for (b, bucket) in self.buckets.iter_mut().enumerate() {
+            let ptr = *bucket.get_mut();
             if ptr.is_null() {
                 break;
             }
@@ -361,6 +363,8 @@ const fn unpack_owner(raw: u32) -> u16 {
     ((raw >> 8) & 0xFFFF) as u16
 }
 
+type FinishedThunk = std::result::Result<Value, (u32, u32, Arc<str>, bool)>;
+
 impl AtomicThunk {
     #[inline]
     pub(super) fn new(expr: ThunkExpr) -> Self {
@@ -382,9 +386,7 @@ impl AtomicThunk {
 
     /// Fast lock-free check for already-finished thunks.
     #[inline]
-    pub(super) fn try_read_finished(
-        &self,
-    ) -> Option<std::result::Result<Value, (u32, u32, Arc<str>, bool)>> {
+    pub(super) fn try_read_finished(&self) -> Option<FinishedThunk> {
         let st = unpack_state(self.state_owner.load(Ordering::Acquire));
         match st {
             // SAFETY: `Acquire` load observed `STATE_EVALUATED`, synchronizing
@@ -430,6 +432,8 @@ impl AtomicThunk {
                     };
                 }
                 STATE_UNEVALUATED => {
+                    assert_eq!(unpack_owner(cur), NO_WORKER);
+                    assert!(worker_id < MAX_WORKERS);
                     let desired = pack_state_owner(STATE_PENDING, worker_id as u16);
                     match self.state_owner.compare_exchange_weak(
                         cur,
@@ -471,6 +475,7 @@ impl AtomicThunk {
             match st {
                 STATE_AWAITED => return Ok(owner),
                 STATE_PENDING => {
+                    assert!(usize::from(owner) < MAX_WORKERS);
                     let desired = pack_state_owner(STATE_AWAITED, owner);
                     match self.state_owner.compare_exchange_weak(
                         cur,
@@ -490,6 +495,11 @@ impl AtomicThunk {
     /// Publish a successful result. Returns `true` if waiters were parked (`STATE_AWAITED`).
     #[inline]
     pub(super) fn finish_ok(&self, value: Value) -> bool {
+        let current = self.state_owner.load(Ordering::Acquire);
+        assert!(matches!(
+            unpack_state(current),
+            STATE_PENDING | STATE_AWAITED
+        ));
         // SAFETY: Only the single owner that won `try_claim` calls `finish_ok`,
         // while the thunk is in `Pending`/`Awaited` and no other thread may read
         // `payload`; the subsequent `AcqRel` swap publishes the write.
@@ -500,6 +510,8 @@ impl AtomicThunk {
             pack_state_owner(STATE_EVALUATED, NO_WORKER),
             Ordering::AcqRel,
         );
+        assert_eq!(unpack_owner(prev), unpack_owner(current));
+        assert!(matches!(unpack_state(prev), STATE_PENDING | STATE_AWAITED));
         unpack_state(prev) == STATE_AWAITED
     }
 
@@ -512,6 +524,11 @@ impl AtomicThunk {
         message: Arc<str>,
         catchable: bool,
     ) -> bool {
+        let current = self.state_owner.load(Ordering::Acquire);
+        assert!(matches!(
+            unpack_state(current),
+            STATE_PENDING | STATE_AWAITED
+        ));
         // SAFETY: Only the single owner that won `try_claim` calls `finish_err`,
         // while the thunk is in `Pending`/`Awaited` and no other thread may read
         // `payload`; the subsequent `AcqRel` swap publishes the write.
@@ -521,6 +538,8 @@ impl AtomicThunk {
         let prev = self
             .state_owner
             .swap(pack_state_owner(STATE_FAILED, NO_WORKER), Ordering::AcqRel);
+        assert_eq!(unpack_owner(prev), unpack_owner(current));
+        assert!(matches!(unpack_state(prev), STATE_PENDING | STATE_AWAITED));
         unpack_state(prev) == STATE_AWAITED
     }
 }
@@ -739,7 +758,10 @@ impl SharedHeap {
     #[inline]
     pub(super) fn notify_thunk(&self, id: ArenaId) {
         let stripe = self.wait_stripe(id);
-        let _guard = stripe.mutex.lock().unwrap();
+        let _guard = stripe
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         stripe.cv.notify_all();
     }
 }

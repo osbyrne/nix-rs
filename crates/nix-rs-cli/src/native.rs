@@ -12,6 +12,8 @@ use std::{
     process::{ChildStdin, ExitCode},
 };
 
+// One decision per process. Keeping the parsed command inline avoids an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum DispatchDecision {
     Native(ParsedCommand),
     Passthrough(String),
@@ -407,7 +409,7 @@ impl<'a> Route<'a> {
                 }
                 "--no-update-lock-file" => build.eval.no_update_lock = true,
                 "--expr" | "-f" | "--file" => {
-                    if build.eval.from_expression() {
+                    if build.eval.uses_expression() {
                         return Err("specify just one --expr or --file".into());
                     }
                     if flag == "--expr" {
@@ -546,7 +548,7 @@ impl<'a> Route<'a> {
             }
             build.eval.layout = eval_layout;
         }
-        if !build.eval.from_expression()
+        if !build.eval.uses_expression()
             && matches!(
                 self.name,
                 "build" | "run" | "shell" | "develop" | "print-dev-env" | "copy" | "eval"
@@ -591,7 +593,7 @@ impl<'a> Route<'a> {
                     PrintDevEnv(build, dev)
                 }
             }
-            ("eval", _) if build.eval.from_expression() => {
+            ("eval", _) if build.eval.uses_expression() => {
                 if !build.targets.is_empty() {
                     return Err("unexpected eval installable with --expr or --file".into());
                 }
@@ -667,7 +669,7 @@ impl<'a> Route<'a> {
                 if paths.len() != 1 {
                     return Err("nar pack expects exactly one path".into());
                 }
-                Pack(paths.pop().unwrap())
+                Pack(paths.remove(0))
             }
             _ => {
                 return Ok(Passthrough(format!(
@@ -720,9 +722,18 @@ impl ParsedCommand {
                 daemon::run(&socket, root.as_deref(), &store_dir, write)?;
             }
             Eval(opts, output) => crate::eval::run(opts, output, out)?,
-            Flake(op, opts, output, arg, pretty, all, legacy) => {
-                crate::flake::run(op, opts, output, &arg, pretty, all, legacy, out)?
-            }
+            Flake(op, opts, output, arg, pretty, all, legacy) => crate::flake::run(
+                op,
+                opts,
+                output,
+                &arg,
+                crate::flake::DisplayOptions {
+                    pretty,
+                    all,
+                    legacy,
+                },
+                out,
+            )?,
             Metadata(arg, pretty, lazy, dir) => {
                 crate::metadata::run(&arg, pretty, lazy, &dir, out)?
             }

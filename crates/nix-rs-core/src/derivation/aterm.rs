@@ -38,7 +38,7 @@ impl Derivation {
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(512);
         self.encode_into(&mut buf)
-            .expect("writing ATerm to Vec cannot fail");
+            .unwrap_or_else(|_| unreachable!("writing ATerm to Vec cannot fail"));
         buf
     }
 
@@ -386,7 +386,7 @@ impl Parser<'_> {
     }
 
     fn input(&mut self, dynamic: bool, depth: usize) -> Result<Input, String> {
-        if depth > 64 {
+        if depth > crate::limits::ATERM_DEPTH {
             return Err("dynamic input nesting too deep".into());
         }
         if dynamic {

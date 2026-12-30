@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 fn cli() -> Command {
@@ -115,7 +118,8 @@ fn shadow_checks_reference_bytes_and_installables_stay_passthrough() {
         assert!(String::from_utf8_lossy(&mismatch.stderr).contains("shadow stdout mismatch"));
     }
     // Flake installables remain passthrough.
-    for extra in [&["nixpkgs#hello"][..]] {
+    {
+        let extra = &["nixpkgs#hello"][..];
         let out = cli()
             .env("NIX_RS_BOOTSTRAP_NIX", &reference)
             .env("NIX_RS_TELEMETRY", "1")

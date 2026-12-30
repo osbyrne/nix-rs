@@ -36,7 +36,7 @@ pub(super) enum Key {
 #[derive(Default)]
 struct Fields<'a> {
     named: Vec<(Symbol, Span, Body<'a>)>,
-    index: std::collections::HashMap<Symbol, usize>,
+    index: rustc_hash::FxHashMap<Symbol, usize>,
     dynamic: Vec<(NodeId, Span, Body<'a>)>,
 }
 

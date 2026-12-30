@@ -234,7 +234,7 @@ pub fn run_with_config(
     if write && !cfg!(target_os = "linux") {
         return Err("--write requires Linux peer credentials".into());
     }
-    let workers = config.workers.max(1);
+    let workers = config.workers.clamp(1, crate::limits::DAEMON_WORKERS);
     let store = Arc::new(ServeStore::open(root, store_dir, write)?);
     let (listener, _lock) =
         bind(socket).map_err(|e| format!("binding daemon socket '{}': {e}", socket.display()))?;
@@ -245,7 +245,10 @@ pub fn run_with_config(
         let store = Arc::clone(&store);
         thread::Builder::new()
             .spawn(move || loop {
-                let next = receive.lock().unwrap().recv();
+                let next = receive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
                 let Ok(stream) = next else { break };
                 if let Err(e) = session(stream, &store, write, &config) {
                     eprintln!("nix-rs daemon: {e}");

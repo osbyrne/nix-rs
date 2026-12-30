@@ -1,0 +1,7 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap or rustc_hash::FxHashMap for deterministic iteration" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet or rustc_hash::FxHashSet for deterministic iteration" },
+    { path = "std::collections::hash_map::RandomState", reason = "use a deterministic hash builder" },
+]

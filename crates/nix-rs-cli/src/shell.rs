@@ -45,7 +45,7 @@ pub fn run_shell(
                 .ok_or_else(|| format!("store path '{sp}' does not exist locally"))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let bin_dirs = collect_bin_dirs(&initial_paths, &store);
+    let bin_dirs = collect_bin_dirs(&initial_paths, &store)?;
     let new_path = build_updated_path(&bin_dirs, &filter)?;
     let mut child = match command {
         Some(parts) => {
@@ -69,15 +69,25 @@ pub fn run_shell(
 
 /// Collect `<out>/bin` directories in order, recursively expanding
 /// `nix-support/propagated-user-env-packages` like upstream `nix shell`.
-fn collect_bin_dirs(initial_paths: &[PathBuf], store: &LocalBuildStore) -> Vec<PathBuf> {
+fn collect_bin_dirs(
+    initial_paths: &[PathBuf],
+    store: &LocalBuildStore,
+) -> Result<Vec<PathBuf>, String> {
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
 
-    for p in initial_paths {
-        if visited.insert(p.clone()) {
-            queue.push_back(p.clone());
+    let mut enqueue = |queue: &mut VecDeque<PathBuf>, path: PathBuf| -> Result<(), String> {
+        if visited.insert(path.clone()) {
+            if visited.len() > crate::limits::SHELL_PATHS {
+                return Err("shell path limit exceeded".into());
+            }
+            queue.push_back(path);
         }
+        Ok(())
+    };
+    for p in initial_paths {
+        enqueue(&mut queue, p.clone())?;
     }
 
     while let Some(phys) = queue.pop_front() {
@@ -86,25 +96,36 @@ fn collect_bin_dirs(initial_paths: &[PathBuf], store: &LocalBuildStore) -> Vec<P
             bin_dirs.push(bin);
         }
         let prop_file = phys.join("nix-support/propagated-user-env-packages");
-        if let Ok(text) = fs::read_to_string(&prop_file) {
-            for tok in text.split_ascii_whitespace() {
-                if let Ok(sp) = StorePath::parse_in(store.store_dir(), tok) {
-                    if let Some(dep_phys) = store.resolve_physical_path(&sp) {
-                        if visited.insert(dep_phys.clone()) {
-                            queue.push_back(dep_phys);
+        match fs::read_to_string(&prop_file) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(format!("reading '{}': {e}", prop_file.display())),
+            Ok(text) => {
+                for tok in text.split_ascii_whitespace() {
+                    if let Ok(sp) = StorePath::parse_in(store.store_dir(), tok) {
+                        if let Some(dep) = store.resolve_physical_path(&sp) {
+                            enqueue(&mut queue, dep)?;
                         }
-                    }
-                } else {
-                    let dep_p = PathBuf::from(tok);
-                    if dep_p.exists() && visited.insert(dep_p.clone()) {
-                        queue.push_back(dep_p);
+                    } else {
+                        let dep = PathBuf::from(tok);
+                        if dep
+                            .try_exists()
+                            .map_err(|e| format!("checking '{tok}': {e}"))?
+                        {
+                            enqueue(&mut queue, dep)?;
+                        }
                     }
                 }
             }
         }
     }
-
-    bin_dirs
+    Ok(bin_dirs)
 }
 
 fn build_updated_path(bin_dirs: &[PathBuf], filter: &EnvFilterFlags) -> Result<OsString, String> {

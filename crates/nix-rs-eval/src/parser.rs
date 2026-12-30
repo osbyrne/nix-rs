@@ -3,7 +3,7 @@ use crate::{
     lexer::{Lexer, Token, TokenKind as K},
     Span, SyntaxError,
 };
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 type Result<T> = std::result::Result<T, Box<SyntaxError>>;
 
@@ -30,12 +30,15 @@ pub(crate) fn parse_file(source: &str) -> std::result::Result<Ast<'_>, SyntaxErr
 
 fn parse_source(source: &str, trailing_formal: bool) -> std::result::Result<Ast<'_>, SyntaxError> {
     let mut lexer = Lexer::new(source);
-    let current = lexer.next().unwrap()?;
+    let Some(current) = lexer.next() else {
+        unreachable!("lexer emits EOF")
+    };
+    let current = current?;
     let eof = Token {
         kind: K::Eof,
         span: Span {
-            start: source.len() as u32,
-            end: source.len() as u32,
+            start: crate::limits::index32(source.len()),
+            end: crate::limits::index32(source.len()),
         },
     };
     Parser {
@@ -79,7 +82,7 @@ struct Parser<'s> {
 
 impl<'s> Parser<'s> {
     fn parse(mut self) -> Result<Ast<'s>> {
-        let root = self.expr(0)?;
+        let root = self.expression()?;
         if self.current.kind != K::Eof {
             return Err(self.expected("end of input"));
         }
@@ -115,13 +118,6 @@ impl<'s> Parser<'s> {
         )
     }
 
-    fn check_depth(&self, depth: usize) -> Result<()> {
-        if depth > 128 {
-            return Err(self.error(self.current.span, "expression nesting limit exceeded"));
-        }
-        Ok(())
-    }
-
     // Only lambda and legacy let disambiguation need lookahead, at most two tokens.
     fn peek(&mut self, n: usize) -> Result<K> {
         while self.ahead_len < n {
@@ -130,8 +126,8 @@ impl<'s> Parser<'s> {
                 None => Token {
                     kind: K::Eof,
                     span: Span {
-                        start: self.source.len() as u32,
-                        end: self.source.len() as u32,
+                        start: crate::limits::index32(self.source.len()),
+                        end: crate::limits::index32(self.source.len()),
                     },
                 },
             };
@@ -155,8 +151,8 @@ impl<'s> Parser<'s> {
                 None => Token {
                     kind: K::Eof,
                     span: Span {
-                        start: self.source.len() as u32,
-                        end: self.source.len() as u32,
+                        start: crate::limits::index32(self.source.len()),
+                        end: crate::limits::index32(self.source.len()),
                     },
                 },
             }
@@ -193,81 +189,6 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn expr(&mut self, depth: usize) -> Result<NodeId> {
-        // These productions end in an unrestricted expression. Collect their
-        // prefixes so long assertion chains and else-if ladders use no stack.
-        enum Prefix {
-            Lambda(Param),
-            If(NodeId, NodeId),
-            Let(Slice<Binding>),
-            Assert(NodeId),
-            With(NodeId),
-        }
-        self.check_depth(depth)?;
-        let mut prefixes = Vec::new();
-        loop {
-            let start = self.current.span.start;
-            let kind = self.current.kind;
-            let prefix = match kind {
-                K::Ident if matches!(self.peek(1)?, K::Colon | K::At) => {
-                    let name = self.bump()?;
-                    let param = if self.eat(K::At)? {
-                        self.pattern(Some(name), depth)?
-                    } else {
-                        Param::name(name)
-                    };
-                    self.expect(K::Colon, "`:` after lambda parameter")?;
-                    Prefix::Lambda(param)
-                }
-                K::LBrace if self.starts_pattern()? => {
-                    let param = self.pattern(None, depth)?;
-                    self.expect(K::Colon, "`:` after lambda pattern")?;
-                    Prefix::Lambda(param)
-                }
-                K::If => {
-                    self.bump()?;
-                    let condition = self.expr(depth + 1)?;
-                    self.expect(K::Then, "`then`")?;
-                    let then_branch = self.expr(depth + 1)?;
-                    self.expect(K::Else, "`else`")?;
-                    Prefix::If(condition, then_branch)
-                }
-                K::Let if self.peek(1)? != K::LBrace => {
-                    self.bump()?;
-                    Prefix::Let(self.bindings(K::In, depth)?)
-                }
-                K::Assert | K::With => {
-                    self.bump()?;
-                    let first = self.expr(depth + 1)?;
-                    self.expect(K::Semi, "`;`")?;
-                    if kind == K::Assert {
-                        Prefix::Assert(first)
-                    } else {
-                        Prefix::With(first)
-                    }
-                }
-                _ => break,
-            };
-            prefixes.push((start, prefix));
-        }
-        let mut body = self.pipes(depth)?;
-        for (start, prefix) in prefixes.into_iter().rev() {
-            let expr = match prefix {
-                Prefix::Lambda(param) => Expr::Lambda { param, body },
-                Prefix::If(condition, then_branch) => Expr::If {
-                    condition,
-                    then_branch,
-                    else_branch: body,
-                },
-                Prefix::Let(bindings) => Expr::Let { bindings, body },
-                Prefix::With(scope) => Expr::With { scope, body },
-                Prefix::Assert(condition) => Expr::Assert { condition, body },
-            };
-            body = self.node(start, expr);
-        }
-        Ok(body)
-    }
-
     fn starts_pattern(&mut self) -> Result<bool> {
         Ok(match self.peek(1)? {
             K::RBrace => matches!(self.peek(2)?, K::Colon | K::At),
@@ -277,241 +198,558 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn pattern(&mut self, mut alias: Option<Span>, depth: usize) -> Result<Param> {
-        self.expect(K::LBrace, "`{` before lambda pattern")?;
-        let mark = self.formals.pending.len();
-        let mut ellipsis = false;
-        let mut names = HashSet::new();
-        while self.current.kind != K::RBrace {
-            if self.eat(K::Ellipsis)? {
-                ellipsis = true;
-                break;
-            }
-            let name = self.expect(K::Ident, "a parameter name or `...`")?;
-            if !names.insert(name.text(self.source)) {
-                return Err(self.error(name, "duplicate lambda parameter"));
-            }
-            let default = if self.eat(K::Question)? {
-                Some(self.expr(depth + 1)?)
-            } else {
-                None
-            };
-            self.formals.pending.push(Formal { name, default });
-            if !self.eat(K::Comma)? {
-                break;
-            }
-            if !self.trailing_formal && self.current.kind == K::RBrace {
-                return Err(self.expected("a parameter name or `...`"));
-            }
-        }
-        self.expect(K::RBrace, "`}` after lambda pattern")?;
-        if alias.is_none() && self.eat(K::At)? {
-            alias = Some(self.expect(K::Ident, "a name after `@`")?);
-        }
-        if let Some(name) = alias {
-            if names.contains(name.text(self.source)) {
-                return Err(self.error(name, "lambda alias duplicates a parameter"));
-            }
-        }
-        let formals = self.formals.finish(mark, &mut self.ranges);
-        let id = PatternId::from_index(self.patterns.len() as u32);
-        self.patterns.push(Pattern {
-            alias,
-            formals,
-            ellipsis,
-        });
-        Ok(Param::pattern(id))
-    }
-
-    // Pipes are two separate grammar productions. A direction change requires
-    // parentheses. Forward chains fold left, backward chains fold right.
-    fn pipes(&mut self, depth: usize) -> Result<NodeId> {
+    // Each continuation stores only the state needed after its child. A child
+    // returns one node in `value`, or appends to the appropriate arena builder.
+    fn expression(&mut self) -> Result<NodeId> {
         use BinaryOp::*;
-        let start = self.current.span.start;
-        let mut value = self.binary(0, depth)?;
-        if self.current.kind == K::Binary(PipeFrom) {
-            let mut functions = Vec::new();
-            while self.eat(K::Binary(PipeFrom))? {
-                functions.push(value);
-                value = self.binary(0, depth)?;
-            }
-            for left in functions.into_iter().rev() {
-                value = self.node(
-                    self.nodes[left].span.start,
-                    Expr::Binary {
-                        op: PipeFrom,
-                        left,
-                        right: value,
-                    },
-                );
-            }
-        } else {
-            while self.eat(K::Binary(PipeInto))? {
-                let right = self.binary(0, depth)?;
-                value = self.node(
-                    start,
-                    Expr::Binary {
-                        op: PipeInto,
-                        left: value,
-                        right,
-                    },
-                );
-            }
+        use Step::*;
+        enum Step {
+            Expression,
+            Lambda(u32, Param),
+            Condition(u32),
+            Then(u32, NodeId),
+            Scope(u32, K),
+            Body(u32, K, NodeId, Option<NodeId>),
+            Let(u32, Slice<Binding>),
+            PatternStart(u32, Option<Span>),
+            Parameter(u32, Option<Span>, usize, bool),
+            DefaultParam(Span),
+            Pipes(Option<BinaryOp>),
+            JoinPipe(NodeId, BinaryOp),
+            Binary(u8),
+            Unary(u32, UnaryOp),
+            Operator(u32, u8, u8),
+            Join(u32, NodeId, BinaryOp),
+            Apply(u32),
+            Argument(u32, NodeId),
+            Select,
+            Suffix(u32),
+            Simple,
+            Group(u32),
+            List(u32, usize),
+            Item,
+            Fragment(u32, K, usize),
+            Interpolated(u32, bool),
+            Attribute,
+            Quoted,
+            PathTail(u32, NodeId, usize, bool),
+            Fallback(u32, NodeId, Slice<Attr>),
+            Bindings(u32, K, usize),
+            AssignPath(usize),
+            Assign(Slice<Attr>),
+            InheritSource,
+            Inherit(Option<NodeId>, usize),
         }
-        if matches!(self.current.kind, K::Binary(PipeFrom | PipeInto)) {
-            return Err(self.error(self.current.span, "parenthesize mixed pipe directions"));
-        }
-        Ok(value)
-    }
-
-    fn binary(&mut self, min: u8, depth: usize) -> Result<NodeId> {
-        use BinaryOp::*;
-        self.check_depth(depth)?;
-        let start = self.current.span.start;
-        let mut left = match self.current.kind {
-            K::Not | K::Binary(Subtract) => {
-                let (op, power) = if self.current.kind == K::Not {
-                    (UnaryOp::Not, 7)
-                } else {
-                    (UnaryOp::Negate, 12)
+        let mut steps = vec![(0usize, Expression)];
+        let mut patterns: Vec<FxHashSet<&str>> = Vec::new();
+        let mut value: Option<NodeId> = None;
+        while let Some((depth, step)) = steps.pop() {
+            if depth > crate::limits::PARSE_DEPTH {
+                return Err(self.error(self.current.span, "expression nesting limit exceeded"));
+            }
+            macro_rules! push {
+                ($next:expr) => {{
+                    if steps.len() == crate::limits::PARSE_FRAMES {
+                        return Err(
+                            self.error(self.current.span, "expression nesting limit exceeded")
+                        );
+                    }
+                    steps.push((depth, $next))
+                }};
+            }
+            macro_rules! child {
+                ($next:expr) => {{
+                    if steps.len() == crate::limits::PARSE_FRAMES {
+                        return Err(
+                            self.error(self.current.span, "expression nesting limit exceeded")
+                        );
+                    }
+                    steps.push((depth + 1, $next))
+                }};
+            }
+            macro_rules! take {
+                () => {
+                    value
+                        .take()
+                        .unwrap_or_else(|| unreachable!("parser child returned no node"))
                 };
-                self.bump()?;
-                let operand = self.binary(power, depth + 1)?;
-                self.node(start, Expr::Unary { op, operand })
             }
-            _ => self.application(depth)?,
-        };
-        let mut previous = 0;
-        loop {
-            if min <= 11 && self.eat(K::Question)? {
-                let path = self.attrpath(depth)?;
-                left = self.node(start, Expr::HasAttr { base: left, path });
-                continue;
-            }
-            let K::Binary(op) = self.current.kind else {
-                break;
-            };
-            // Equal left/right binding powers give right associativity.
-            let (lbp, rbp) = match op {
-                PipeInto | PipeFrom => break,
-                Imply => (1, 1),
-                Or => (2, 3),
-                And => (3, 4),
-                Equal | NotEqual => (4, 5),
-                Less | LessEqual | Greater | GreaterEqual => (5, 6),
-                Update => (6, 6),
-                Add | Subtract => (8, 9),
-                Multiply | Divide => (9, 10),
-                Concat => (10, 10),
-            };
-            if lbp < min {
-                break;
-            }
-            if matches!(lbp, 4 | 5) && previous == lbp {
-                return Err(self.error(
-                    self.current.span,
-                    "comparison operators cannot be chained without parentheses",
-                ));
-            }
-            previous = lbp;
-            self.bump()?;
-            if lbp == rbp {
-                // Fold long right-associative chains (`->`, `//`, `++`) with
-                // an explicit stack instead of recursing per operator.
-                let mut operands = vec![left];
-                let mut ops = vec![op];
-                loop {
-                    operands.push(self.binary(lbp + 1, depth + 1)?);
-                    if matches!(self.current.kind, K::Binary(next) if next == op) {
+            let Token { kind, span } = self.current;
+            let start = span.start;
+            match step {
+                Expression => match kind {
+                    K::Ident if matches!(self.peek(1)?, K::Colon | K::At) => {
+                        let name = self.bump()?;
+                        if self.eat(K::At)? {
+                            push!(PatternStart(start, Some(name)));
+                        } else {
+                            self.expect(K::Colon, "`:` after lambda parameter")?;
+                            push!(Lambda(start, Param::name(name)));
+                            push!(Expression);
+                        }
+                    }
+                    K::LBrace if self.starts_pattern()? => push!(PatternStart(start, None)),
+                    K::If | K::Assert | K::With => {
                         self.bump()?;
-                        ops.push(op);
-                    } else {
-                        break;
+                        push!(if kind == K::If {
+                            Condition(start)
+                        } else {
+                            Scope(start, kind)
+                        });
+                        child!(Expression);
+                    }
+                    K::Let if self.peek(1)? != K::LBrace => {
+                        self.bump()?;
+                        push!(Bindings(start, K::In, self.bindings.pending.len()));
+                    }
+                    _ => {
+                        push!(Pipes(None));
+                        push!(Binary(0));
+                    }
+                },
+                Lambda(s, param) => {
+                    let body = take!();
+                    value = Some(self.node(s, Expr::Lambda { param, body }));
+                }
+                Condition(s) => {
+                    self.expect(K::Then, "`then`")?;
+                    push!(Then(s, take!()));
+                    child!(Expression);
+                }
+                Then(s, condition) => {
+                    self.expect(K::Else, "`else`")?;
+                    push!(Body(s, K::If, condition, Some(take!())));
+                    push!(Expression);
+                }
+                Scope(s, k) => {
+                    self.expect(K::Semi, "`;`")?;
+                    push!(Body(s, k, take!(), None));
+                    push!(Expression);
+                }
+                Body(s, k, first, branch) => {
+                    let body = take!();
+                    let expr = match (k, branch) {
+                        (K::If, Some(then_branch)) => Expr::If {
+                            condition: first,
+                            then_branch,
+                            else_branch: body,
+                        },
+                        (K::With, None) => Expr::With { scope: first, body },
+                        (K::Assert, None) => Expr::Assert {
+                            condition: first,
+                            body,
+                        },
+                        _ => unreachable!("invalid expression prefix"),
+                    };
+                    value = Some(self.node(s, expr));
+                }
+                Let(s, bindings) => {
+                    let body = take!();
+                    value = Some(self.node(s, Expr::Let { bindings, body }));
+                }
+                PatternStart(s, alias) => {
+                    self.expect(K::LBrace, "`{` before lambda pattern")?;
+                    patterns.push(FxHashSet::default());
+                    push!(Parameter(s, alias, self.formals.pending.len(), false));
+                }
+                Parameter(s, mut alias, mark, after_name) => {
+                    let more = !after_name || self.eat(K::Comma)?;
+                    if more && after_name && !self.trailing_formal && self.current.kind == K::RBrace
+                    {
+                        return Err(self.expected("a parameter name or `...`"));
+                    }
+                    let ellipsis = more && self.eat(K::Ellipsis)?;
+                    if more && !ellipsis && self.current.kind != K::RBrace {
+                        let name = self.expect(K::Ident, "a parameter name or `...`")?;
+                        let i = patterns.len() - 1;
+                        if !patterns[i].insert(name.text(self.source)) {
+                            return Err(self.error(name, "duplicate lambda parameter"));
+                        }
+                        push!(Parameter(s, alias, mark, true));
+                        if self.eat(K::Question)? {
+                            push!(DefaultParam(name));
+                            child!(Expression);
+                        } else {
+                            self.formals.pending.push(Formal {
+                                name,
+                                default: None,
+                            });
+                        }
+                        continue;
+                    }
+                    self.expect(K::RBrace, "`}` after lambda pattern")?;
+                    if alias.is_none() && self.eat(K::At)? {
+                        alias = Some(self.expect(K::Ident, "a name after `@`")?);
+                    }
+                    let Some(names) = patterns.pop() else {
+                        unreachable!("unpaired lambda pattern")
+                    };
+                    if let Some(name) = alias {
+                        if names.contains(name.text(self.source)) {
+                            return Err(self.error(name, "lambda alias duplicates a parameter"));
+                        }
+                    }
+                    let formals = self.formals.finish(mark, &mut self.ranges);
+                    let id = PatternId::from_index(
+                        u32::try_from(self.patterns.len())
+                            .map_err(|_| self.error(span, "too many patterns"))?,
+                    );
+                    self.patterns.push(Pattern {
+                        alias,
+                        formals,
+                        ellipsis,
+                    });
+                    self.expect(K::Colon, "`:` after lambda pattern")?;
+                    push!(Lambda(s, Param::pattern(id)));
+                    push!(Expression);
+                }
+                DefaultParam(name) => self.formals.pending.push(Formal {
+                    name,
+                    default: Some(take!()),
+                }),
+                Pipes(direction) => {
+                    if let K::Binary(op @ (PipeFrom | PipeInto)) = kind {
+                        if direction.is_some_and(|prev| prev != op) {
+                            return Err(self.error(span, "parenthesize mixed pipe directions"));
+                        }
+                        self.bump()?;
+                        let left = take!();
+                        if op == PipeInto {
+                            push!(Pipes(Some(op)));
+                        }
+                        push!(JoinPipe(left, op));
+                        if op == PipeFrom {
+                            push!(Pipes(Some(op)));
+                        }
+                        push!(Binary(0));
                     }
                 }
-                let mut right = operands.pop().unwrap();
-                while let Some(lhs) = operands.pop() {
-                    let op = ops.pop().unwrap();
-                    let node_start = self.nodes[lhs].span.start;
-                    right = self.node(
-                        node_start,
-                        Expr::Binary {
-                            op,
-                            left: lhs,
-                            right,
-                        },
-                    );
+                JoinPipe(left, op) => {
+                    let right = take!();
+                    value = Some(self.node(
+                        self.nodes[left].span.start,
+                        Expr::Binary { op, left, right },
+                    ));
                 }
-                left = right;
-            } else {
-                let right = self.binary(rbp, depth + 1)?;
-                left = self.node(start, Expr::Binary { op, left, right });
+                Binary(min) => {
+                    push!(Operator(start, min, 0));
+                    if matches!(kind, K::Not | K::Binary(Subtract)) {
+                        let (op, power) = if kind == K::Not {
+                            (UnaryOp::Not, 7)
+                        } else {
+                            (UnaryOp::Negate, 12)
+                        };
+                        self.bump()?;
+                        push!(Unary(start, op));
+                        child!(Binary(power));
+                    } else {
+                        push!(Apply(start));
+                        push!(Select);
+                    }
+                }
+                Unary(s, op) => {
+                    let operand = take!();
+                    value = Some(self.node(s, Expr::Unary { op, operand }));
+                }
+                Operator(s, min, previous) => {
+                    if min <= 11 && self.eat(K::Question)? {
+                        push!(Operator(s, min, previous));
+                        push!(PathTail(s, take!(), self.attrs.pending.len(), true));
+                        push!(Attribute);
+                        continue;
+                    }
+                    let K::Binary(op) = kind else { continue };
+                    let (lbp, rbp) = match op {
+                        PipeInto | PipeFrom => continue,
+                        Imply => (1, 1),
+                        Or => (2, 3),
+                        And => (3, 4),
+                        Equal | NotEqual => (4, 5),
+                        Less | LessEqual | Greater | GreaterEqual => (5, 6),
+                        Update => (6, 6),
+                        Add | Subtract => (8, 9),
+                        Multiply | Divide => (9, 10),
+                        Concat => (10, 10),
+                    };
+                    if lbp < min {
+                        continue;
+                    }
+                    if matches!(lbp, 4 | 5) && previous == lbp {
+                        return Err(self.error(
+                            span,
+                            "comparison operators cannot be chained without parentheses",
+                        ));
+                    }
+                    self.bump()?;
+                    push!(Operator(s, min, lbp));
+                    push!(Join(s, take!(), op));
+                    // Right-associative chains consume frames, not semantic nesting depth.
+                    if lbp == rbp {
+                        push!(Binary(rbp));
+                    } else {
+                        child!(Binary(rbp));
+                    }
+                }
+                Join(s, left, op) => {
+                    let right = take!();
+                    value = Some(self.node(s, Expr::Binary { op, left, right }));
+                }
+                Apply(s) => {
+                    if matches!(
+                        kind,
+                        K::Ident
+                            | K::Integer
+                            | K::Float
+                            | K::Uri
+                            | K::SearchPath
+                            | K::Path
+                            | K::Quote
+                            | K::Indent
+                            | K::LParen
+                            | K::LBrace
+                            | K::LBracket
+                            | K::Rec
+                            | K::Let
+                    ) {
+                        push!(Apply(s));
+                        push!(Argument(s, take!()));
+                        push!(Select);
+                    }
+                }
+                Argument(s, function) => {
+                    let argument = take!();
+                    value = Some(self.node(s, Expr::Apply { function, argument }));
+                }
+                Select => {
+                    push!(Suffix(start));
+                    push!(Simple);
+                }
+                Suffix(s) => {
+                    if self.eat(K::Dot)? {
+                        push!(PathTail(s, take!(), self.attrs.pending.len(), false));
+                        push!(Attribute);
+                    } else if self.eat(K::Or)? {
+                        let function = take!();
+                        let argument = self.node(start, Expr::Ident);
+                        value = Some(self.node(s, Expr::Apply { function, argument }));
+                    }
+                }
+                Simple => match kind {
+                    K::Quote | K::Indent | K::Path => {
+                        let opening = self.bump()?;
+                        let mark = self.parts.pending.len();
+                        if kind == K::Path {
+                            self.parts.pending.push(Part::Literal(opening));
+                        }
+                        push!(Fragment(start, kind, mark));
+                    }
+                    K::LParen => {
+                        self.bump()?;
+                        push!(Group(start));
+                        child!(Expression);
+                    }
+                    K::Let | K::Rec | K::LBrace => {
+                        if kind != K::LBrace {
+                            self.bump()?;
+                        }
+                        self.expect(K::LBrace, "`{`")?;
+                        push!(Bindings(start, kind, self.bindings.pending.len()));
+                    }
+                    K::LBracket => {
+                        self.bump()?;
+                        push!(List(start, self.items.pending.len()));
+                    }
+                    _ => value = Some(self.atom()?),
+                },
+                Group(s) => {
+                    self.expect(K::RParen, "`)`")?;
+                    let inner = take!();
+                    value = Some(self.node(s, Expr::Group(inner)));
+                }
+                List(s, mark) => {
+                    if self.eat(K::RBracket)? {
+                        let items = self.items.finish(mark, &mut self.ranges);
+                        value = Some(self.node(s, Expr::List(items)));
+                    } else {
+                        if kind == K::Eof {
+                            return Err(self.expected("`]`"));
+                        }
+                        push!(List(s, mark));
+                        push!(Item);
+                        child!(Select);
+                    }
+                }
+                Item => self.items.pending.push(take!()),
+                Fragment(s, k, mark) => {
+                    if matches!(kind, K::StringEnd | K::PathEnd) {
+                        self.bump()?;
+                        let parts = self.parts.finish(mark, &mut self.ranges);
+                        let expr = if k == K::Path {
+                            Expr::Path(parts)
+                        } else {
+                            Expr::String {
+                                indented: k == K::Indent,
+                                parts,
+                            }
+                        };
+                        value = Some(self.node(s, expr));
+                    } else {
+                        push!(Fragment(s, k, mark));
+                        match kind {
+                            K::Text | K::Escape => {
+                                let token = self.bump()?;
+                                self.parts.pending.push(if kind == K::Text {
+                                    Part::Literal(token)
+                                } else {
+                                    Part::Escape(token)
+                                });
+                            }
+                            K::Interpolation => {
+                                self.bump()?;
+                                push!(Interpolated(start, false));
+                                child!(Expression);
+                            }
+                            _ => return Err(self.expected("a literal fragment or interpolation")),
+                        }
+                    }
+                }
+                Interpolated(s, attr) => {
+                    self.expect(K::RBrace, "`}` after interpolation")?;
+                    let value = take!();
+                    if attr {
+                        self.attrs.pending.push(Attr::Dynamic {
+                            span: self.span(s),
+                            value,
+                        });
+                    } else {
+                        self.parts.pending.push(Part::Interpolation { value });
+                    }
+                }
+                Attribute => match kind {
+                    K::Ident | K::Or => {
+                        let name = self.bump()?;
+                        self.attrs.pending.push(Attr::Ident(name));
+                    }
+                    K::Quote => {
+                        push!(Quoted);
+                        push!(Simple);
+                    }
+                    K::Interpolation => {
+                        self.bump()?;
+                        push!(Interpolated(start, true));
+                        child!(Expression);
+                    }
+                    _ => return Err(self.expected("an attribute name")),
+                },
+                Quoted => self.attrs.pending.push(Attr::Quoted(take!())),
+                PathTail(s, base, mark, has) => {
+                    if self.eat(K::Dot)? {
+                        push!(PathTail(s, base, mark, has));
+                        push!(Attribute);
+                    } else {
+                        let path = self.attrs.finish(mark, &mut self.ranges);
+                        if has {
+                            value = Some(self.node(s, Expr::HasAttr { base, path }));
+                        } else if self.eat(K::Or)? {
+                            push!(Fallback(s, base, path));
+                            child!(Select);
+                        } else {
+                            value = Some(self.node(
+                                s,
+                                Expr::Select {
+                                    base,
+                                    path,
+                                    default: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Fallback(s, base, path) => {
+                    let default = Some(take!());
+                    value = Some(self.node(
+                        s,
+                        Expr::Select {
+                            base,
+                            path,
+                            default,
+                        },
+                    ));
+                }
+                Bindings(s, k, mark) => {
+                    let stop = if k == K::In { K::In } else { K::RBrace };
+                    if self.eat(stop)? {
+                        let bindings = self.bindings.finish(mark, &mut self.ranges);
+                        if k == K::In {
+                            push!(Let(s, bindings));
+                            push!(Expression);
+                        } else if k == K::Let {
+                            value = Some(self.node(s, Expr::LegacyLet(bindings)));
+                        } else {
+                            value = Some(self.node(
+                                s,
+                                Expr::Set {
+                                    recursive: k == K::Rec,
+                                    bindings,
+                                },
+                            ));
+                        }
+                    } else {
+                        if kind == K::Eof {
+                            return Err(self.expected(if k == K::In { "`in`" } else { "`}`" }));
+                        }
+                        push!(Bindings(s, k, mark));
+                        if self.eat(K::Inherit)? {
+                            if self.eat(K::LParen)? {
+                                push!(InheritSource);
+                                child!(Expression);
+                            } else {
+                                push!(Inherit(None, self.attrs.pending.len()));
+                            }
+                        } else {
+                            push!(AssignPath(self.attrs.pending.len()));
+                            push!(Attribute);
+                        }
+                    }
+                }
+                AssignPath(mark) => {
+                    if self.eat(K::Dot)? {
+                        push!(AssignPath(mark));
+                        push!(Attribute);
+                    } else {
+                        self.expect(K::Assign, "`=` after attribute path")?;
+                        push!(Assign(self.attrs.finish(mark, &mut self.ranges)));
+                        child!(Expression);
+                    }
+                }
+                Assign(path) => {
+                    self.expect(K::Semi, "`;` after binding")?;
+                    self.bindings.pending.push(Binding::Assign {
+                        path,
+                        value: take!(),
+                    });
+                }
+                InheritSource => {
+                    self.expect(K::RParen, "`)` after inherit source")?;
+                    push!(Inherit(Some(take!()), self.attrs.pending.len()));
+                }
+                Inherit(from, mark) => {
+                    if self.eat(K::Semi)? {
+                        let names = self.attrs.finish(mark, &mut self.ranges);
+                        self.bindings.pending.push(Binding::Inherit { from, names });
+                    } else {
+                        if matches!(kind, K::RBrace | K::In | K::Eof) {
+                            return Err(self.expected("`;` after inherit"));
+                        }
+                        push!(Inherit(from, mark));
+                        push!(Attribute);
+                    }
+                }
             }
         }
-        Ok(left)
+        value.ok_or_else(|| self.expected("an expression"))
     }
-
-    fn application(&mut self, depth: usize) -> Result<NodeId> {
-        let start = self.current.span.start;
-        let mut function = self.select(depth)?;
-        while matches!(
-            self.current.kind,
-            K::Ident
-                | K::Integer
-                | K::Float
-                | K::Uri
-                | K::SearchPath
-                | K::Path
-                | K::Quote
-                | K::Indent
-                | K::LParen
-                | K::LBrace
-                | K::LBracket
-                | K::Rec
-                | K::Let
-        ) {
-            let argument = self.select(depth)?;
-            function = self.node(start, Expr::Apply { function, argument });
-        }
-        Ok(function)
-    }
-
-    fn select(&mut self, depth: usize) -> Result<NodeId> {
-        self.check_depth(depth)?;
-        let start = self.current.span.start;
-        let base = self.simple(depth)?;
-        if self.eat(K::Dot)? {
-            let path = self.attrpath(depth)?;
-            let default = if self.eat(K::Or)? {
-                Some(self.select(depth + 1)?)
-            } else {
-                None
-            };
-            return Ok(self.node(
-                start,
-                Expr::Select {
-                    base,
-                    path,
-                    default,
-                },
-            ));
-        }
-        // Historical grammar allows `map or [ ... ]`.
-        if self.current.kind == K::Or {
-            let span = self.bump()?;
-            let argument = self.node(span.start, Expr::Ident);
-            return Ok(self.node(
-                start,
-                Expr::Apply {
-                    function: base,
-                    argument,
-                },
-            ));
-        }
-        Ok(base)
-    }
-
-    fn simple(&mut self, depth: usize) -> Result<NodeId> {
+    fn atom(&mut self) -> Result<NodeId> {
         let Token { kind, span } = self.current;
         let expr = match kind {
             K::Ident => {
@@ -552,144 +790,8 @@ impl<'s> Parser<'s> {
                 self.bump()?;
                 Expr::SearchPath
             }
-            K::Quote | K::Indent | K::Path => return self.literal(depth),
-            K::LParen => {
-                self.bump()?;
-                let value = self.expr(depth + 1)?;
-                self.expect(K::RParen, "`)`")?;
-                Expr::Group(value)
-            }
-            K::Let | K::Rec | K::LBrace => {
-                if kind != K::LBrace {
-                    self.bump()?;
-                }
-                self.expect(K::LBrace, "`{`")?;
-                let bindings = self.bindings(K::RBrace, depth)?;
-                if kind == K::Let {
-                    Expr::LegacyLet(bindings)
-                } else {
-                    Expr::Set {
-                        recursive: kind == K::Rec,
-                        bindings,
-                    }
-                }
-            }
-            K::LBracket => {
-                self.bump()?;
-                let mark = self.items.pending.len();
-                while !self.eat(K::RBracket)? {
-                    if self.current.kind == K::Eof {
-                        return Err(self.expected("`]`"));
-                    }
-                    let item = self.select(depth + 1)?;
-                    self.items.pending.push(item);
-                }
-                Expr::List(self.items.finish(mark, &mut self.ranges))
-            }
             _ => return Err(self.expected("an expression")),
         };
         Ok(self.node(span.start, expr))
-    }
-
-    fn interpolation(&mut self, depth: usize) -> Result<(Span, NodeId)> {
-        let start = self.bump()?.start;
-        let value = self.expr(depth + 1)?;
-        self.expect(K::RBrace, "`}` after interpolation")?;
-        Ok((self.span(start), value))
-    }
-
-    fn literal(&mut self, depth: usize) -> Result<NodeId> {
-        let kind = self.current.kind;
-        let opening = self.bump()?;
-        let mark = self.parts.pending.len();
-        if kind == K::Path {
-            self.parts.pending.push(Part::Literal(opening));
-        }
-        loop {
-            let part = match self.current.kind {
-                K::Text => Part::Literal(self.bump()?),
-                K::Escape => Part::Escape(self.bump()?),
-                K::Interpolation => {
-                    let (_, value) = self.interpolation(depth)?;
-                    Part::Interpolation { value }
-                }
-                K::StringEnd | K::PathEnd => {
-                    self.bump()?;
-                    break;
-                }
-                _ => return Err(self.expected("a literal fragment or interpolation")),
-            };
-            self.parts.pending.push(part);
-        }
-        let parts = self.parts.finish(mark, &mut self.ranges);
-        let expr = if kind == K::Path {
-            Expr::Path(parts)
-        } else {
-            Expr::String {
-                indented: kind == K::Indent,
-                parts,
-            }
-        };
-        Ok(self.node(opening.start, expr))
-    }
-
-    fn attr(&mut self, depth: usize) -> Result<()> {
-        let attr = match self.current.kind {
-            K::Ident | K::Or => Attr::Ident(self.bump()?),
-            K::Quote => Attr::Quoted(self.literal(depth)?),
-            K::Interpolation => {
-                let (span, value) = self.interpolation(depth)?;
-                Attr::Dynamic { span, value }
-            }
-            _ => return Err(self.expected("an attribute name")),
-        };
-        self.attrs.pending.push(attr);
-        Ok(())
-    }
-
-    fn attrpath(&mut self, depth: usize) -> Result<Slice<Attr>> {
-        let mark = self.attrs.pending.len();
-        self.attr(depth)?;
-        while self.eat(K::Dot)? {
-            self.attr(depth)?;
-        }
-        Ok(self.attrs.finish(mark, &mut self.ranges))
-    }
-
-    fn bindings(&mut self, stop: K, depth: usize) -> Result<Slice<Binding>> {
-        let mark = self.bindings.pending.len();
-        while !self.eat(stop)? {
-            if self.current.kind == K::Eof {
-                return Err(self.expected(if stop == K::In { "`in`" } else { "`}`" }));
-            }
-            let binding = if self.eat(K::Inherit)? {
-                let from = if self.eat(K::LParen)? {
-                    let value = self.expr(depth + 1)?;
-                    self.expect(K::RParen, "`)` after inherit source")?;
-                    Some(value)
-                } else {
-                    None
-                };
-                let names = self.attrs.pending.len();
-                while !self.eat(K::Semi)? {
-                    if matches!(self.current.kind, K::RBrace | K::In | K::Eof) {
-                        return Err(self.expected("`;` after inherit"));
-                    }
-                    self.attr(depth)?;
-                }
-                Binding::Inherit {
-                    from,
-                    names: self.attrs.finish(names, &mut self.ranges),
-                }
-            } else {
-                let path = self.attrpath(depth)?;
-                self.expect(K::Assign, "`=` after attribute path")?;
-                let value = self.expr(depth + 1)?;
-                self.expect(K::Semi, "`;` after binding")?;
-                Binding::Assign { path, value }
-            };
-            self.bindings.pending.push(binding);
-        }
-        Ok(self.bindings.finish(mark, &mut self.ranges))
     }
 }

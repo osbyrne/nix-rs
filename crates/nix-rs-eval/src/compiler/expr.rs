@@ -42,7 +42,7 @@ impl Compiler<'_> {
                 for &item in &ast[items] {
                     self.lazy(item);
                 }
-                let count = ast[items].len() as u32;
+                let count = crate::limits::index32(ast[items].len());
                 self.later(Instr::List(count), span);
             }
             Expr::Set {
@@ -217,8 +217,7 @@ impl Compiler<'_> {
             }
         }
 
-        if let Some(missing) = fallback {
-            let end = end.unwrap();
+        if let Some((missing, end)) = fallback.zip(end) {
             self.later(Instr::Jump(end), span);
             self.work.push(Task::Label(missing));
             match mode {
@@ -241,7 +240,10 @@ impl Compiler<'_> {
                 .any(|part| matches!(part, Part::Interpolation { .. }))
             {
                 let mut raw = String::new();
-                for fragment in ast.fragments(id).unwrap() {
+                for fragment in ast
+                    .fragments(id)
+                    .unwrap_or_else(|| unreachable!("non-literal in literal lowering"))
+                {
                     if let Fragment::Text(text) = fragment {
                         raw.push_str(text);
                     }
@@ -253,7 +255,10 @@ impl Compiler<'_> {
             }
             let mut text = String::new();
             let mut count = 0u32;
-            for fragment in ast.fragments(id).unwrap() {
+            for fragment in ast
+                .fragments(id)
+                .unwrap_or_else(|| unreachable!("non-literal in literal lowering"))
+            {
                 match fragment {
                     Fragment::Text(s) => text.push_str(s),
                     Fragment::Interpolation(value) => {
@@ -278,7 +283,9 @@ impl Compiler<'_> {
             return;
         }
 
-        let mut fragments = ast.fragments(id).unwrap();
+        let mut fragments = ast
+            .fragments(id)
+            .unwrap_or_else(|| unreachable!("non-literal in literal lowering"));
         if let Some(Fragment::Text(text)) = fragments.next() {
             if fragments.next().is_none() {
                 let symbol = self.symbol(text);
@@ -288,7 +295,10 @@ impl Compiler<'_> {
         }
         let mut text = String::new();
         let mut count = 0u32;
-        for fragment in ast.fragments(id).unwrap() {
+        for fragment in ast
+            .fragments(id)
+            .unwrap_or_else(|| unreachable!("non-literal in literal lowering"))
+        {
             match fragment {
                 Fragment::Text(s) => text.push_str(s),
                 Fragment::Interpolation(value) => {

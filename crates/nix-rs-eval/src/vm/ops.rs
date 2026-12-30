@@ -20,7 +20,7 @@ enum OrderStep {
 #[derive(Default)]
 pub(super) struct Comparison {
     negate: bool,
-    active: std::collections::HashSet<(bool, ArenaId, ArenaId)>,
+    active: rustc_hash::FxHashSet<(bool, ArenaId, ArenaId)>,
     pending: Vec<Pair>,
 }
 
@@ -170,7 +170,10 @@ impl WorkerVm<'_, '_> {
         }
         let b = self.pop();
         let a = self.pop();
-        let test = self.comparisons.last_mut().unwrap();
+        let test = self
+            .comparisons
+            .last_mut()
+            .ok_or("missing comparison frame")?;
         let ka = a.kind(&self.shared.heap);
         let kb = b.kind(&self.shared.heap);
         let equal = match (ka, kb) {
@@ -225,7 +228,10 @@ impl WorkerVm<'_, '_> {
     fn compare_sets(&mut self, i: ArenaId, j: ArenaId, derivations: bool) -> Result<()> {
         let si = self.set_attrs(i);
         let sj = self.set_attrs(j);
-        let test = self.comparisons.last_mut().unwrap();
+        let test = self
+            .comparisons
+            .last_mut()
+            .ok_or("missing comparison frame")?;
         if let (true, Some(&x), Some(&y)) = (derivations, si.get("outPath"), sj.get("outPath")) {
             test.enter(true, i, j)?;
             test.pending.push(Pair::Visit(x, y));
@@ -247,7 +253,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn finish_comparison(&mut self, equal: bool) -> Result<()> {
-        let test = self.comparisons.last_mut().unwrap();
+        let test = self
+            .comparisons
+            .last_mut()
+            .ok_or("missing comparison frame")?;
         if equal {
             while let Some(step) = test.pending.pop() {
                 match step {
@@ -280,7 +289,10 @@ impl WorkerVm<'_, '_> {
             (List(a), List(b)) => {
                 let la = self.shared.heap.lists.get(a);
                 let lb = self.shared.heap.lists.get(b);
-                let cmp = self.order_comparisons.last_mut().unwrap();
+                let cmp = self
+                    .order_comparisons
+                    .last_mut()
+                    .ok_or("missing comparison frame")?;
                 cmp.pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
                 for (&x, &y) in la.iter().zip(lb.iter()).rev() {
                     cmp.pending.push(OrderStep::Pair(x, y));
@@ -296,7 +308,10 @@ impl WorkerVm<'_, '_> {
                 .ok_or("unordered numbers")?,
         };
         if ord != Ordering::Equal {
-            let cmp = self.order_comparisons.pop().unwrap();
+            let cmp = self
+                .order_comparisons
+                .pop()
+                .ok_or("missing comparison frame")?;
             self.stack.push(Value::Bool(apply_ordering(cmp.op, ord)));
             return Ok(());
         }
@@ -305,17 +320,28 @@ impl WorkerVm<'_, '_> {
 
     fn advance_order_compare(&mut self) -> Result<()> {
         loop {
-            let next = self.order_comparisons.last_mut().unwrap().pending.pop();
+            let next = self
+                .order_comparisons
+                .last_mut()
+                .ok_or("missing comparison frame")?
+                .pending
+                .pop();
             match next {
                 None => {
-                    let cmp = self.order_comparisons.pop().unwrap();
+                    let cmp = self
+                        .order_comparisons
+                        .pop()
+                        .ok_or("missing comparison frame")?;
                     self.stack
                         .push(Value::Bool(apply_ordering(cmp.op, Ordering::Equal)));
                     return Ok(());
                 }
                 Some(OrderStep::LenCmp(Ordering::Equal)) => continue,
                 Some(OrderStep::LenCmp(ord)) => {
-                    let cmp = self.order_comparisons.pop().unwrap();
+                    let cmp = self
+                        .order_comparisons
+                        .pop()
+                        .ok_or("missing comparison frame")?;
                     self.stack.push(Value::Bool(apply_ordering(cmp.op, ord)));
                     return Ok(());
                 }

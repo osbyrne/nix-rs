@@ -109,14 +109,22 @@ pub fn root(
     )
 }
 
+pub struct DisplayOptions {
+    pub pretty: bool,
+    pub all: bool,
+    pub legacy: bool,
+}
+
 pub fn run(
     op: Op,
     opts: crate::flags::EvalFlags,
     output: Output,
     arg: &str,
-    pretty: bool,
-    all: bool,
-    legacy: bool,
+    DisplayOptions {
+        pretty,
+        all,
+        legacy,
+    }: DisplayOptions,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let mut config = opts.config(output);
@@ -126,7 +134,7 @@ pub fn run(
     let (reference, fragment) = arg.split_once('#').unwrap_or((arg, ""));
     let (root, read_lock, label) =
         root(if reference.is_empty() { "." } else { reference }, offline)?;
-    let mut req = json!({"all":all,"legacy":legacy,"check":op==Op::Check,"noUpdate":opts.no_update_lock,"system":system,"readLock":read_lock});
+    let mut req = json!({"maxDepth":crate::limits::HYDRA_DEPTH,"all":all,"legacy":legacy,"check":op==Op::Check,"noUpdate":opts.no_update_lock,"system":system,"readLock":read_lock});
     let json_output = config.output == Output::Json;
     let projection = if op == Op::Eval {
         req["paths"] = Kind::Build.candidates(fragment, system)?;
@@ -225,7 +233,10 @@ fn inventory(mut tree: Value) -> Value {
     if !super::metadata::uses_inventory() {
         return classic(&json!({"children":tree}));
     }
-    for (name, node) in tree.as_object_mut().unwrap() {
+    let Some(object) = tree.as_object_mut() else {
+        return tree;
+    };
+    for (name, node) in object {
         if node["unknown"] == true {
             continue;
         }

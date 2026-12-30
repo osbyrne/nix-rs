@@ -135,6 +135,9 @@ fn write_entry_header<W: Write + ?Sized>(out: &mut W, name: &[u8]) -> io::Result
 }
 
 fn write_symlink_node<W: Write + ?Sized>(out: &mut W, target: &[u8]) -> io::Result<()> {
+    if target.len() as u64 > crate::limits::NAR_FIELD_BYTES {
+        return Err(invalid("NAR symlink target too long"));
+    }
     let len = target.len() as u64;
     let pad = padding(len);
     if target.len() <= SMALL_STACK_MAX {
@@ -210,13 +213,9 @@ fn is_nofollow_symlink_errno(err: Errno) -> bool {
     err == Errno::LOOP
 }
 
-fn open_node_at<P: rustix::path::Arg>(
-    dirfd: BorrowedFd<'_>,
-    name: P,
-    link_buf: &mut Vec<u8>,
-) -> io::Result<OpenedNode>
+fn open_node_at<P>(dirfd: BorrowedFd<'_>, name: P, link_buf: &mut Vec<u8>) -> io::Result<OpenedNode>
 where
-    P: Copy,
+    P: Copy + rustix::path::Arg,
 {
     match openat(dirfd, name, OPEN_FLAGS, Mode::empty()) {
         Ok(fd) => {
@@ -284,6 +283,7 @@ fn copy_regular_file<W: Write + ?Sized>(
     out: &mut W,
 ) -> io::Result<()> {
     write_regular_header(out, executable, size)?;
+    let mut bytes_written = 0u64;
     let mut remaining = size;
     let mut padded = false;
     while remaining > 0 {
@@ -321,7 +321,9 @@ fn copy_regular_file<W: Write + ?Sized>(
         } else {
             out.write_all(&io_buf[..n])?;
         }
+        bytes_written += n as u64;
     }
+    assert_eq!(bytes_written, size);
     if size == 0 {
         let mut probe = [0u8; 1];
         if read_fd_retry(fd, &mut probe)? != 0 {
@@ -337,6 +339,34 @@ fn copy_regular_file<W: Write + ?Sized>(
             out.write_all(&ZEROES[..pad])?;
         }
     }
+    Ok(())
+}
+
+fn append_name(
+    raw: &[u8],
+    name_bytes: &mut Vec<u8>,
+    name_spans: &mut Vec<(usize, usize)>,
+) -> io::Result<()> {
+    if !valid_name(raw) {
+        return Err(invalid("invalid or duplicate NAR entry name"));
+    }
+    if name_spans.len() >= crate::limits::NAR_PENDING_NAMES
+        || name_bytes.len().saturating_add(raw.len()) >= crate::limits::NAR_NAME_BYTES
+        || raw.len() as u64 > crate::limits::NAR_FIELD_BYTES
+    {
+        return Err(invalid("NAR directory metadata limit exceeded"));
+    }
+    let start = name_bytes.len();
+    name_bytes.extend_from_slice(raw);
+    name_bytes.push(0);
+    name_spans.push((start, start + raw.len()));
+    Ok(())
+}
+
+fn count_node(remaining: &mut usize) -> io::Result<()> {
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| invalid("NAR node limit exceeded"))?;
     Ok(())
 }
 
@@ -363,17 +393,14 @@ fn read_dir_entries(
                 if raw == b"." || raw == b".." {
                     continue;
                 }
-                if !valid_name(raw) {
-                    return Err(invalid("invalid or duplicate NAR entry name"));
-                }
-                let start = name_bytes.len();
-                name_bytes.extend_from_slice(raw);
-                name_bytes.push(0);
-                name_spans.push((start, start + raw.len()));
+                append_name(raw, name_bytes, name_spans)?;
             }
             break 'read;
         }
         let new_len = dirent_buf.len().saturating_mul(2);
+        if new_len > crate::limits::DIRENT_BYTES {
+            return Err(invalid("oversized directory record"));
+        }
         dirent_buf.resize(new_len, MaybeUninit::uninit());
     }
     Ok(())
@@ -392,13 +419,7 @@ fn read_dir_entries(
         if raw == b"." || raw == b".." {
             continue;
         }
-        if !valid_name(raw) {
-            return Err(invalid("invalid or duplicate NAR entry name"));
-        }
-        let start = name_bytes.len();
-        name_bytes.extend_from_slice(raw);
-        name_bytes.push(0);
-        name_spans.push((start, start + raw.len()));
+        append_name(raw, name_bytes, name_spans)?;
     }
     Ok(())
 }
@@ -420,6 +441,7 @@ fn sort_and_dedup_check(
         if name_bytes[pair[0].0..pair[0].1] == name_bytes[pair[1].0..pair[1].1] {
             return Err(invalid("invalid or duplicate NAR entry name"));
         }
+        assert!(name_bytes[pair[0].0..pair[0].1] < name_bytes[pair[1].0..pair[1].1]);
     }
     Ok(())
 }
@@ -465,9 +487,14 @@ fn encode_node<W: Write + ?Sized>(
 
     out.write_all(&FRAME_MAGIC)?;
 
+    let mut remaining = crate::limits::NAR_ITEMS;
     loop {
+        count_node(&mut remaining)?;
         let mut complete = match current {
             OpenedNode::Dir(dir_fd) => {
+                if parents.len() >= crate::limits::NAR_DEPTH {
+                    return Err(invalid("NAR nesting limit exceeded"));
+                }
                 out.write_all(&FRAME_OPEN_DIR)?;
                 let bytes_mark = name_bytes.len();
                 let names_start = name_spans.len();
@@ -513,7 +540,9 @@ fn encode_node<W: Write + ?Sized>(
                 }
                 out.write_all(&FRAME_CLOSE_ENTRY)?;
             }
-            let frame = parents.last_mut().unwrap();
+            let frame = parents
+                .last_mut()
+                .ok_or_else(|| invalid("missing parent directory"))?;
             if frame.next_idx < frame.names_end {
                 let (start, end) = name_spans[frame.next_idx];
                 frame.next_idx += 1;
@@ -524,7 +553,9 @@ fn encode_node<W: Write + ?Sized>(
                 current = open_node_at(frame.fd.as_fd(), child_cstr, &mut link_buf)?;
                 break;
             }
-            let finished = parents.pop().unwrap();
+            let finished = parents
+                .pop()
+                .ok_or_else(|| invalid("missing parent directory"))?;
             name_spans.truncate(finished.names_start);
             name_bytes.truncate(finished.bytes_mark);
             complete = true;
@@ -550,22 +581,21 @@ pub fn encode_with<W: Write + ?Sized>(
     let mut current = open_node_at(CWD, current_path.as_os_str(), &mut link_buf)?;
     out.write_all(&FRAME_MAGIC)?;
 
+    let mut remaining = crate::limits::NAR_ITEMS;
     loop {
+        count_node(&mut remaining)?;
         let mut complete = match current {
             OpenedNode::Dir(dir_fd) => {
+                if parents.len() >= crate::limits::NAR_DEPTH {
+                    return Err(invalid("NAR nesting limit exceeded"));
+                }
                 out.write_all(&FRAME_OPEN_DIR)?;
                 let names = read_dir(&current_path)?;
                 let bytes_mark = name_bytes.len();
                 let names_start = name_spans.len();
                 for name in names {
                     let raw = name.as_bytes();
-                    if !valid_name(raw) {
-                        return Err(invalid("invalid or duplicate NAR entry name"));
-                    }
-                    let start = name_bytes.len();
-                    name_bytes.extend_from_slice(raw);
-                    name_bytes.push(0);
-                    name_spans.push((start, start + raw.len()));
+                    append_name(raw, &mut name_bytes, &mut name_spans)?;
                 }
                 let names_end = name_spans.len();
                 sort_and_dedup_check(&name_bytes, &mut name_spans[names_start..names_end])?;
@@ -601,7 +631,9 @@ pub fn encode_with<W: Write + ?Sized>(
                 current_path.pop();
                 out.write_all(&FRAME_CLOSE_ENTRY)?;
             }
-            let frame = parents.last_mut().unwrap();
+            let frame = parents
+                .last_mut()
+                .ok_or_else(|| invalid("missing parent directory"))?;
             if frame.next_idx < frame.names_end {
                 let (start, end) = name_spans[frame.next_idx];
                 frame.next_idx += 1;
@@ -613,7 +645,9 @@ pub fn encode_with<W: Write + ?Sized>(
                 current = open_node_at(frame.fd.as_fd(), child_cstr, &mut link_buf)?;
                 break;
             }
-            let finished = parents.pop().unwrap();
+            let finished = parents
+                .pop()
+                .ok_or_else(|| invalid("missing parent directory"))?;
             name_spans.truncate(finished.names_start);
             name_bytes.truncate(finished.bytes_mark);
             complete = true;
@@ -682,7 +716,7 @@ fn read_string_into<R: Read + ?Sized>(
     if len > limit {
         return Err(invalid("oversized NAR field"));
     }
-    let len_usize = len as usize;
+    let len_usize = usize::try_from(len).map_err(|_| invalid("oversized NAR field"))?;
     let pad = padding(len);
     let total = len_usize + pad;
     buf.resize(total, 0);
@@ -699,7 +733,7 @@ fn token<'a, R: Read + ?Sized>(input: &mut R, buf: &'a mut [u8; 16]) -> io::Resu
     if len > 13 {
         return Err(invalid("oversized NAR token"));
     }
-    let len_usize = len as usize;
+    let len_usize = usize::try_from(len).map_err(|_| invalid("oversized NAR field"))?;
     let pad = padding(len);
     let total = len_usize + pad;
     input.read_exact(&mut buf[..total])?;
@@ -726,7 +760,9 @@ pub fn decode_one<R: Read + ?Sized>(
     let mut scratch: Vec<u8> = Vec::with_capacity(256);
     let mut drain_buf = [0u8; 4096];
 
+    let mut remaining = crate::limits::NAR_ITEMS;
     loop {
+        count_node(&mut remaining)?;
         expect_frame(input, &FRAME_OPEN_TYPE)?;
         let mut tok_buf = [0u8; 16];
         let kind = token(input, &mut tok_buf)?;
@@ -749,7 +785,9 @@ pub fn decode_one<R: Read + ?Sized>(
                     contents: &mut contents,
                 })?;
                 while contents.limit() > 0 {
-                    let to_read = (contents.limit() as usize).min(drain_buf.len());
+                    let to_read = usize::try_from(contents.limit())
+                        .unwrap_or(usize::MAX)
+                        .min(drain_buf.len());
                     match contents.read(&mut drain_buf[..to_read]) {
                         Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                         Ok(_) => {}
@@ -763,7 +801,7 @@ pub fn decode_one<R: Read + ?Sized>(
             }
             b"symlink" => {
                 expect_frame(input, &FRAME_TARGET)?;
-                read_string_into(input, 4096, &mut scratch)?;
+                read_string_into(input, crate::limits::NAR_FIELD_BYTES, &mut scratch)?;
                 if scratch.contains(&0) {
                     return Err(invalid("NUL in NAR symlink target"));
                 }
@@ -772,7 +810,7 @@ pub fn decode_one<R: Read + ?Sized>(
                 false
             }
             b"directory" => {
-                if prev_offsets.len() == 1024 {
+                if prev_offsets.len() >= crate::limits::NAR_DEPTH {
                     return Err(invalid("NAR nesting limit exceeded"));
                 }
                 visit(Event::Directory)?;
@@ -792,11 +830,12 @@ pub fn decode_one<R: Read + ?Sized>(
             match token(input, &mut next_buf)? {
                 b"entry" => {
                     expect_frame(input, &FRAME_ENTRY_OPEN_NAME)?;
-                    read_string_into(input, 4096, &mut scratch)?;
+                    read_string_into(input, crate::limits::NAR_FIELD_BYTES, &mut scratch)?;
                     let previous = &prev_bytes[level_start..];
                     if !valid_name(&scratch) || scratch.as_slice() <= previous {
                         return Err(invalid("invalid or out-of-order NAR entry name"));
                     }
+                    assert!(previous < scratch.as_slice());
                     expect_frame(input, &FRAME_ENTRY_NODE)?;
                     visit(Event::Entry(OsStr::from_bytes(&scratch)))?;
                     prev_bytes.truncate(level_start);
@@ -805,8 +844,8 @@ pub fn decode_one<R: Read + ?Sized>(
                 }
                 b")" => {
                     visit(Event::EndDirectory)?;
-                    let popped_start = prev_offsets.pop().unwrap();
-                    prev_bytes.truncate(popped_start);
+                    assert_eq!(prev_offsets.pop(), Some(level_start));
+                    prev_bytes.truncate(level_start);
                     if !prev_offsets.is_empty() {
                         expect_frame(input, &FRAME_CLOSE)?;
                     }
@@ -853,6 +892,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn directory_depth_boundary_for_both_decoders() -> io::Result<()> {
+        for depth in [crate::limits::NAR_DEPTH, crate::limits::NAR_DEPTH + 1] {
+            let mut nar = FRAME_MAGIC.to_vec();
+            nar.extend(FRAME_OPEN_DIR);
+            for _ in 1..depth {
+                write_entry_header(&mut nar, b"x")?;
+                nar.extend(FRAME_OPEN_DIR);
+            }
+            nar.extend(FRAME_CLOSE);
+            for _ in 1..depth {
+                nar.extend(FRAME_CLOSE_ENTRY);
+            }
+            for result in [
+                decode(&mut &nar[..], |_| Ok(())),
+                decode_one(&mut &nar[..], |_| Ok(())),
+            ] {
+                if depth == crate::limits::NAR_DEPTH {
+                    result?;
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

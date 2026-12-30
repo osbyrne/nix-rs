@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_core::StorePath;
 use nix_rs_store::{
     compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, LocalStoreReader,

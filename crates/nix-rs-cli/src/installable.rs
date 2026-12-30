@@ -77,7 +77,7 @@ fn evaluate(
     let select = include_str!("select.nix");
     let apply = opts.apply.as_deref().unwrap_or("x: x");
     let projection = format!("({project}) \"{}\" (({apply}) selected)", kind.name());
-    let output = if opts.from_expression() {
+    let output = if opts.uses_expression() {
         let base_expr = if let Some(file_path) = &opts.file {
             let mut target = file_path.clone();
             if target.is_dir() {
@@ -90,7 +90,7 @@ fn evaluate(
             config.is_file = true;
             format!("import {}", nix_string_literal(&canon.to_string_lossy()))
         } else {
-            format!("({})", opts.expr.as_deref().unwrap())
+            format!("({})", opts.expr.as_deref().ok_or("missing expression")?)
         };
 
         let mut arg_bindings = String::new();
@@ -182,7 +182,7 @@ pub fn runnable(
     artifacts: &mut EvalArtifacts,
 ) -> Result<Value, String> {
     let raw = opts.targets.first().map(String::as_str).unwrap_or_default();
-    let (reference, fragment) = if opts.eval.from_expression() {
+    let (reference, fragment) = if opts.eval.uses_expression() {
         ("", split_output_selector(raw).0)
     } else {
         source(raw)
@@ -217,7 +217,7 @@ impl Batch {
         let mut groups: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
         let mut slots: Vec<Option<Slot>> = (0..raw.len()).map(|_| None).collect();
         for (i, s) in raw.iter().enumerate() {
-            let (reference, fragment) = if opts.eval.from_expression() {
+            let (reference, fragment) = if opts.eval.uses_expression() {
                 ("", split_output_selector(s).0)
             } else if looks_like_drv_installable(s) {
                 let (target, order) = parse_drv_target(s, store)?;

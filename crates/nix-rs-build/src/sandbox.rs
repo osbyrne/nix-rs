@@ -33,34 +33,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Execution isolation mode for derivation builders.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum SandboxMode {
     /// Full Linux namespace isolation (`CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID |
     /// CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC`) with `pivot_root` and read-only
     /// bind-mounted store inputs.
+    #[cfg_attr(target_os = "linux", default)]
     LinuxNamespaces,
     /// macOS Seatbelt policy enforced by /usr/bin/sandbox-exec.
+    #[cfg_attr(target_os = "macos", default)]
     DarwinSeatbelt,
     /// Unsandboxed execution inside a clean private temporary build directory with
     /// scrubbed environment variables (explicit `--no-sandbox`).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), default)]
     Disabled,
-}
-
-impl Default for SandboxMode {
-    fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::LinuxNamespaces
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Self::DarwinSeatbelt
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            Self::Disabled
-        }
-    }
 }
 
 /// An explicit host-to-sandbox path mapping (e.g. `/bin/sh=/nix/store/...-busybox`).
@@ -129,6 +115,7 @@ pub struct SandboxRequest<'a> {
 
 /// RAII guard for temporary sandbox directories. Always cleans up on drop
 /// (even on panic, timeout, or error) unless explicitly disarmed via `keep()`.
+#[must_use]
 pub struct SandboxTempDir {
     root: PathBuf,
     keep: bool,
@@ -162,6 +149,20 @@ impl SandboxTempDir {
         &self.root
     }
 
+    pub(crate) fn close(mut self) -> io::Result<()> {
+        match remove_dir_all_force(&self.root) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        self.keep = true;
+        match fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other("staging directory survived cleanup")),
+        }
+    }
+
     pub fn keep(&mut self) {
         self.keep = true;
     }
@@ -177,6 +178,7 @@ impl Drop for SandboxTempDir {
 
 /// Successful builder execution outcome holding the temporary directory guard
 /// alive until the caller finishes verifying and publishing outputs.
+#[must_use]
 pub struct SandboxOutcome {
     pub sandbox_store_dir: PathBuf,
     pub log: String,
@@ -259,7 +261,7 @@ fn rewrite_json(value: &mut serde_json::Value, replacements: &[(String, String)]
     match value {
         Value::String(s) => {
             *s = String::from_utf8(rewrite(s.as_bytes(), replacements))
-                .expect("UTF-8 path substitution");
+                .unwrap_or_else(|_| unreachable!("UTF-8 path substitution"));
         }
         Value::Array(values) => values
             .iter_mut()
@@ -406,7 +408,9 @@ pub(crate) fn resolve_extra_sandbox_mounts(
     let has_bin_sh = mappings.iter().any(|m| m.target == Path::new("/bin/sh"));
 
     if config.auto_discover_sh && !has_bin_sh {
-        if let Some(sh_source) = discover_sandbox_sh() {
+        if let Some(sh_source) =
+            discover_sandbox_sh().map_err(|e| BuildError::io("locating sandbox shell", e))?
+        {
             mappings.push(SandboxPathMapping {
                 target: PathBuf::from("/bin/sh"),
                 source: sh_source,
@@ -450,15 +454,17 @@ fn extract_store_path_prefix(
 /// 2. Fall back to canonicalizing host `/bin/sh` (e.g. `/nix/store/...-bash/bin/bash`,
 ///    whose closure will be bind-mounted read-only into the sandbox).
 #[cfg(target_os = "linux")]
-fn discover_sandbox_sh() -> Option<PathBuf> {
+fn discover_sandbox_sh() -> io::Result<Option<PathBuf>> {
     // 1. Check explicit sandbox-paths in Nix configuration.
     let mut configs = Vec::new();
     if let Ok(nix_cfg) = env::var("NIX_CONFIG") {
         configs.push(nix_cfg);
     }
     for path in ["/etc/nix/nix.conf", "/etc/nix/nix.custom.conf"] {
-        if let Ok(content) = fs::read_to_string(path) {
-            configs.push(content);
+        match fs::read_to_string(path) {
+            Ok(content) => configs.push(content),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
     }
     for content in configs {
@@ -477,7 +483,7 @@ fn discover_sandbox_sh() -> Option<PathBuf> {
                     if let Some(src) = entry.strip_prefix("/bin/sh=") {
                         let p = PathBuf::from(src);
                         if p.is_file() {
-                            return Some(p);
+                            return Ok(Some(p));
                         }
                     }
                 }
@@ -487,15 +493,11 @@ fn discover_sandbox_sh() -> Option<PathBuf> {
 
     // 2. Fall back to host `/bin/sh` resolved to its real binary path.
     let host_sh = Path::new("/bin/sh");
-    if let Ok(canon) = fs::canonicalize(host_sh) {
-        if canon.is_file() {
-            return Some(canon);
-        }
+    match fs::canonicalize(host_sh) {
+        Ok(canon) => Ok(fs::metadata(&canon)?.is_file().then_some(canon)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    if host_sh.is_file() {
-        return Some(host_sh.to_path_buf());
-    }
-    None
 }
 
 /// Run builders that use host paths. The selected launcher must succeed
@@ -554,7 +556,10 @@ fn run_staged(
         })?;
         (
             reader,
-            Pid::from_raw(child.id() as i32).expect("positive child PID"),
+            i32::try_from(child.id())
+                .ok()
+                .and_then(Pid::from_raw)
+                .unwrap_or_else(|| unreachable!("invalid child process ID")),
         )
     };
     let (status, log) =

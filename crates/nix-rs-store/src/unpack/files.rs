@@ -25,7 +25,7 @@ impl FileJob {
         contents: &mut dyn Read,
         pool: &BufPool,
     ) -> io::Result<()> {
-        let first_len = size.min(BLOCK as u64) as usize;
+        let first_len = usize::try_from(size).unwrap_or(usize::MAX).min(BLOCK);
         let mut first = if first_len == 0 {
             Vec::new()
         } else {
@@ -42,7 +42,7 @@ impl FileJob {
         first[..first.len().min(256)].hash(&mut route);
         let writer = &writers[route.finish() as usize % writers.len()];
         let (tx, rest) = if remaining > 0 {
-            let (tx, rx) = sync_channel(2);
+            let (tx, rx) = sync_channel(crate::limits::FILE_BLOCK_QUEUE);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -56,7 +56,7 @@ impl FileJob {
         writer.send(job).map_err(|_| io::ErrorKind::BrokenPipe)?;
         if let Some(tx) = tx {
             while remaining > 0 {
-                let take_len = remaining.min(BLOCK as u64) as usize;
+                let take_len = usize::try_from(remaining).unwrap_or(usize::MAX).min(BLOCK);
                 let mut chunk = pool.take(take_len);
                 contents.read_exact(&mut chunk)?;
                 remaining -= chunk.len() as u64;
@@ -107,7 +107,15 @@ pub(super) fn write_files(
     scratch: &Path,
     pool: &BufPool,
 ) -> io::Result<()> {
-    let mut seen = LruCache::<([u8; 32], bool), PathBuf>::new(NonZeroUsize::new(4096).unwrap());
+    let mut seen = LruCache::<
+        ([u8; 32], bool),
+        PathBuf,
+        std::hash::BuildHasherDefault<rustc_hash::FxHasher>,
+    >::with_hasher(
+        NonZeroUsize::new(crate::limits::DEDUP_ENTRIES)
+            .ok_or_else(|| io::Error::other("invalid dedup capacity"))?,
+        Default::default(),
+    );
     let mut reflink_supported = true;
 
     for FileJob {
@@ -149,7 +157,7 @@ pub(super) fn write_files(
             hash.finish()
         } else {
             let h = digest::digest(&SHA256, &first);
-            let key = (h.as_ref().try_into().unwrap(), executable);
+            let key = (h.as_ref().try_into().map_err(io::Error::other)?, executable);
             let Some(source) = seen.get(&key) else {
                 write_file(&path, executable, &first)?;
                 pool.recycle(first);
@@ -166,7 +174,10 @@ pub(super) fn write_files(
             continue;
         };
 
-        let key = (hash.as_ref().try_into().unwrap(), executable);
+        let key = (
+            hash.as_ref().try_into().map_err(io::Error::other)?,
+            executable,
+        );
         let Some(source) = seen.get(&key) else {
             seen.put(key, path);
             continue;
@@ -199,7 +210,7 @@ mod tests {
         let scratch = dir.path().join("busy");
         fs::write(&scratch, "occupied")?;
         let pool = BufPool::new();
-        let (tx, rx) = sync_channel(2);
+        let (tx, rx) = sync_channel(crate::limits::FILE_BLOCK_QUEUE);
         let bytes = vec![42; BLOCK + 1];
         for name in ["first", "second"] {
             FileJob::queue(

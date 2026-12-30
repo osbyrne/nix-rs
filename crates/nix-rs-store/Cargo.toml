@@ -7,6 +7,7 @@ repository.workspace = true
 description = "High-throughput Nix store DB, pipelined substituter, and chunked CAS"
 
 [dependencies]
+rustc-hash.workspace = true
 base64 = "0.22"
 blake3 = "1.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -30,3 +31,6 @@ tokio = { version = "1", features = ["io-util", "net", "test-util"] }
 
 [target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

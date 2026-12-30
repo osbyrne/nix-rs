@@ -22,6 +22,14 @@ pub enum JsonFormat {
 }
 
 impl JsonFormat {
+    fn version(self) -> u32 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+            Self::V3 => 3,
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "1" => Ok(Self::V1),
@@ -269,7 +277,7 @@ fn write_json(
         JsonFormat::V2 | JsonFormat::V3 => json!({
             "info": Value::Object(entries),
             "storeDir": store_dir,
-            "version": opts.json_format as u32,
+            "version": opts.json_format.version(),
         }),
     };
 
@@ -355,7 +363,7 @@ fn info_to_json(
     map.insert("signatures".into(), Value::Array(sigs));
     map.insert("storeDir".into(), Value::String(store_dir.to_owned()));
     map.insert("ultimate".into(), Value::Bool(info.ultimate));
-    map.insert("version".into(), json!(format as u32));
+    map.insert("version".into(), json!(format.version()));
 
     Ok(Value::Object(map))
 }

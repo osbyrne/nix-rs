@@ -27,6 +27,7 @@ fn query(who: libc::c_int) -> Option<ResourceUsage> {
         }
         usage.assume_init()
     };
+    #[allow(clippy::unnecessary_cast)] // timeval widths differ on Darwin and 32-bit Linux.
     let micros = |t: libc::timeval| (t.tv_sec as i64) * 1_000_000 + t.tv_usec as i64;
     let cpu_us = micros(usage.ru_utime) + micros(usage.ru_stime);
     let peak_rss_kib = usage.ru_maxrss as i64;

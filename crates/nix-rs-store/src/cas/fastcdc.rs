@@ -15,7 +15,7 @@ pub const DEFAULT_AVG_CHUNK_SIZE: usize = 64 * 1024;
 pub const DEFAULT_MAX_CHUNK_SIZE: usize = 256 * 1024;
 
 /// Maximum supported chunk size (16 MiB) to bound streaming buffer memory.
-pub const ABSOLUTE_MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+pub const ABSOLUTE_MAX_CHUNK_SIZE: usize = crate::limits::CAS_CHUNK_BYTES;
 /// Minimum supported chunk size (64 bytes).
 pub const ABSOLUTE_MIN_CHUNK_SIZE: usize = 64;
 
@@ -68,7 +68,7 @@ impl Default for ChunkingConfig {
             DEFAULT_AVG_CHUNK_SIZE,
             DEFAULT_MAX_CHUNK_SIZE,
         )
-        .expect("default FastCDC config is valid")
+        .unwrap_or_else(|_| unreachable!("default FastCDC config is valid"))
     }
 }
 
@@ -347,7 +347,7 @@ const fn generate_gear_table() -> [u64; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet;
 
     fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
@@ -452,7 +452,7 @@ mod tests {
         modified.extend_from_slice(&[0xAA; 113]);
         modified.extend_from_slice(&base[500..]);
 
-        let base_chunks: HashSet<Vec<u8>> = config.chunks(&base).map(|c| c.to_vec()).collect();
+        let base_chunks: FxHashSet<Vec<u8>> = config.chunks(&base).map(|c| c.to_vec()).collect();
         let mod_chunks: Vec<Vec<u8>> = config.chunks(&modified).map(|c| c.to_vec()).collect();
         let reused_bytes: usize = mod_chunks
             .iter()

@@ -35,7 +35,7 @@ impl Md5 {
             }
         }
         while data.len() >= 64 {
-            let block: [u8; 64] = data[..64].try_into().unwrap();
+            let block: [u8; 64] = data.as_chunks::<64>().0[0];
             self.compress(&block);
             data = &data[64..];
         }
@@ -90,8 +90,8 @@ impl Md5 {
         ];
 
         let mut m = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*chunk);
         }
 
         let [mut a, mut b, mut c, mut d] = self.state;
@@ -165,7 +165,7 @@ impl Sha1 {
             }
         }
         while data.len() >= 64 {
-            let block: [u8; 64] = data[..64].try_into().unwrap();
+            let block: [u8; 64] = data.as_chunks::<64>().0[0];
             self.compress(&block);
             data = &data[64..];
         }
@@ -201,8 +201,8 @@ impl Sha1 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 80];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

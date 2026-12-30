@@ -2,8 +2,9 @@
 //! `<searchPath>` / `builtins.findFile` lookup.
 
 use super::context::clean_path;
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
-use std::{collections::HashMap, fs, sync::OnceLock};
+use std::{fs, sync::OnceLock};
 
 /// Virtual path for Nix's built-in `<nix/fetchurl.nix>` corepkg.
 pub(super) const COREPKGS_FETCHURL_PATH: &str = "/__corepkgs__/fetchurl.nix";
@@ -197,8 +198,8 @@ fn is_uri_scheme(s: &str) -> bool {
 
 /// Resolve a `flake:<id>` entry via user/system flake registries (`registry.json`)
 /// when it points to a local store or filesystem path.
-fn load_registry() -> HashMap<String, PathBuf> {
-    let mut paths = HashMap::new();
+fn load_registry() -> FxHashMap<String, PathBuf> {
+    let mut paths = FxHashMap::default();
     let mut candidates = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         candidates.push(PathBuf::from(xdg).join("nix/registry.json"));
@@ -209,15 +210,31 @@ fn load_registry() -> HashMap<String, PathBuf> {
     candidates.push(PathBuf::from("/etc/nix/flake-registry.json"));
 
     for reg_path in candidates {
-        let Ok(content) = fs::read_to_string(&reg_path) else {
-            continue;
+        let content = match fs::read_to_string(&reg_path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("warning: reading registry '{}': {e}", reg_path.display());
+                continue;
+            }
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-            continue;
+        let json = match serde_json::from_str::<serde_json::Value>(&content) {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln!("warning: parsing registry '{}': {e}", reg_path.display());
+                continue;
+            }
         };
         let Some(flakes) = json.get("flakes").and_then(|v| v.as_array()) else {
             continue;
         };
+        if paths.len() + flakes.len() > crate::limits::MAX_WORK {
+            eprintln!(
+                "warning: too many entries in registry '{}'",
+                reg_path.display()
+            );
+            continue;
+        }
         for entry in flakes {
             let from_id = entry
                 .get("from")
@@ -240,7 +257,7 @@ fn load_registry() -> HashMap<String, PathBuf> {
 
 /// Resolve one search-path entry's base path string to a local directory/file path.
 pub(super) fn resolve_entry_base(
-    registry: &OnceLock<HashMap<String, PathBuf>>,
+    registry: &OnceLock<FxHashMap<String, PathBuf>>,
     raw_path: &str,
     base_dir: &Path,
 ) -> Option<PathBuf> {
@@ -280,7 +297,7 @@ pub(super) fn resolve_entry_base(
 
 /// Find `lookup` in `entries`, matching Nix's `<searchPath>` and `builtins.findFile`.
 pub(super) fn find_file(
-    registry: &OnceLock<HashMap<String, PathBuf>>,
+    registry: &OnceLock<FxHashMap<String, PathBuf>>,
     entries: &[SearchPathEntry],
     base_dir: &Path,
     lookup: &str,

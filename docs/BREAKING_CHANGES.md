@@ -8,6 +8,28 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Hardened `nix-rs-fetcher` cache, `LazyTree` confinement, and arena `LockFile`
+
+Previously in `nix-rs-fetcher`:
+- `STATUS` was `"passthrough"`.
+- Flake cache hits re-hashed the entire cached tree, and cache misses left `source.root` / `source.boundary` uncanonicalized when the cache path traversed a symlink.
+- `LockFile::nodes() -> &Object` and `LockFile::inputs(&str) -> Option<&BTreeMap<String, String>>` exposed the original DOM and string-keyed resolved graph.
+- `parse_url` accepted unvalidated query values, unvalidated GitHub owner/repo/ref values, and uppercase revisions without normalization; `fetch` only recognized `"hg"` instead of `"mercurial"` in lock fetcher types; empty `XDG_CACHE_HOME` produced a relative/empty cache path; GitHub tarball `lastModified` followed symlinks (failing on dangling links and leaking host file mtimes); `tar` could apply archive permissions; `git ls-files --stage` kept merge-conflict stages and accepted replaced gitlink files/symlinks; `Pending::publish` failed on filesystems without hard-link support.
+- The fetcher pulled in `base64` directly, and `LazyTree` identity resolution used per-prefix `lstat` walks without singleflight ingestion.
+
+New behavior:
+- `STATUS` is `"native"`. Flake cache entries are published atomically with a `verified` sidecar (digest plus tree metadata manifest); trusted cached opens validate metadata via `lstat` and perform no full-tree re-hashing, while new fetches remain fully hash-verified before publish. Hash-only sidecars remain accepted for compatibility. Cache misses canonicalize `root` and `boundary`.
+- `LazyTree` pins its root descriptor, confines traversal with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux/Android (or component-wise `O_NOFOLLOW` fallback), serializes per-path cache fills with singleflight, and publishes archives with a hard-link-or-copy+rename fallback.
+- `LockFile` is arena-indexed by `NodeId(u32)`. `nodes()` and `inputs(&str)` are removed; use `root_id()`, `node_ids()`, `node_id(name)`, `node_name(id)`, `node(name)`, `node_value(id)`, `raw_input(node, input)`, `inputs(id) -> &BTreeMap<String, NodeId>`, `input_names(id)`, `resolve_id(&[...])`, and `resolve(&[...])`. Lock validation recognizes `"mercurial"` (not `"hg"`) for built-in fetcher types.
+- `parse_url` strictly percent-decodes query keys/values, validates `rev`/`ref`/`narHash`, validates GitHub owner/repo, and normalizes uppercase hex revisions to lowercase. Git checkout/fetch also normalize uppercase revisions. `fetch` rejects invalid references before invoking Git.
+- Empty `XDG_CACHE_HOME` falls back to `$HOME/.cache`; GitHub tarballs use symlink-safe timestamp extraction and `--no-same-permissions`; Git index parsing rejects malformed headers and skips unmerged stages; replaced gitlink files/symlinks are excluded; `nix-rs-fetcher` no longer depends on `base64`. The additive `nix_rs_core::nar::encode_at` encodes one descriptor-relative node.
+
+Migration notes:
+- Replace `lock.nodes()` / `lock.inputs(node_name)` / `lock.resolve(...)` uses with the `NodeId` accessors above (`inputs` now takes `NodeId`; `resolve` still accepts `&[&str]`).
+- Update `flake.lock` fetcher entries from `"type": "hg"` to `"type": "mercurial"`.
+- Encode flake URL query values (for example encoded slashes in `dir` or `ref`) and provide valid 40/64-hex revisions and valid `narHash` values.
+- Remove any direct `base64` dependency assumptions from `nix-rs-fetcher` consumers; use `nix_rs_core::Hash` / hash parsing instead.
+
 ### Native build scheduler and store
 
 - Linux namespace builds now require `close_range(2)` for descriptor isolation. On older kernels or under filters that deny the syscall, setup fails. Use a kernel and syscall policy that support `close_range`.

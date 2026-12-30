@@ -141,7 +141,7 @@ pub fn verify_and_publish_outputs(
             })?;
 
             // Check fixed-output hash if this is a fixed-output derivation.
-            let mut ca_string = None;
+            let mut ca = None;
             if let DrvOutput::Fixed(fixed) = out_spec {
                 let hash_algo = fixed.algo.algorithm;
                 let actual = match fixed.algo.method {
@@ -192,28 +192,21 @@ pub fn verify_and_publish_outputs(
                     return Err(BuildError::OutputHashMismatch {
                         drv_path: drv_path.clone(),
                         output: out_name.clone(),
-                        expected: expected.to_sri(),
-                        actual: actual.to_sri(),
+                        expected: expected.to_sri().into(),
+                        actual: actual.to_sri().into(),
                     });
                 }
-                let prefix = fixed.algo.method.aterm_prefix();
-                ca_string = Some(format!(
-                    "fixed:{prefix}{}:{}",
-                    expected.algorithm(),
-                    expected.to_base32()
-                ));
+                ca = Some(nix_rs_store::ContentAddress::new(fixed.algo.method, expected));
             }
 
             staged_outputs.push(VerifiedOutput {
                 name: out_name.clone(),
                 staged_path: staged,
                 info: BuiltPathInfo {
-                    path: out_store_path.clone(),
-                    nar_hash,
-                    nar_size,
                     references,
                     deriver: Some(drv_path.clone()),
-                    ca: ca_string,
+                    ca,
+                    ..BuiltPathInfo::local(out_store_path.clone(), nar_hash, nar_size)
                 },
             });
         }

@@ -564,7 +564,7 @@ pub(crate) fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, P
                 let host_dir = PathBuf::from(&default_store_dir);
                 let store = LocalBuildStore::open_directory(&host_dir, &default_store_dir)
                     .map_err(|e| e.to_string())?
-                    .with_host_backing_store();
+                    .with_host_backing_store().map_err(|e| e.to_string())?;
                 Ok((store, host_dir))
             } else {
                 // Keep host `/nix/store` strictly read-only while realizing
@@ -574,7 +574,7 @@ pub(crate) fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, P
                 let local_root = cache_base_dir().join("local-store");
                 let store = LocalBuildStore::open_local_root_in(&local_root, &default_store_dir)
                     .map_err(|e| e.to_string())?
-                    .with_host_backing_store();
+                    .with_host_backing_store().map_err(|e| e.to_string())?;
                 Ok((store, PathBuf::from(&default_store_dir)))
             }
         }
@@ -605,13 +605,13 @@ pub(crate) fn open_build_store(spec: Option<&str>) -> Result<(LocalBuildStore, P
                 let host_dir = PathBuf::from(&store_dir);
                 let store = LocalBuildStore::open_local_root_in(root, store_dir)
                     .map_err(|e| e.to_string())?
-                    .with_host_backing_store();
+                    .with_host_backing_store().map_err(|e| e.to_string())?;
                 Ok((store, host_dir))
             } else if other.starts_with('/') {
                 let host_dir = PathBuf::from(&default_store_dir);
                 let store = LocalBuildStore::open_local_root_in(Path::new(other), default_store_dir)
                     .map_err(|e| e.to_string())?
-                    .with_host_backing_store();
+                    .with_host_backing_store().map_err(|e| e.to_string())?;
                 Ok((store, host_dir))
             } else {
                 Err(format!(
@@ -1050,7 +1050,7 @@ pub(crate) fn prepare_and_substitute_dag(
             if !opts.force_rebuild {
                 for out_name in &req_outputs {
                     if let Some(sp) = drv_output_path(&drv, out_name) {
-                        if !store.is_valid_path(sp) {
+                        if !store.is_valid_path(sp).map_err(|e| e.to_string())? {
                             sub_candidates.push(sp.clone());
                         }
                     }
@@ -1070,12 +1070,14 @@ pub(crate) fn prepare_and_substitute_dag(
         let mut missing_input_srcs: Vec<StorePath> = Vec::new();
 
         for (drv_path, drv, req_outputs) in level_drvs {
-            let needs_build = opts.force_rebuild
-                || req_outputs.iter().any(|out_name| {
-                    drv_output_path(&drv, out_name)
-                        .map(|sp| !store.is_valid_path(sp))
-                        .unwrap_or(true)
-                });
+            let mut needs_build = opts.force_rebuild;
+            for out_name in &req_outputs {
+                if needs_build { break; }
+                needs_build = match drv_output_path(&drv, out_name) {
+                    Some(sp) => !store.is_valid_path(sp).map_err(|e| e.to_string())?,
+                    None => true,
+                };
+            }
             if !needs_build {
                 continue;
             }
@@ -1208,14 +1210,7 @@ fn register_local_source(
     let (nar_hash, nar_size) = hash_nar_with_size(dest)
         .map_err(|e| format!("hashing materialized source '{}': {e}", dest.display()))?;
     store
-        .register_output(BuiltPathInfo {
-            path: sp.clone(),
-            nar_hash,
-            nar_size,
-            references: BTreeSet::new(),
-            deriver: None,
-            ca: None,
-        })
+        .register_output(BuiltPathInfo::local(sp.clone(), nar_hash, nar_size))
         .map_err(|e| format!("registering materialized source '{sp}': {e}"))
 }
 

@@ -1,4 +1,4 @@
-//! Parallel work-stealing derivation DAG build scheduler with critical-path
+//! Parallel derivation DAG build scheduler with critical-path
 //! prioritization, dynamic `NIX_BUILD_CORES` allocation, fail-fast cancellation,
 //! `--keep-going`, and structured build lifecycle events.
 
@@ -8,8 +8,9 @@ use crate::sandbox::{run_builder, LogLineCallback, SandboxConfig, SandboxRequest
 use crate::store::{BuiltPathInfo, LocalBuildStore};
 use crate::verify::verify_and_publish_outputs;
 use nix_rs_core::{derivation::Output as DrvOutput, StorePath};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -105,16 +106,15 @@ pub struct BuildReport {
     pub max_concurrency_observed: usize,
 }
 
-/// Parallel work-stealing derivation DAG build scheduler.
+/// Parallel derivation DAG build scheduler.
 pub struct BuildScheduler {
     store: Arc<LocalBuildStore>,
     config: BuildConfig,
 }
 
 struct WorkerState {
-    /// Per-worker stealable ready deques. Each worker pops from the front of its
-    /// own deque and steals from the back of the busiest sibling deque.
-    deques: Vec<VecDeque<usize>>,
+    /// Longest critical path first, then lowest node ID.
+    ready: BinaryHeap<(usize, Reverse<usize>)>,
     /// Remaining unsatisfied dependency count per DAG node.
     remaining_deps: Vec<usize>,
     /// Count of derivations currently executing in worker threads.
@@ -134,39 +134,6 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn queued_count(&self) -> usize {
-        self.deques.iter().map(VecDeque::len).sum()
-    }
-
-    /// Pop next ready task for worker `worker_id` (own deque first, then steal from
-    /// the sibling worker with the deepest queue).
-    fn pop_or_steal(&mut self, worker_id: usize) -> Option<usize> {
-        if let Some(id) = self.deques[worker_id].pop_front() {
-            return Some(id);
-        }
-        // Work stealing: pick the sibling with the most queued tasks.
-        let mut best_victim = None;
-        let mut best_len = 0usize;
-        for (i, dq) in self.deques.iter().enumerate() {
-            if i != worker_id && dq.len() > best_len {
-                best_len = dq.len();
-                best_victim = Some(i);
-            }
-        }
-        best_victim.and_then(|victim| self.deques[victim].pop_back())
-    }
-
-    /// Insert `node_id` into `worker_id`'s deque ordered by descending `critical_path_depth`.
-    fn push_prioritized(&mut self, worker_id: usize, node_id: usize, dag: &BuildDag) {
-        let depth = dag.nodes[node_id].critical_path_depth;
-        let dq = &mut self.deques[worker_id];
-        let pos = dq
-            .iter()
-            .position(|&existing| dag.nodes[existing].critical_path_depth < depth)
-            .unwrap_or(dq.len());
-        dq.insert(pos, node_id);
-    }
-
     /// Mark all transitive dependents of a failed node as blocked (for `--keep-going`).
     fn mark_dependents_blocked(&mut self, failed_id: usize, dag: &BuildDag) {
         let mut queue = VecDeque::new();
@@ -221,7 +188,7 @@ impl BuildScheduler {
         // unblock their dependents.
         let mut remaining_deps: Vec<usize> = dag.nodes.iter().map(|n| n.deps.len()).collect();
         let mut skipped = BTreeSet::new();
-        let mut initial_ready: Vec<usize> = Vec::new();
+        let mut ready = BinaryHeap::new();
         let mut pending_nodes = 0usize;
 
         for node in &dag.nodes {
@@ -242,27 +209,13 @@ impl BuildScheduler {
 
         for node in &dag.nodes {
             if !node.already_valid && remaining_deps[node.id] == 0 {
-                initial_ready.push(node.id);
+                ready.push((node.critical_path_depth, Reverse(node.id)));
             }
-        }
-
-        // Prioritize deepest critical-path leaves first, round-robin across worker deques
-        // so all workers start immediately with zero initial contention.
-        initial_ready.sort_by(|&a, &b| {
-            dag.nodes[b]
-                .critical_path_depth
-                .cmp(&dag.nodes[a].critical_path_depth)
-                .then_with(|| a.cmp(&b))
-        });
-
-        let mut deques = vec![VecDeque::new(); worker_count];
-        for (idx, node_id) in initial_ready.into_iter().enumerate() {
-            deques[idx % worker_count].push_back(node_id);
         }
 
         let shared = Arc::new((
             Mutex::new(WorkerState {
-                deques,
+                ready,
                 remaining_deps,
                 active_jobs: 0,
                 pending_nodes,
@@ -275,30 +228,19 @@ impl BuildScheduler {
             Condvar::new(),
         ));
         let cancel = Arc::new(AtomicBool::new(false));
-        let active_atomic = Arc::new(AtomicUsize::new(0));
-
         if pending_nodes > 0 {
             thread::scope(|scope| {
-                for worker_id in 0..worker_count {
-                    let dag = Arc::clone(&dag);
-                    let shared = Arc::clone(&shared);
-                    let store = Arc::clone(&self.store);
-                    let config = self.config.clone();
-                    let cancel = Arc::clone(&cancel);
-                    let active_atomic = Arc::clone(&active_atomic);
-
-                    scope.spawn(move || {
+                for _ in 0..worker_count {
+                    scope.spawn(|| {
                         worker_loop(
-                            worker_id,
                             host_cores,
                             max_jobs,
                             &dag,
                             &shared,
-                            &store,
-                            &config,
+                            &self.store,
+                            &self.config,
                             &cancel,
-                            &active_atomic,
-                        );
+                        )
                     });
                 }
             });
@@ -311,7 +253,7 @@ impl BuildScheduler {
         let max_concurrency_observed = guard.max_concurrency;
         drop(guard);
 
-        if !failed.is_empty() {
+        if !self.config.keep_going && !failed.is_empty() {
             if failed.len() == 1 {
                 return Err(failed.into_iter().next().unwrap().1);
             }
@@ -322,6 +264,9 @@ impl BuildScheduler {
         let mut resolved_targets = BTreeMap::new();
         for &root_id in &dag.root_ids {
             let node = &dag.nodes[root_id];
+            if !built.contains_key(&node.drv_path) && !skipped.contains(&node.drv_path) {
+                continue;
+            }
             let mut map = BTreeMap::new();
             for out_name in &node.requested_outputs {
                 if let Some(p) = node
@@ -336,20 +281,23 @@ impl BuildScheduler {
             resolved_targets.insert(node.drv_path.clone(), map);
         }
 
-        Ok(BuildReport {
+        let report = BuildReport {
             built,
             skipped,
             failed,
             resolved_targets,
             total_duration: start.elapsed(),
             max_concurrency_observed,
-        })
+        };
+        if report.failed.is_empty() {
+            Ok(report)
+        } else {
+            Err(BuildError::Partial(Box::new(report)))
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    worker_id: usize,
     host_cores: usize,
     max_jobs: usize,
     dag: &BuildDag,
@@ -357,7 +305,6 @@ fn worker_loop(
     store: &LocalBuildStore,
     config: &BuildConfig,
     cancel: &Arc<AtomicBool>,
-    active_atomic: &AtomicUsize,
 ) {
     let (lock, cvar) = shared;
 
@@ -369,24 +316,21 @@ fn worker_loop(
                 if cancel.load(Ordering::Acquire) && !config.keep_going {
                     return;
                 }
-                if let Some(id) = st.pop_or_steal(worker_id) {
+                if let Some((_, Reverse(id))) = st.ready.pop() {
                     if st.blocked_nodes.contains(&id) {
                         continue;
                     }
                     st.active_jobs += 1;
-                    let now_active = active_atomic.fetch_add(1, Ordering::AcqRel) + 1;
-                    if now_active > st.max_concurrency {
-                        st.max_concurrency = now_active;
-                    }
+                    st.max_concurrency = st.max_concurrency.max(st.active_jobs);
                     let cores = if config.cores_per_job > 0 {
                         config.cores_per_job
                     } else {
-                        let demand = (st.active_jobs + st.queued_count()).clamp(1, max_jobs);
+                        let demand = (st.active_jobs + st.ready.len()).clamp(1, max_jobs);
                         (host_cores / demand).max(1)
                     };
                     break (id, cores);
                 }
-                if st.pending_nodes == 0 || (st.active_jobs == 0 && st.queued_count() == 0) {
+                if st.pending_nodes == 0 || (st.active_jobs == 0 && st.ready.is_empty()) {
                     return;
                 }
                 st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -402,60 +346,65 @@ fn worker_loop(
         }
 
         // 2. Build and verify the derivation outside the scheduler mutex.
-        let result = build_single_node(node, dag, store, config, allocated_cores, Arc::clone(cancel));
+        let result = build_single_node(
+            node,
+            dag,
+            store,
+            config,
+            allocated_cores,
+            Arc::clone(cancel),
+        );
 
-        // 3. Commit result and unblock downstream dependents.
-        active_atomic.fetch_sub(1, Ordering::AcqRel);
+        let event = config.event_hook.as_ref().and_then(|_| match &result {
+            Ok(built) => Some(BuildEvent::Succeeded {
+                drv_path: node.drv_path.clone(),
+                outputs: built
+                    .outputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.path.clone()))
+                    .collect(),
+                duration: built.duration,
+            }),
+            Err(BuildError::Cancelled { .. }) => None,
+            Err(err) => Some(BuildEvent::Failed {
+                drv_path: node.drv_path.clone(),
+                error: err.to_string(),
+            }),
+        });
+
+        // Publish state and wake peers before calling arbitrary user code.
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.active_jobs = st.active_jobs.saturating_sub(1);
-        st.pending_nodes = st.pending_nodes.saturating_sub(1);
-
+        st.active_jobs -= 1;
+        st.pending_nodes -= 1;
         match result {
-            Ok(built_drv) => {
-                if let Some(ref hook) = config.event_hook {
-                    let outputs = built_drv
-                        .outputs
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.path.clone()))
-                        .collect();
-                    hook(BuildEvent::Succeeded {
-                        drv_path: node.drv_path.clone(),
-                        outputs,
-                        duration: built_drv.duration,
-                    });
-                }
-                st.built.insert(node.drv_path.clone(), built_drv);
+            Ok(built) => {
+                st.built.insert(node.drv_path.clone(), built);
                 for &dependent in &node.dependents {
                     if st.blocked_nodes.contains(&dependent) {
                         continue;
                     }
-                    st.remaining_deps[dependent] = st.remaining_deps[dependent].saturating_sub(1);
+                    st.remaining_deps[dependent] -= 1;
                     if st.remaining_deps[dependent] == 0 {
-                        st.push_prioritized(worker_id, dependent, dag);
+                        st.ready
+                            .push((dag.nodes[dependent].critical_path_depth, Reverse(dependent)));
                     }
                 }
-                cvar.notify_all();
             }
             Err(err) => {
-                let cancelled = matches!(err, BuildError::Cancelled { .. });
-                if !cancelled {
-                    if let Some(ref hook) = config.event_hook {
-                        hook(BuildEvent::Failed {
-                            drv_path: node.drv_path.clone(),
-                            error: err.to_string(),
-                        });
-                    }
+                if !matches!(err, BuildError::Cancelled { .. }) {
                     st.failed.push((node.drv_path.clone(), err));
                 }
-                if !config.keep_going {
-                    cancel.store(true, Ordering::Release);
-                    cvar.notify_all();
-                    return;
-                } else {
+                if config.keep_going {
                     st.mark_dependents_blocked(node_id, dag);
-                    cvar.notify_all();
+                } else {
+                    cancel.store(true, Ordering::Release);
                 }
             }
+        }
+        drop(st);
+        cvar.notify_all();
+        if let (Some(hook), Some(event)) = (&config.event_hook, event) {
+            hook(event);
         }
     }
 }
@@ -484,12 +433,14 @@ fn build_single_node(
             });
         };
         for out_name in &inp.outputs {
-            let out_spec = dep_drv.outputs.get(out_name).ok_or_else(|| {
-                BuildError::DerivationLoad {
-                    path: dep_drv_path.clone(),
-                    reason: format!("missing referenced output '{out_name}'"),
-                }
-            })?;
+            let out_spec =
+                dep_drv
+                    .outputs
+                    .get(out_name)
+                    .ok_or_else(|| BuildError::DerivationLoad {
+                        path: dep_drv_path.clone(),
+                        reason: format!("missing referenced output '{out_name}'"),
+                    })?;
             if let Some(p) = out_spec.fixed_path() {
                 direct_inputs.insert(p.clone());
             } else {
@@ -503,24 +454,14 @@ fn build_single_node(
         }
     }
 
-    // Verify every direct input exists physically in local or backing store.
-    for inp in &direct_inputs {
-        if store.resolve_physical_path(inp).is_none() {
-            return Err(BuildError::MissingInput {
-                drv_path: drv_path.clone(),
-                input: inp.clone(),
-            });
-        }
-    }
-
-    // 2. Compute complete transitive runtime closure of all direct inputs.
-    let input_mounts = store.compute_closure(direct_inputs.iter().cloned())?;
+    let input_mounts = store.closure_for(Some(drv_path), direct_inputs)?;
     let input_closure: BTreeSet<StorePath> = input_mounts.keys().cloned().collect();
 
-    let is_fixed_output = drv
-        .outputs
-        .values()
-        .all(|o| matches!(o, DrvOutput::Fixed(_)));
+    let is_fixed_output = !drv.outputs.is_empty()
+        && drv
+            .outputs
+            .values()
+            .all(|o| matches!(o, DrvOutput::Fixed(_)));
 
     let on_log_line: Option<LogLineCallback> = config.event_hook.as_ref().map(|hook| {
         let hook = Arc::clone(hook);

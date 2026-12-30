@@ -62,12 +62,8 @@ fn register(store: &LocalBuildStore, name: &str, refs: &[StorePath]) -> StorePat
     nar::encode(&file, &mut bytes).unwrap();
     store
         .register_output(BuiltPathInfo {
-            path: path.clone(),
-            nar_hash: Hash::sha256(&bytes),
-            nar_size: bytes.len() as u64,
             references: refs.iter().cloned().collect(),
-            deriver: None,
-            ca: None,
+            ..BuiltPathInfo::local(path.clone(), Hash::sha256(&bytes), bytes.len() as u64)
         })
         .unwrap();
     path

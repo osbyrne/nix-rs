@@ -1601,7 +1601,7 @@ fn realize_dev_inputs(
                 layout.store_dir.clone(),
             )
             .map_err(|e| format!("opening local build store: {e}"))?
-            .with_host_backing_store();
+            .with_host_backing_store().map_err(|e| e.to_string())?;
 
             for (dp, d) in &artifacts.derivations {
                 build_store.insert_derivation(dp.clone(), d.clone());

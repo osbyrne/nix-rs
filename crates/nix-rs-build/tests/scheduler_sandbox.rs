@@ -193,7 +193,7 @@ fn linux_sandbox_isolates_mount_pid_net_user_uts_ipc_namespaces() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     // Seed a synthetic input source file in the local store so we can verify RO bind-mounting.
@@ -408,7 +408,7 @@ in derived
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     let mut cfg = BuildConfig::default();
@@ -467,7 +467,7 @@ fn parallel_diamond_dag_runs_concurrently_and_skips_valid_outputs() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     // base -> [branch-0, branch-1, branch-2, branch-3] -> join
@@ -632,7 +632,7 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     let mut cfg = BuildConfig::default();
@@ -680,7 +680,7 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
         } => assert!(log.contains("fatal-build-diagnostic")),
         other => panic!("expected BuilderFailed(42), got {other:?}"),
     }
-    assert!(!store.is_valid_path(&fail_outs["out"]));
+    assert!(!store.is_valid_path(&fail_outs["out"]).unwrap());
     assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after failure");
 
     // 2. Exits 0 without creating declared `$out`.
@@ -697,7 +697,7 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
         .build(&[BuildTarget::all_outputs(missing_drv)])
         .unwrap_err();
     assert!(matches!(err, BuildError::MissingOutput { .. }), "got {err:?}");
-    assert!(!store.is_valid_path(&missing_outs["out"]));
+    assert!(!store.is_valid_path(&missing_outs["out"]).unwrap());
     assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after missing output");
 
     // 3. Rejects special files (FIFO) produced in `$out`.
@@ -719,7 +719,7 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
             matches!(err, BuildError::InvalidOutput { .. }),
             "expected InvalidOutput for FIFO, got {err:?}"
         );
-        assert!(!store.is_valid_path(&fifo_outs["out"]));
+        assert!(!store.is_valid_path(&fifo_outs["out"]).unwrap());
         assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after FIFO rejection");
     }
 }
@@ -732,7 +732,7 @@ fn handles_wall_clock_and_silence_timeouts_with_clean_teardown() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     // 1. Wall-clock timeout with background subshell (verifying PID namespace kills grandchildren).
@@ -805,7 +805,7 @@ fn fail_fast_cancels_siblings_while_keep_going_finishes_independent_builds() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
 
     let (bad_drv, _, _) = make_pure_drv(
@@ -852,12 +852,16 @@ fn fail_fast_cancels_siblings_while_keep_going_finishes_independent_builds() {
     let err = kg_sched
         .build(&[
             BuildTarget::all_outputs(bad_drv),
-            BuildTarget::all_outputs(slow_drv),
+            BuildTarget::all_outputs(slow_drv.clone()),
         ])
         .unwrap_err();
-    assert!(matches!(err, BuildError::BuilderFailed { exit_code: Some(7), .. }));
+    let BuildError::Partial(report) = err else { panic!("missing partial report: {err:?}") };
+    assert!(matches!(report.failed.as_slice(), [(_, BuildError::BuilderFailed { exit_code: Some(7), .. })]));
+    assert!(report.built.contains_key(&slow_drv));
+    assert_eq!(report.resolved_targets.len(), 1);
+    assert_eq!(report.resolved_targets[&slow_drv], slow_outs);
     assert!(
-        store.is_valid_path(&slow_outs["out"]),
+        store.is_valid_path(&slow_outs["out"]).unwrap(),
         "keep_going must still build and register independent sibling derivation"
     );
     assert_eq!(dir_entry_count(work_tmp.path()), 0);
@@ -871,7 +875,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store().unwrap(),
     );
     let mut cfg = BuildConfig::default();
     cfg.sandbox.work_dir = Some(work_tmp.path().to_path_buf());
@@ -891,7 +895,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         .build(&[BuildTarget::all_outputs(fod_ok_drv)])
         .expect("matching FOD should succeed");
     assert_eq!(rep.built.len(), 1);
-    assert!(store.is_valid_path(&fod_ok_out));
+    assert!(store.is_valid_path(&fod_ok_out).unwrap());
     assert!(store.query_built_info(&fod_ok_out).unwrap().ca.is_some());
 
     // 2. Flat fixed-output derivation: mismatched hash is rejected and NOT published.
@@ -906,7 +910,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         .build(&[BuildTarget::all_outputs(fod_bad_drv)])
         .unwrap_err();
     assert!(matches!(err, BuildError::OutputHashMismatch { .. }), "got {err:?}");
-    assert!(!store.is_valid_path(&fod_bad_out));
+    assert!(!store.is_valid_path(&fod_bad_out).unwrap());
 
     // 3. disallowedReferences catches forbidden store reference.
     let (disallowed_drv, _, disallowed_outs) = make_pure_drv(
@@ -925,7 +929,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         matches!(err, BuildError::DisallowedReference { ref reference, .. } if reference == &fod_ok_out),
         "got {err:?}"
     );
-    assert!(!store.is_valid_path(&disallowed_outs["out"]));
+    assert!(!store.is_valid_path(&disallowed_outs["out"]).unwrap());
 
     // 4. passAsFile + __json (__structuredAttrs).
     let (paf_drv, _, paf_outs) = make_pure_drv(
@@ -1022,4 +1026,45 @@ fn seatbelt_restricts_host_access_and_publishes_verified_outputs() {
     assert_eq!(fs::read(input_file).unwrap(), b"allowed\n");
     assert_eq!(fs::read(secret).unwrap(), b"private\n");
     assert_eq!(dir_entry_count(work.path()), 0);
+}
+
+#[test]
+fn missing_transitive_input_is_reported_before_launch() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let root = make_text_path(DEFAULT_STORE_DIR, "root", b"root", &[]).unwrap();
+    let missing = make_text_path(DEFAULT_STORE_DIR, "missing", b"", &[]).unwrap();
+    fs::write(store.local_physical_path(&root), b"root").unwrap();
+    let mut info = nix_rs_build::BuiltPathInfo::local(root.clone(), Hash::sha256(b"root"), 4);
+    info.references.insert(missing.clone());
+    store.register_output(info).unwrap();
+    let (drv, _, _) = make_pure_drv(&store, "missing-transitive", &["out"], &[], &[root], "exit 42", &[]);
+    let err = BuildScheduler::new(store, BuildConfig::default())
+        .build(&[BuildTarget::all_outputs(drv)]).unwrap_err();
+    assert!(matches!(err, BuildError::MissingInput { input, .. } if input == missing));
+}
+
+#[test]
+fn completion_hooks_can_wait_for_a_peer() {
+    use std::sync::{Condvar, Mutex};
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let targets: Vec<_> = ["hook-a", "hook-b"].map(|name| {
+        let (drv, _, _) = make_pure_drv(&store, name, &["out"], &[], &[], "echo ok > \"$out\"", &[]);
+        BuildTarget::all_outputs(drv)
+    }).into();
+    let pair = (Mutex::new(0), Condvar::new());
+    let mut config = BuildConfig::default();
+    config.max_jobs = 2;
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.event_hook = Some(Arc::new(move |event| {
+        if matches!(event, nix_rs_build::BuildEvent::Succeeded { .. }) {
+            let mut count = pair.0.lock().unwrap();
+            *count += 1;
+            pair.1.notify_all();
+            let (count, _) = pair.1.wait_timeout_while(count, std::time::Duration::from_secs(5), |n| *n < 2).unwrap();
+            assert_eq!(*count, 2);
+        }
+    }));
+    BuildScheduler::new(store, config).build(&targets).unwrap();
 }

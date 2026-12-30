@@ -3,7 +3,7 @@
 //! Provides:
 //! - [`BuildDag`] — transitive `.drv` dependency resolution, cycle detection,
 //!   already-valid pruning, topological ordering, and critical-path priority scoring.
-//! - [`BuildScheduler`] — parallel work-stealing DAG executor with dynamic
+//! - [`BuildScheduler`] — parallel critical-path DAG executor with dynamic
 //!   `NIX_BUILD_CORES` allocation, fail-fast cancellation, `--keep-going`,
 //!   wall-clock/silence timeouts, and structured lifecycle events.
 //! - [`SandboxConfig`] / [`SandboxMode`] — zero-allocation post-fork Linux

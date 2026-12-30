@@ -5,6 +5,10 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 
 ## [Unreleased]
 
+### Changed
+- Native builds use a shared critical-path heap, run callbacks outside the scheduler lock, retain partial keep-going reports, and share store metadata and derivation records. Backing-store failures and missing closure inputs now propagate. See [migration notes](docs/BREAKING_CHANGES.md).
+
+
 ### Added
 - Upgraded `nix-rs-store::cas` engine (`#![forbid(unsafe_code)]`) with SIMD BLAKE3, hardened sync/zstd security, and zero-copy FastCDC:
   - Replaced the 547-LOC pure-scalar `cas::blake3` implementation with the official SIMD `blake3` crate (AVX2/SSE4.1/NEON, zero C++).

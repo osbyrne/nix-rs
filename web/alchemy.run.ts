@@ -9,8 +9,10 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    const site = yield* Cloudflare.Website.StaticSite("Website", {
+    yield* Cloudflare.Website.StaticSite("Website", {
       name: "nix-rs",
+      main: "./src/worker.ts",
+      routes: [{ pattern: "osbyrne.me/nix-rs*", zoneName: "osbyrne.me" }],
       command: "bun run build",
       outdir: "dist",
       memo: {
@@ -21,13 +23,13 @@ export default Alchemy.Stack(
         command: "bun run dev",
       },
       assets: {
-        htmlHandling: "auto-trailing-slash",
-        notFoundHandling: "single-page-application",
+        htmlHandling: "none",
+        runWorkerFirst: true,
       },
     });
 
     return {
-      url: site.url,
+      url: "https://osbyrne.me/nix-rs",
     };
   }),
 );

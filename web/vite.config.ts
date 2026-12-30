@@ -17,7 +17,7 @@ const stylexHtmlPlugin = (): Plugin => {
       if (!ctx.server) return html;
       return html.replace(
         "</head>",
-        '    <link rel="stylesheet" href="/virtual:stylex.css" />\n    <script type="module" src="/@id/virtual:stylex:runtime"></script>\n  </head>',
+        `    <link rel="stylesheet" href="${base}virtual:stylex.css" />\n    <script type="module" src="${base}@id/virtual:stylex:runtime"></script>\n  </head>`,
       );
     },
     closeBundle() {
@@ -46,7 +46,7 @@ const stylexHtmlPlugin = (): Plugin => {
 };
 
 export default defineConfig({
-  base: "/",
+  base: "/nix-rs/",
   server: {
     allowedHosts: true,
   },

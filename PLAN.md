@@ -107,6 +107,15 @@ A subsystem only flips its default from `Passthrough` to `Native` after passing 
   - `P8-08`: De-cruft `nix-rs-cli`: drop `rnix`, single-pass typed CLI parser, unified `StoreEndpoint`/`realize_targets` + multi-target single flake eval, split dirty-repo git fingerprinting, and harden `dev.rs` (`--phase` injection fix, `GET_ENV_SH` control-char/multiline `compgen -v` rewrite, `direnv` global arrays, race-free `--profile` generations).
   - `P8-09`: Refresh `docs/UNSAFE_AUDIT.md`, `docs/BREAKING_CHANGES.md`, `CHANGELOG.md`, ADRs, and run full test + differential oracle + standalone + release `compat_bench.py` verification gate.
 
+### Phase 9: TigerStyle Invariants & Deterministic Simulation Testing (`v0.9.x`)
+- **Goal:** Make concurrency, storage crash-recovery, and evaluation determinism provably verifiable via TigerStyle invariants, Sans-I/O state machines, and seed-reproducible Deterministic Simulation Testing (DST).
+- **Milestones:**
+  - `P9-01`: TigerStyle workspace discipline: per-crate `limits.rs` compile-time bounds, checked integer widths, paired always-on `assert!` invariants, workspace Clippy gate (deny `unwrap_used`/`expect_used` in libs, ban `RandomState` `HashMap`/`HashSet` in deterministic modules), iterative bounded stacks, and non-self-referential `PreparedSandbox`.
+  - `P9-02`: `nix-rs-eval` concurrency verification: Miri test suite on `vm::heap`, Loom/exhaustive interleaving tests on `AtomicThunk` & `WaitGraph`, and `#[cfg(feature = "dst")]` seeded single-threaded worker interleaver proving `eval(N workers) == eval(1 worker)`.
+  - `P9-03`: Extract `Clock`/`SimRng` seams and pure Sans-I/O state machines (`BuildSchedulerCore`, `SubstituterCore`/`CopyPlanner`, `ServeConn`) decoupled from ambient time, threads, and sockets.
+  - `P9-04`: `StoreFs` trait + `SimFs` crash/power-loss/fault-injection model (`fsync` barriers, `ENOSPC`/`EEXIST`/`EIO`/bit-rot) + `SimNet` + `crates/nix-rs-sim` swarm-testing DST harness with `NIX_RS_SIM_SEED` replay and full store/GC/CAS/build invariant checkers.
+  - `P9-05`: Parser/decoder/protocol fuzzing & property-test harnesses, CI deterministic DST + Miri + Clippy gate, Phase 9 ADRs, and full audit/benchmark verification.
+
 ---
 
 ## 4. Target Performance Metrics (vs. Upstream Nix on `air`)

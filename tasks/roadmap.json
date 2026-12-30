@@ -661,6 +661,110 @@
         "python3 bench/compat_bench.py --nix-rs ./target/release/nix-rs"
       ],
       "status": "pending"
+    },
+    {
+      "id": "P9-01",
+      "phase": 9,
+      "title": "Enforce TigerStyle discipline: limits.rs, paired assertions, Clippy gate, and iterative stacks",
+      "role": "architect",
+      "depends_on": ["P8-09"],
+      "target_crates": ["nix-rs-core", "nix-rs-fetcher", "nix-rs-store", "nix-rs-eval", "nix-rs-build", "nix-rs-cli"],
+      "description": "Adopt TigerStyle engineering invariants across all 6 crates while preserving `#![forbid(unsafe_code)]` boundaries: (1) Explicit upper bounds (`limits.rs` per crate): centralize compile-time `const` caps for every loop, queue, cache, depth, and wire parser — including bounded LRU `regex_cache` and `ImportCache` in `nix-rs-eval`, symlink resolution hop limits in `nix-rs-store`, directory depth caps in `nar::decode`/`nar::decode_one`, recursion depth in `inspect.nix`, `BuildDag` size, and `ssh_serve`/`daemon` frame and session byte budgets; audit and replace unchecked `as u32`/`usize` casts in wire and on-disk formats (e.g. `cas/merkle.rs`) with checked `u32::try_from`/`u64`. (2) Paired release-mode `assert!` invariants at producer and consumer boundaries: `AtomicThunk` legal state-transition assertions, VM operand stack height & `owned_thunks` balance on `Return`/`BuiltinFrame` pop, strictly sorted/unique `Attrs` on freeze and lookup, NAR `bytes_written == expected_nar_size` & canonical entry order, `StorePath` offset invariant, `BuildDag` `completed_deps == deps.len()` on dispatch, zero `.nix-rs-stage-*` remnants after `verify_and_publish_outputs`, and zero live roots/refs before GC unlink. (3) Workspace lint policy (`Cargo.toml` `[workspace.lints.clippy]` + `clippy.toml`): deny `unwrap_used` and `expect_used` in library code (outside `#[cfg(test)]`), enforce `#[must_use]` on `Result`s, RAII guards, and action lists, eliminate remaining silent `if let Ok` / `.unwrap_or_default()` error swallowing on I/O and security boundaries, and ban `std::collections::{HashMap, HashSet}` (random `RandomState`) inside deterministic core/eval/store/build algorithms via `clippy.toml` `disallowed-types` in favor of `BTreeMap` or a seeded deterministic hasher (`FxHash`). (4) Eliminate remaining unbounded recursion (`nar::encode`/`decode` directory trees, `verify.rs::copy_tree_no_follow`, deeply nested `parser.rs` expressions) with explicit bounded heap stacks, and eliminate self-referential raw pointer invariants in `PreparedSandbox` (`sandbox_linux.rs`) by storing contiguous byte buffers + offsets materialized right before `fork()`.",
+      "acceptance_criteria": [
+        "Every crate defines explicit `const` bounds in `limits.rs` with zero unbounded caches or unchecked `as u32` truncations in wire/on-disk formats",
+        "Workspace compiles cleanly under `clippy --all-targets` with `unwrap_used`/`expect_used` denied in library code and `RandomState` `HashMap`/`HashSet` banned in deterministic modules",
+        "Paired producer/consumer `assert!` invariants pass across all unit, integration, and oracle tests with zero measurable perf regression",
+        "Remaining recursive filesystem/parser walks use explicit bounded heap stacks and `PreparedSandbox` has no self-referential pointer fields; `docs/UNSAFE_AUDIT.md` updated if `sandbox_linux.rs` changed"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P9-02",
+      "phase": 9,
+      "title": "Verify nix-rs-eval concurrency with Miri, Loom, and deterministic pool interleaving",
+      "role": "architect",
+      "depends_on": ["P9-01"],
+      "target_crates": ["nix-rs-eval"],
+      "description": "Formally verify and DST-enable the lock-free parallel evaluator in `nix-rs-eval`: (1) Add a Miri-compatible unit test suite targeting `vm::heap` (`ShardedArena`, `EvalCell`, `AtomicThunk`, `WaitGraph`) covering concurrent push/read, bucket growth, `push_cyclic`/`push_n_cyclic`, error unwinding, and `Drop` ordering with zero UB under Stacked/Tree Borrows. (2) Add Loom (or feature-gated exhaustive atomic interleaving) tests exercising all `AtomicThunk` transitions (`try_claim`, `mark_awaited`, `finish_ok`, `finish_err`) and `WaitGraph::detects_cycle` across competing threads and active parallel batches. (3) Add a `#[cfg(feature = \"dst\")]` deterministic single-threaded `WorkStealingPool` stepper driven by a seeded `SimRng` (`NIX_RS_SIM_SEED`) that yields and switches workers at thunk claim, wait, and range-steal boundaries. (4) Add a differential concurrency oracle test that runs a corpus of complex Nix programs (diamond graphs, mutual recursion cycles, `builtins.parallel`, `deepSeq`, `tryEval`, large `listToAttrs`/`filter`) across hundreds of random seeds and asserts byte-for-byte identical output/errors against `threads = 1`, zero deadlocks, and zero false-positive infinite-recursion errors.",
+      "acceptance_criteria": [
+        "`vm::heap` tests pass cleanly under Miri (or documented toolchain invocation) with zero UB or leaked allocations",
+        "Exhaustive interleaving tests verify `AtomicThunk` state machine and `WaitGraph` cycle detection without races or deadlocks",
+        "`cargo test -p nix-rs-eval --features dst` runs deterministic multi-worker schedules reproducible via `NIX_RS_SIM_SEED` and matches `threads = 1` byte-for-byte across >= 200 seeds",
+        "Zero runtime overhead when `dst` feature is disabled and `oracle/differential.py` passes 100%"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "cargo test -p nix-rs-eval --features dst",
+        "NIX_RS_NATIVE=eval python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P9-03",
+      "phase": 9,
+      "title": "Extract Sans-I/O cores and Clock/Rng seams for scheduler, substituter, copy, and serve",
+      "role": "architect",
+      "depends_on": ["P9-01"],
+      "target_crates": ["nix-rs-core", "nix-rs-store", "nix-rs-build", "nix-rs-fetcher"],
+      "description": "Decouple core concurrent state machines from ambient wall-clock time, OS threads, and sockets so they can be driven deterministically at zero production cost: (1) Introduce lightweight `Clock` (`now_ns() -> u64`) and deterministic `SimRng` (SplitMix64/xoshiro256++) traits/types in `nix-rs-core` (with zero-cost `SystemClock` production impl) and plumb them into `BuildScheduler`, `NarInfoClient`, `LocalStoreReader` retry backoff, `Gc`, and `LazyTree` — eliminating direct `Instant::now()`/`SystemTime::now()`/PID-temp dependencies inside state-machine logic. (2) Extract `BuildSchedulerCore` in `nix-rs-build`: pure Sans-I/O `step(&mut self, event: BuildEvent) -> Vec<BuildAction>` handling DAG dependency unlocking, critical-path priority, wall/silence timeouts, fail-fast cancellation, and `--keep-going`, with the OS thread pool reduced to a thin shell. (3) Extract `SubstituterCore` / `CopyPlanner` in `nix-rs-store`: pure Sans-I/O state machines handling multi-substituter failover, singleflight coalescing, positive/negative cache TTL expiry, backpressure, signature checks, and topological push/pull ordering. (4) Extract `ServeConn` in `nix-rs-store::ssh_serve` / `daemon`: pure incremental byte-buffer state machine (consuming arbitrary chunk splits and emitting output frames + store requests) decoupled from `Read`/`Write` sockets.",
+      "acceptance_criteria": [
+        "`BuildSchedulerCore`, `SubstituterCore`/`CopyPlanner`, and `ServeConn` are 100% pure Sans-I/O state machines testable without OS threads, TCP/Unix sockets, or sleeping",
+        "Unit tests drive `BuildSchedulerCore` through simulated 30-minute timeouts in < 1ms, `SubstituterCore` through TTL expiry & multi-substituter failover, and `ServeConn` with 1-byte fragmented input streams",
+        "All `#![forbid(unsafe_code)]` boundaries preserved, zero regression in benchmarks, and `forge test` + `oracle/differential.py` pass 100%"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P9-04",
+      "phase": 9,
+      "title": "Build SimFs crash/fault-injection model and nix-rs-sim deterministic simulation crate",
+      "role": "architect",
+      "depends_on": ["P9-02", "P9-03"],
+      "target_crates": ["nix-rs-store", "nix-rs-build", "nix-rs-fetcher", "nix-rs-eval"],
+      "description": "Add a TigerBeetle/FoundationDB-style Deterministic Simulation Testing (DST) harness in a new workspace crate `crates/nix-rs-sim` (`#![forbid(unsafe_code)]`): (1) Extract a narrow, monomorphizable `StoreFs` trait (zero-cost `RealFs` in prod) covering atomic file creation, `fsync`, `rename_noreplace`, `symlink`, `lstat`, sorted `readdir`, `unlink`, `chmod`, and `flock` for GC, unpack, CAS, and build output publication. (2) Implement `SimFs` in `nix-rs-sim`: in-memory POSIX-accurate filesystem tracking dirty un-`fsync`ed writes/renames with simulated crash/reboot at any syscall boundary (dropping un-flushed state or tearing writes), plus configurable fault injection (`ENOSPC`, `EEXIST`, `EIO`, `EACCES`, `EOPNOTSUPP`, `SQLITE_BUSY`, and silent bit-rot in CAS chunks/NARs). (3) Implement `SimNet` (simulated packet reordering, drops, slowloris stalls, corrupted NAR streams, malicious `NarInfo.url`, bad Ed25519 signatures) driving `SubstituterCore`, `CopyPlanner`, and `ServeConn`. (4) Build a swarm-testing simulation runner controlled by `NIX_RS_SIM_SEED=<u64>` (printing the exact seed + event trace on failure for instant replay) that randomly varies concurrency, fault rates, crash points, `keep_going`, `reflink`, `verify_on_read`, and cache capacity, running full post-crash invariant checkers across: concurrent `gc` vs `copy`/`realize`/`build`, `verify_and_publish_outputs` crashes & `--rebuild`, CAS `sync_from` crash-and-resume, and `BuildSchedulerCore` over random DAGs.",
+      "acceptance_criteria": [
+        "`crates/nix-rs-sim` compiles with `#![forbid(unsafe_code)]` and runs deterministic simulations reproducible bit-for-bit from `NIX_RS_SIM_SEED`",
+        "Simulated crash-recovery invariant checker verifies `ValidPaths` <-> disk <-> NAR hash <-> `Refs` integrity <-> live GC root closure <-> zero staged-dir leaks across >= 500 seeds in fast CI mode",
+        "Swarm tests cover concurrent `gc` vs `copy`, mid-publish crashes, `ENOSPC`/`EEXIST`/bit-rot faults, CAS `sync_from` poisoning & crash-resume, and `BuildSchedulerCore` random DAGs with zero invariant violations",
+        "All workspace tests and `oracle/differential.py` pass 100%"
+      ],
+      "verification_commands": [
+        "forge build && forge test || (cargo build && cargo test)",
+        "cargo test -p nix-rs-sim",
+        "python3 oracle/differential.py --nix-rs ./target/debug/nix-rs"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "P9-05",
+      "phase": 9,
+      "title": "Add fuzzing/property-test targets, CI DST+Miri gate, and Phase 9 ADR & audit refresh",
+      "role": "reviewer",
+      "depends_on": ["P9-04"],
+      "target_crates": ["nix-rs-core", "nix-rs-fetcher", "nix-rs-store", "nix-rs-eval", "nix-rs-build", "nix-rs-cli"],
+      "description": "Harden continuous verification and document Phase 9 architecture: (1) Add structured fuzz/property-test harnesses (runnable via standard `cargo test` with deterministic seeded corpus AND compatible with `cargo-fuzz`) targeting: `nix-rs-eval` lexer/parser/compiler/VM (asserting no panics, bounded work, and `threads=N == threads=1`), `nar::decode_one` (roundtrip + malformed stream safety), `aterm::parse` (roundtrip + duplicate/malformed rejection), `narinfo::parse`, `flake::parse_url`, and `ServeConn` byte-stream framing. (2) Wire a fast deterministic DST corpus (`nix-rs-sim` + `nix-rs-eval --features dst`), workspace Clippy gate, and Miri check on `vm::heap` into `.github/workflows/`. (3) Write concise ADRs documenting the TigerStyle limits/assertion invariants and `SimFs`/Sans-I/O DST architecture, refresh `docs/UNSAFE_AUDIT.md`, `docs/BREAKING_CHANGES.md`, and `CHANGELOG.md`, and run the full test + differential oracle + release `compat_bench.py` gate.",
+      "acceptance_criteria": [
+        "All parser/decoder/protocol property & fuzz harnesses pass deterministically under `cargo test` with zero panics or OOMs on malformed/adversarial inputs",
+        "CI workflow runs workspace Clippy gate, deterministic `nix-rs-sim` DST corpus, `nix-rs-eval --features dst`, and Miri on `vm::heap`",
+        "`docs/ADRs/`, `docs/UNSAFE_AUDIT.md`, `CHANGELOG.md`, and `docs/COMPAT_MATRIX.md` are up to date with zero edits to protected paths (`oracle/**`, `bench/run_bench.py`, `bench/fixtures/**`)",
+        "All workspace tests, `oracle/differential.py`, and `scripts/verify-standalone.sh` pass 100%"
+      ],
+      "verification_commands": [
+        "forge build --release && forge test || (cargo build --release && cargo test)",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test -p nix-rs-sim && cargo test -p nix-rs-eval --features dst",
+        "python3 oracle/differential.py --nix-rs ./target/release/nix-rs"
+      ],
+      "status": "pending"
     }
   ]
 }

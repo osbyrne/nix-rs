@@ -1,3 +1,9 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_types)
+)]
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nix_rs_core::{nar, Hash, StorePath};
 use ring::signature::{Ed25519KeyPair, KeyPair};

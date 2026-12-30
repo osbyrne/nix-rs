@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use serde_json::Value;
 use std::{
     fs,

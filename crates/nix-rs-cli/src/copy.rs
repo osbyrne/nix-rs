@@ -69,7 +69,7 @@ fn targets(
 ) -> Result<Vec<StorePath>, String> {
     let layout = flags::layout(from).ok();
     let physical = layout.as_ref().map(|l| l.physical_store_dir.as_path());
-    if !build.eval.from_expression() {
+    if !build.eval.uses_expression() {
         if build.targets.is_empty() {
             return Err("copy expects store paths, installables, --all, or --stdin".into());
         }

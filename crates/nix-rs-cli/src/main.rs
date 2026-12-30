@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod limits;
+
 mod build;
 mod copy;
 mod derivation;
@@ -16,7 +18,7 @@ mod run;
 mod shadow;
 mod shell;
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -30,14 +32,14 @@ use nix_rs_core::{no_bootstrap, DispatchMode, Subsystem};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct RouterConfig {
-    modes: HashMap<Subsystem, DispatchMode>,
+    modes: FxHashMap<Subsystem, DispatchMode>,
     telemetry: bool,
     telemetry_log: Option<PathBuf>,
 }
 
 impl RouterConfig {
     fn from_env() -> Self {
-        let mut modes = HashMap::new();
+        let mut modes = FxHashMap::default();
         for sub in Subsystem::ALL {
             let default = match sub {
                 Subsystem::Hash
@@ -207,9 +209,14 @@ fn emit_telemetry(
     }
     let line = format!("{record}\n");
     if let Some(path) = &cfg.telemetry_log {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(line.as_bytes());
-            return;
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+        {
+            Ok(()) => return,
+            Err(e) => eprintln!("warning: writing telemetry: {e}"),
         }
     }
     eprint!("{line}");
@@ -252,7 +259,10 @@ fn run_child(cmd: &mut Command, capture: Option<&mut dyn Write>) -> Result<i32, 
     let run = || -> io::Result<i32> {
         if let Some(out) = capture {
             let mut child = cmd.stdout(std::process::Stdio::piped()).spawn()?;
-            let mut stdout = child.stdout.take().unwrap();
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("missing piped bootstrap stdout"))?;
             let copied = io::copy(&mut stdout, out);
             drop(stdout);
             if copied.is_err() {

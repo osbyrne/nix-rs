@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_build::{BuiltPathInfo, LocalBuildStore};
 use nix_rs_core::{make_text_path, nar, Hash, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_store::daemon;

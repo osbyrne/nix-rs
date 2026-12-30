@@ -13,7 +13,7 @@ fn literal(ast: &Ast<'_>, id: NodeId) -> Result<String, String> {
         return Err("expected a literal string".into());
     }
     ast.fragments(id)
-        .unwrap()
+        .ok_or("missing literal fragments")?
         .map(|part| match part {
             Fragment::Text(text) => Ok(text),
             Fragment::Interpolation(_) => {

@@ -27,7 +27,14 @@ impl Trees {
         let dir = env::var_os("NIX_CONF_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/etc/nix".into());
-        let conf = fs::read_to_string(dir.join("nix.conf")).unwrap_or_default();
+        let conf = match fs::read_to_string(dir.join("nix.conf")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                eprintln!("warning: reading nix.conf: {e}");
+                String::new()
+            }
+        };
         let extra = env::var("NIX_CONFIG").unwrap_or_default();
         conf.lines()
             .chain(extra.lines())
@@ -103,7 +110,7 @@ pub(super) fn evaluation_root(
     }
     let tree = nix_rs_fetcher::flake::Source::local(source.root, source.dir, source.git, attrs)
         .map_err(|e| e.to_string())?;
-    Ok((tree, read_lock, url(&original)))
+    Ok((tree, read_lock, url(&original)?))
 }
 
 pub(super) fn uses_inventory() -> bool {
@@ -151,7 +158,9 @@ impl Source {
         }
         if explicit.is_none() {
             if let Some(repo) = path.ancestors().find(|p| p.join(".git").exists()) {
-                let relative = path.strip_prefix(repo).unwrap();
+                let relative = path
+                    .strip_prefix(repo)
+                    .map_err(|_| "path outside repository")?;
                 let dir = relative.join(subdir);
                 return Ok(Self {
                     root: repo.to_owned(),
@@ -209,7 +218,7 @@ impl Source {
         if !self.dir.is_empty() {
             original["dir"] = json!(self.dir);
         }
-        let original_url = url(&original);
+        let original_url = url(&original)?;
         let mut result = json!({
             "original":original, "originalUrl":original_url, "resolved":original, "resolvedUrl":original_url,
             "locked":original, "locks":locks.to_json()
@@ -219,7 +228,7 @@ impl Source {
         }
         self.lock_source(&mut result, trees, store_dir)
             .map_err(|e| format!("{root}: {e}"))?;
-        result["url"] = json!(url(&result["locked"]));
+        result["url"] = json!(url(&result["locked"])?);
         Ok(result)
     }
 
@@ -305,12 +314,15 @@ fn utf8(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("non-UTF8 path: {}", path.display()))
 }
 
-fn url(attrs: &Value) -> String {
+fn url(attrs: &Value) -> Result<String, String> {
     let git = attrs["type"] == "git";
     let mut url = if git {
-        format!("git+{}", attrs["url"].as_str().unwrap())
+        format!("git+{}", attrs["url"].as_str().ok_or("missing git URL")?)
     } else {
-        format!("path:{}", escape(attrs["path"].as_str().unwrap()))
+        format!(
+            "path:{}",
+            escape(attrs["path"].as_str().ok_or("missing path")?)
+        )
     };
     let keys = if git {
         ["dir", "ref", "rev"]
@@ -328,7 +340,7 @@ fn url(attrs: &Value) -> String {
             sep = '&';
         }
     }
-    url
+    Ok(url)
 }
 
 fn escape(text: &str) -> String {

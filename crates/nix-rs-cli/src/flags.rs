@@ -28,7 +28,7 @@ pub struct EvalFlags {
 }
 
 impl EvalFlags {
-    pub fn from_expression(&self) -> bool {
+    pub fn uses_expression(&self) -> bool {
         self.file.is_some() || self.expr.is_some()
     }
     pub fn config(&self, output: Output) -> EvalConfig {

@@ -38,9 +38,10 @@ let
     else if kind == "legacyPackages" && !request.legacy then { isLegacy = true; }
     else if builtins.elem kind grouped then children (leaf kind system) v
     else leaf kind system "default" v;
-  hydra = name: job:
+  hydra = depth: name: job:
     if (job.type or null) == "derivation" then leaf "hydraJobs" job.system name job
-    else children hydra job;
+    else if depth >= request.maxDepth then throw ("hydraJobs nesting limit exceeded at " + name)
+    else children (hydra (depth + 1)) job;
   machine = name: cfg:
     let system = cfg.pkgs.stdenv.system;
     in if !request.all && system != request.system then { filtered = true; }
@@ -48,7 +49,7 @@ let
       [ "shortDescription" ];
   inspect = kind: v:
     if builtins.hasAttr kind descriptions then children (systemOutput kind) v
-    else if kind == "hydraJobs" then children hydra v
+    else if kind == "hydraJobs" then children (hydra 0) v
     else if kind == "nixosConfigurations" then children machine v
     else if kind == "templates" then children (name: t:
       if request.check && (!(t ? path) || !(builtins.isString (t.description or null)))

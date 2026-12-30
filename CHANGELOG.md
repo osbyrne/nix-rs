@@ -5,6 +5,12 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 
 ## [Unreleased]
 
+### Changed
+- Sandbox workers isolate descriptors and reset signals before Linux namespace setup. Staged and Linux builds share deadline-aware log collection. Staged builds terminate the process group on exit. Builders receive rewritten structured attributes and generated file paths. Seatbelt allows loopback and build-directory Unix sockets.
+- Build verification scans references and hashes in one NAR pass. Private staging guards clean up failed outputs, and differing rebuilds preserve installed files and metadata.
+- Native builds use a shared critical-path heap, run callbacks outside the scheduler lock, box error payloads, retain partial keep-going reports, and share store metadata and derivation records. Backing-store failures and missing closure inputs now propagate. See [migration notes](docs/BREAKING_CHANGES.md).
+
+
 ### Added
 - Upgraded `nix-rs-store::cas` engine (`#![forbid(unsafe_code)]`) with SIMD BLAKE3, hardened sync/zstd security, and zero-copy FastCDC:
   - Replaced the 547-LOC pure-scalar `cas::blake3` implementation with the official SIMD `blake3` crate (AVX2/SSE4.1/NEON, zero C++).

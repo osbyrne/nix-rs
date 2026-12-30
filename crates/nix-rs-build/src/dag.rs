@@ -3,10 +3,7 @@
 
 use crate::error::{BuildError, BuildResult};
 use crate::store::LocalBuildStore;
-use nix_rs_core::{
-    derivation::Derivation,
-    StorePath,
-};
+use nix_rs_core::{derivation::Derivation, StorePath};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A root build target: a derivation store path plus the requested outputs.
@@ -40,7 +37,7 @@ impl BuildTarget {
 pub struct DrvNode {
     pub id: usize,
     pub drv_path: StorePath,
-    pub derivation: Derivation,
+    pub derivation: std::sync::Arc<Derivation>,
     pub requested_outputs: BTreeSet<String>,
     pub already_valid: bool,
     /// Indices of direct input derivations that must finish before this node builds.
@@ -94,15 +91,15 @@ impl BuildDag {
                 };
                 for out_name in &to_add {
                     if !node.derivation.outputs.contains_key(out_name) {
-                        return Err(BuildError::DerivationLoad {
+                        return Err(Box::new(BuildError::DerivationLoad {
                             path: drv_path.clone(),
                             reason: format!("derivation has no output named '{out_name}'"),
-                        });
+                        }));
                     }
                     node.requested_outputs.insert(out_name.clone());
                 }
-                let still_valid =
-                    !force_rebuild && all_outputs_valid(store, &node.derivation, &node.requested_outputs);
+                let still_valid = !force_rebuild
+                    && all_outputs_valid(store, &node.derivation, &node.requested_outputs)?;
                 if node.already_valid && !still_valid {
                     node.already_valid = false;
                     if !expanded[id] {
@@ -112,16 +109,16 @@ impl BuildDag {
                 return Ok(id);
             }
 
-            let drv = store.load_derivation(drv_path)?;
+            let drv = store.load_shared_derivation(drv_path)?;
             if drv
                 .input_drvs
                 .values()
                 .any(nix_rs_core::derivation::Input::has_dynamic_outputs)
             {
-                return Err(BuildError::UnsupportedDerivation {
+                return Err(Box::new(BuildError::UnsupportedDerivation {
                     drv_path: drv_path.clone(),
                     reason: "dynamic derivation outputs (xp-dyn-drv) are not yet supported".into(),
-                });
+                }));
             }
 
             let resolved_outputs: BTreeSet<String> = if requested.is_empty() {
@@ -129,17 +126,17 @@ impl BuildDag {
             } else {
                 for out_name in requested {
                     if !drv.outputs.contains_key(out_name) {
-                        return Err(BuildError::DerivationLoad {
+                        return Err(Box::new(BuildError::DerivationLoad {
                             path: drv_path.clone(),
                             reason: format!("derivation has no output named '{out_name}'"),
-                        });
+                        }));
                     }
                 }
                 requested.clone()
             };
 
             let already_valid =
-                !force_rebuild && all_outputs_valid(store, &drv, &resolved_outputs);
+                !force_rebuild && all_outputs_valid(store, &drv, &resolved_outputs)?;
 
             let id = nodes.len();
             nodes.push(DrvNode {
@@ -275,22 +272,22 @@ fn all_outputs_valid(
     store: &LocalBuildStore,
     drv: &Derivation,
     requested: &BTreeSet<String>,
-) -> bool {
+) -> BuildResult<bool> {
     if requested.is_empty() {
-        return false;
+        return Ok(false);
     }
     for name in requested {
         let Some(output) = drv.outputs.get(name) else {
-            return false;
+            return Ok(false);
         };
         let Some(path) = output.fixed_path() else {
-            return false;
+            return Ok(false);
         };
-        if !store.is_valid_path(path) {
-            return false;
+        if !store.is_valid_path(path)? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 fn detect_cycles(nodes: &[DrvNode]) -> BuildResult<()> {
@@ -325,7 +322,7 @@ fn detect_cycles(nodes: &[DrvNode]) -> BuildResult<()> {
                             .map(|&id| nodes[id].drv_path.clone())
                             .collect();
                         cycle.push(nodes[dep].drv_path.clone());
-                        return Err(BuildError::CycleDetected { cycle });
+                        return Err(Box::new(BuildError::CycleDetected { cycle }));
                     }
                     _ => {}
                 }

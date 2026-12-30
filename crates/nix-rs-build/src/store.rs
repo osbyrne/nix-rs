@@ -3,26 +3,15 @@
 //! `nix_rs_store::{StoreLayout, StoreDbWriter}`.
 
 use crate::error::{BuildError, BuildResult};
-use nix_rs_core::{derivation::Derivation, Hash, StorePath, DEFAULT_STORE_DIR};
-use nix_rs_store::{
-    ContentAddress, LocalStoreReader, StoreConfig, StoreDbWriter, StoreLayout, ValidPathInfo,
-};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use nix_rs_core::{derivation::Derivation, StorePath, DEFAULT_STORE_DIR};
+use nix_rs_store::{LocalStoreReader, StoreConfig, StoreDbWriter, StoreLayout};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Verified metadata for a realized output store path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BuiltPathInfo {
-    pub path: StorePath,
-    pub nar_hash: Hash,
-    pub nar_size: u64,
-    pub references: BTreeSet<StorePath>,
-    pub deriver: Option<StorePath>,
-    pub ca: Option<String>,
-}
+pub use nix_rs_store::{remove_path_force as remove_dir_all_force, ValidPathInfo as BuiltPathInfo};
 
 /// Read-only backing store (such as the host `/nix/store` on NixOS) used to
 /// locate pre-existing inputs and expand their transitive runtime closures.
@@ -40,12 +29,11 @@ pub struct BackingStore {
 /// - Resolving inputs and transitive closures across newly built paths, local store paths,
 ///   in-memory derivations, and read-only backing stores (such as the host NixOS `/nix/store`).
 pub struct LocalBuildStore {
-    store_dir: String,
-    physical_store_dir: PathBuf,
-    state_dir: Option<PathBuf>,
+    layout: StoreLayout,
+    persistent: bool,
     db_lock: Mutex<Option<StoreDbWriter>>,
     backing_stores: Vec<BackingStore>,
-    in_memory_drvs: RwLock<BTreeMap<StorePath, Derivation>>,
+    in_memory_drvs: RwLock<BTreeMap<StorePath, Arc<Derivation>>>,
     registered: RwLock<BTreeMap<StorePath, BuiltPathInfo>>,
 }
 
@@ -80,9 +68,8 @@ impl LocalBuildStore {
             .map_err(|e| BuildError::Store(e.to_string()))?;
 
         let mut store = Self {
-            store_dir: layout.store_dir,
-            physical_store_dir: layout.physical_store_dir,
-            state_dir: Some(layout.state_dir),
+            layout,
+            persistent: true,
             db_lock: Mutex::new(Some(writer)),
             backing_stores: Vec::new(),
             in_memory_drvs: RwLock::new(BTreeMap::new()),
@@ -109,9 +96,8 @@ impl LocalBuildStore {
             )
         })?;
         Ok(Self {
-            store_dir: store_dir.into(),
-            physical_store_dir,
-            state_dir: None,
+            layout: StoreLayout::new(store_dir, physical_store_dir, PathBuf::new()),
+            persistent: false,
             db_lock: Mutex::new(None),
             backing_stores: Vec::new(),
             in_memory_drvs: RwLock::new(BTreeMap::new()),
@@ -122,16 +108,25 @@ impl LocalBuildStore {
     /// Attach the host Nix store (`/nix/store` + read-only `/nix/var/nix/db/db.sqlite`
     /// if available) as a read-only backing store for input path resolution and
     /// transitive runtime closure expansion.
-    pub fn with_host_backing_store(mut self) -> Self {
-        let host_store_dir = PathBuf::from(&self.store_dir);
-        if host_store_dir.is_dir() && host_store_dir != self.physical_store_dir {
-            let reader = LocalStoreReader::open(StoreConfig::from_env()).ok();
+    pub fn with_host_backing_store(mut self) -> BuildResult<Self> {
+        let host_store_dir = PathBuf::from(&self.layout.store_dir);
+        if host_store_dir.is_dir() && host_store_dir != self.layout.physical_store_dir {
+            let config = StoreConfig::from_env();
+            let reader = if config
+                .db_path
+                .try_exists()
+                .map_err(|e| BuildError::io("checking host database", e))?
+            {
+                Some(LocalStoreReader::open(config).map_err(|e| BuildError::Store(e.to_string()))?)
+            } else {
+                None
+            };
             self.backing_stores.push(BackingStore {
                 physical_store_dir: host_store_dir,
                 reader,
             });
         }
-        self
+        Ok(self)
     }
 
     /// Attach an explicit read-only backing store directory (with optional `LocalStoreReader`).
@@ -148,36 +143,40 @@ impl LocalBuildStore {
     }
 
     pub fn store_dir(&self) -> &str {
-        &self.store_dir
+        &self.layout.store_dir
     }
 
     pub fn physical_store_dir(&self) -> &Path {
-        &self.physical_store_dir
+        &self.layout.physical_store_dir
     }
 
     pub fn state_dir(&self) -> Option<&Path> {
-        self.state_dir.as_deref()
+        self.persistent.then_some(self.layout.state_dir.as_path())
     }
 
     /// Map a logical `StorePath` to its destination path inside this store's physical directory.
     pub fn local_physical_path(&self, path: &StorePath) -> PathBuf {
-        self.physical_store_dir.join(path.base_name())
+        self.layout.physical_path(path)
     }
 
     /// Resolve a `StorePath` to an existing physical path on disk, checking the
     /// writable local store first, then any attached read-only backing stores.
     pub fn resolve_physical_path(&self, path: &StorePath) -> Option<PathBuf> {
+        self.try_resolve_physical_path(path).ok().flatten()
+    }
+
+    fn try_resolve_physical_path(&self, path: &StorePath) -> BuildResult<Option<PathBuf>> {
         let local = self.local_physical_path(path);
-        if fs::symlink_metadata(&local).is_ok() {
-            return Some(local);
+        if present(&local)? {
+            return Ok(Some(local));
         }
         for backing in &self.backing_stores {
             let candidate = backing.physical_store_dir.join(path.base_name());
-            if fs::symlink_metadata(&candidate).is_ok() {
-                return Some(candidate);
+            if present(&candidate)? {
+                return Ok(Some(candidate));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Insert an in-memory derivation so it can be scheduled without writing a `.drv`
@@ -186,7 +185,7 @@ impl LocalBuildStore {
         self.in_memory_drvs
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(path, drv);
+            .insert(path, Arc::new(drv));
     }
 
     /// Write a derivation ATerm into the local physical store and register it in memory.
@@ -197,7 +196,7 @@ impl LocalBuildStore {
             // a partially written file or overwrite another publisher's result.
             let publish = || -> std::io::Result<()> {
                 use std::io::Write;
-                let mut tmp = tempfile::NamedTempFile::new_in(&self.physical_store_dir)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&self.layout.physical_store_dir)?;
                 tmp.write_all(&drv.serialize())?;
                 tmp.as_file()
                     .set_permissions(fs::Permissions::from_mode(0o444))?;
@@ -215,6 +214,10 @@ impl LocalBuildStore {
 
     /// Load a derivation by its store path (in-memory cache -> local store -> backing stores).
     pub fn load_derivation(&self, path: &StorePath) -> BuildResult<Derivation> {
+        self.load_shared_derivation(path).map(|drv| (*drv).clone())
+    }
+
+    pub fn load_shared_derivation(&self, path: &StorePath) -> BuildResult<Arc<Derivation>> {
         if let Some(drv) = self
             .in_memory_drvs
             .read()
@@ -224,59 +227,58 @@ impl LocalBuildStore {
         {
             return Ok(drv);
         }
-        let phys = self.resolve_physical_path(path).ok_or_else(|| {
-            BuildError::DerivationLoad {
-                path: path.clone(),
-                reason: "derivation file not found in local or backing stores".into(),
-            }
-        })?;
+        let phys =
+            self.try_resolve_physical_path(path)?
+                .ok_or_else(|| BuildError::DerivationLoad {
+                    path: path.clone(),
+                    reason: "derivation file not found in local or backing stores".into(),
+                })?;
         let bytes = fs::read(&phys).map_err(|e| BuildError::DerivationLoad {
             path: path.clone(),
             reason: e.to_string(),
         })?;
-        let drv = Derivation::parse_in(&self.store_dir, &bytes).map_err(|reason| {
+        let drv = Derivation::parse_in(&self.layout.store_dir, &bytes).map_err(|reason| {
             BuildError::DerivationLoad {
                 path: path.clone(),
                 reason,
             }
         })?;
-        self.in_memory_drvs
+        let mut cache = self
+            .in_memory_drvs
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.clone(), drv.clone());
-        Ok(drv)
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(cache
+            .entry(path.clone())
+            .or_insert_with(|| Arc::new(drv))
+            .clone())
     }
 
     /// Check whether a store path is already valid and present on disk.
-    pub fn is_valid_path(&self, path: &StorePath) -> bool {
-        if self
-            .registered
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(path)
-            && fs::symlink_metadata(self.local_physical_path(path)).is_ok()
+    pub fn is_valid_path(&self, path: &StorePath) -> BuildResult<bool> {
+        if (!self.persistent
+            || self
+                .registered
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(path))
+            && present(&self.local_physical_path(path))?
         {
-            return true;
+            return Ok(true);
         }
         for backing in &self.backing_stores {
-            let phys = backing.physical_store_dir.join(path.base_name());
-            if fs::symlink_metadata(&phys).is_err() {
-                continue;
-            }
-            if let Some(reader) = &backing.reader {
-                if reader.is_valid_path(path).unwrap_or(false) {
-                    return true;
+            if present(&backing.physical_store_dir.join(path.base_name()))? {
+                if let Some(reader) = &backing.reader {
+                    if !reader
+                        .is_valid_path(path)
+                        .map_err(|e| BuildError::Store(e.to_string()))?
+                    {
+                        continue;
+                    }
                 }
-            } else {
-                return true;
+                return Ok(true);
             }
         }
-        // If no SQLite DB is attached, treat existing physical paths in the local store as valid.
-        if self.state_dir.is_none() && fs::symlink_metadata(self.local_physical_path(path)).is_ok()
-        {
-            return true;
-        }
-        false
+        Ok(false)
     }
 
     /// Query verified metadata for a locally built/registered store path.
@@ -290,116 +292,36 @@ impl LocalBuildStore {
 
     /// Register a verified output in memory and (if configured) in the local SQLite store DB.
     pub fn register_output(&self, info: BuiltPathInfo) -> BuildResult<()> {
-        self.register_outputs_with_meta(&[(info, true, None)])
+        self.register_outputs(&[info])
     }
 
-    /// Register a batch of verified local outputs in a single SQLite transaction,
-    /// handling arbitrary reference graphs (including self-references and
-    /// references to backing-store paths) cleanly.
     pub fn register_outputs(&self, infos: &[BuiltPathInfo]) -> BuildResult<()> {
-        let entries: Vec<(BuiltPathInfo, bool, Option<String>)> = infos
-            .iter()
-            .cloned()
-            .map(|info| (info, true, None))
-            .collect();
-        self.register_outputs_with_meta(&entries)
+        if infos.is_empty() {
+            return Ok(());
+        }
+        let _gc = self
+            .persistent
+            .then(|| self.layout.lock_shared())
+            .transpose()
+            .map_err(|e| BuildError::Store(e.to_string()))?;
+        let mut db = self.db_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = db.as_mut() {
+            writer
+                .register_valid_paths(infos)
+                .map_err(|e| BuildError::Store(e.to_string()))?;
+        }
+        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
+        for info in infos {
+            reg.insert(info.path.clone(), info.clone());
+        }
+        Ok(())
     }
 
-    /// Register verified binary-cache-substituted store paths (including their
-    /// signed `NarHash`, `NarSize`, `References`, `Deriver`, `CA`, and `Sig`)
-    /// in a single SQLite transaction and in memory.
     pub fn register_substituted_from_narinfo(
         &self,
         narinfos: &[nix_rs_store::NarInfo],
     ) -> BuildResult<()> {
-        if narinfos.is_empty() {
-            return Ok(());
-        }
-        let mut entries = Vec::with_capacity(narinfos.len());
-        for ni in narinfos {
-            let info = BuiltPathInfo {
-                path: ni.path.clone(),
-                nar_hash: ni.nar_hash,
-                nar_size: ni.nar_size,
-                references: ni.references.clone(),
-                deriver: ni.deriver.clone(),
-                ca: ni.ca.map(|c| c.to_nix_string()),
-            };
-            let sig = if ni.signature.is_empty() {
-                None
-            } else {
-                Some(ni.signature.clone())
-            };
-            entries.push((info, false, sig));
-        }
-        self.register_outputs_with_meta(&entries)
-    }
-
-    fn register_outputs_with_meta(
-        &self,
-        entries: &[(BuiltPathInfo, bool, Option<String>)],
-    ) -> BuildResult<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-
-        let mut valid_entries: Vec<ValidPathInfo> = Vec::with_capacity(entries.len());
-        for (info, ultimate, sig) in entries {
-            let mut signatures = BTreeSet::new();
-            if let Some(s) = sig {
-                if !s.is_empty() {
-                    signatures.insert(s.clone());
-                }
-            }
-            let ca = match info.ca.as_deref() {
-                Some(raw) if !raw.is_empty() => {
-                    Some(ContentAddress::parse(raw).map_err(BuildError::Store)?)
-                }
-                _ => None,
-            };
-            valid_entries.push(ValidPathInfo {
-                path: info.path.clone(),
-                nar_hash: info.nar_hash,
-                nar_size: info.nar_size,
-                registration_time: 0,
-                deriver: info.deriver.clone(),
-                references: info.references.clone(),
-                ultimate: *ultimate,
-                signatures,
-                ca,
-                provenance: None,
-                has_provenance_field: false,
-            });
-        }
-
-        {
-            let _gc_lock = match &self.state_dir {
-                Some(sd) => {
-                    let layout = StoreLayout::new(
-                        self.store_dir.clone(),
-                        self.physical_store_dir.clone(),
-                        sd.clone(),
-                    );
-                    Some(
-                        layout
-                            .lock_shared()
-                            .map_err(|e| BuildError::Store(e.to_string()))?,
-                    )
-                }
-                None => None,
-            };
-            let mut db_guard = self.db_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(writer) = db_guard.as_mut() {
-                writer
-                    .register_valid_paths(&valid_entries)
-                    .map_err(|e| BuildError::Store(e.to_string()))?;
-            }
-        }
-        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
-        for (info, _, _) in entries {
-            reg.insert(info.path.clone(), info.clone());
-        }
-        Ok(())
+        self.register_outputs(&narinfos.iter().map(BuiltPathInfo::from).collect::<Vec<_>>())
     }
 
     /// Compute the complete transitive runtime closure of `roots` across both
@@ -411,6 +333,25 @@ impl LocalBuildStore {
         &self,
         roots: impl IntoIterator<Item = StorePath>,
     ) -> BuildResult<BTreeMap<StorePath, PathBuf>> {
+        self.closure_for(None, roots)
+    }
+
+    pub(crate) fn closure_for(
+        &self,
+        drv: Option<&StorePath>,
+        roots: impl IntoIterator<Item = StorePath>,
+    ) -> BuildResult<BTreeMap<StorePath, PathBuf>> {
+        let resolve = |path: &StorePath| {
+            self.try_resolve_physical_path(path)?.ok_or_else(|| {
+                Box::new(match drv {
+                    Some(drv_path) => BuildError::MissingInput {
+                        drv_path: drv_path.clone(),
+                        input: path.clone(),
+                    },
+                    None => BuildError::Store(format!("missing closure path '{path}'")),
+                })
+            })
+        };
         let mut visited: BTreeMap<StorePath, PathBuf> = BTreeMap::new();
         let mut queue: VecDeque<StorePath> = VecDeque::new();
         for root in roots {
@@ -424,12 +365,7 @@ impl LocalBuildStore {
                 if visited.contains_key(&path) {
                     continue;
                 }
-                if let Some(phys) = self.resolve_physical_path(&path) {
-                    visited.insert(path.clone(), phys);
-                } else {
-                    // Caller validates required inputs separately; skip unknown paths here.
-                    continue;
-                }
+                visited.insert(path.clone(), resolve(&path)?);
 
                 // Check locally registered references first.
                 let local_refs = self
@@ -455,19 +391,18 @@ impl LocalBuildStore {
                     let Some(reader) = &backing.reader else {
                         continue;
                     };
-                    if let Ok(closure) = reader.query_closure(&backing_query) {
-                        for (p, info) in closure {
-                            if !visited.contains_key(&p) {
-                                if let Some(phys) = self.resolve_physical_path(&p) {
-                                    visited.insert(p.clone(), phys);
-                                }
-                            }
-                            for r in info.references {
-                                if !visited.contains_key(&r) {
-                                    queue.push_back(r);
-                                }
-                            }
+                    let closure = reader
+                        .query_closure(&backing_query)
+                        .map_err(|e| BuildError::Store(e.to_string()))?;
+                    for (p, info) in closure {
+                        if !visited.contains_key(&p) {
+                            visited.insert(p.clone(), resolve(&p)?);
                         }
+                        queue.extend(
+                            info.references
+                                .into_iter()
+                                .filter(|r| !visited.contains_key(r)),
+                        );
                     }
                 }
             }
@@ -482,23 +417,10 @@ impl LocalBuildStore {
             return Ok(());
         };
         let loaded = writer
-            .load_all_valid_paths(&self.store_dir)
+            .load_all_valid_paths(&self.layout.store_dir)
             .map_err(|e| BuildError::Store(e.to_string()))?;
 
-        let mut reg = self.registered.write().unwrap_or_else(|e| e.into_inner());
-        for (path, info) in loaded {
-            reg.insert(
-                path.clone(),
-                BuiltPathInfo {
-                    path,
-                    nar_hash: info.nar_hash,
-                    nar_size: info.nar_size,
-                    references: info.references,
-                    deriver: info.deriver,
-                    ca: info.ca.map(|c| c.to_nix_string()),
-                },
-            );
-        }
+        *self.registered.get_mut().unwrap_or_else(|e| e.into_inner()) = loaded;
         Ok(())
     }
 }
@@ -506,18 +428,23 @@ impl LocalBuildStore {
 /// Shared handle to a `LocalBuildStore`.
 pub type SharedBuildStore = Arc<LocalBuildStore>;
 
-/// Recursively remove a directory tree even if it contains read-only
-/// subdirectories or files (e.g., canonicalized `0o555` / `0o444` store outputs
-/// or builder-created read-only artifacts).
-pub fn remove_dir_all_force(path: &Path) -> std::io::Result<()> {
-    nix_rs_store::remove_path_force(path)
+fn present(path: &Path) -> BuildResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Box::new(BuildError::io(
+            format!("checking {}", path.display()),
+            e,
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix_rs_core::make_text_path;
+    use nix_rs_core::{make_text_path, Hash};
     use nix_rs_store::NarInfo;
+    use std::collections::BTreeSet;
 
     #[test]
     fn batch_substituted_registration_preserves_internal_and_external_refs_across_reopen() {
@@ -573,15 +500,15 @@ mod tests {
             store
                 .register_substituted_from_narinfo(&[top_ni, dep_ni])
                 .unwrap();
-            assert!(store.is_valid_path(&top_sp));
-            assert!(store.is_valid_path(&dep_sp));
+            assert!(store.is_valid_path(&top_sp).unwrap());
+            assert!(store.is_valid_path(&dep_sp).unwrap());
         }
 
         // Reopen from SQLite DB in a fresh LocalBuildStore with the read-only backing store.
         let reopened = LocalBuildStore::open_local_root(&root)
             .unwrap()
             .with_backing_store(&backing_dir, None);
-        assert!(reopened.is_valid_path(&top_sp));
+        assert!(reopened.is_valid_path(&top_sp).unwrap());
         let info = reopened.query_built_info(&top_sp).unwrap();
         assert!(info.references.contains(&dep_sp));
         assert!(info.references.contains(&ext_sp));

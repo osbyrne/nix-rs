@@ -6,7 +6,7 @@ use std::io;
 use std::time::Duration;
 
 /// Result alias for build operations.
-pub type BuildResult<T> = Result<T, BuildError>;
+pub type BuildResult<T> = Result<T, Box<BuildError>>;
 
 /// Errors produced during derivation loading, DAG scheduling, sandbox execution,
 /// or output verification.
@@ -73,6 +73,8 @@ pub enum BuildError {
         drv_path: StorePath,
     },
     Multiple(Vec<(StorePath, BuildError)>),
+    /// Independent work completed despite errors under --keep-going.
+    Partial(Box<crate::scheduler::BuildReport>),
 }
 
 impl BuildError {
@@ -188,15 +190,18 @@ impl fmt::Display for BuildError {
             ),
             Self::Store(msg) => write!(f, "store error: {msg}"),
             Self::Cancelled { drv_path } => write!(f, "build of '{drv_path}' was cancelled"),
-            Self::Multiple(errors) => {
-                writeln!(f, "{} derivation build(s) failed:", errors.len())?;
-                for (drv, err) in errors {
-                    writeln!(f, "  - {drv}: {err}")?;
-                }
-                Ok(())
-            }
+            Self::Multiple(errors) => format_errors(f, errors),
+            Self::Partial(report) => format_errors(f, &report.failed),
         }
     }
+}
+
+fn format_errors(f: &mut fmt::Formatter<'_>, errors: &[(StorePath, BuildError)]) -> fmt::Result {
+    writeln!(f, "{} derivation build(s) failed:", errors.len())?;
+    for (drv, err) in errors {
+        writeln!(f, "  - {drv}: {err}")?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for BuildError {
@@ -208,8 +213,25 @@ impl std::error::Error for BuildError {
     }
 }
 
-fn last_lines(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+fn last_lines(text: &str, max_lines: usize) -> &str {
+    if max_lines == 0 {
+        return "";
+    }
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    match text.rmatch_indices('\n').nth(max_lines - 1) {
+        Some((index, _)) => &text[index + 1..],
+        None => text,
+    }
+}
+
+#[test]
+fn log_tail_borrows_only_the_requested_lines() {
+    assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc");
+    assert_eq!(last_lines("a\nb\nc", 1), "c");
+    assert_eq!(last_lines("a\nb\n\n", 1), "");
+    assert_eq!(last_lines("a\n", 0), "");
+    assert_eq!(last_lines("hello\r\n", 2), "hello");
 }

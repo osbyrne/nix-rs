@@ -1,6 +1,8 @@
+#[cfg(target_os = "linux")]
+use nix_rs_build::BuildEvent;
 use nix_rs_build::{
-    hash_nar_with_size, BuildConfig, BuildError, BuildScheduler, BuildTarget,
-    LocalBuildStore, SandboxMode,
+    hash_nar_with_size, BuildConfig, BuildError, BuildScheduler, BuildTarget, LocalBuildStore,
+    SandboxMode,
 };
 use nix_rs_core::{
     derivation::{
@@ -10,8 +12,6 @@ use nix_rs_core::{
     make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, Hash, StorePath,
     DEFAULT_STORE_DIR,
 };
-#[cfg(target_os = "linux")]
-use nix_rs_build::BuildEvent;
 #[cfg(target_os = "linux")]
 use nix_rs_store::{LocalStoreReader, StoreConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,8 +55,7 @@ fn make_pure_drv(
         env: BTreeMap::new(),
     };
     drv.env.insert(b"name".to_vec(), name.as_bytes().to_vec());
-    drv.env
-        .insert(b"system".to_vec(), TEST_SYSTEM.to_vec());
+    drv.env.insert(b"system".to_vec(), TEST_SYSTEM.to_vec());
     drv.env.insert(b"builder".to_vec(), b"/bin/sh".to_vec());
     for (k, v) in extra_env {
         drv.env.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
@@ -76,7 +75,9 @@ fn make_pure_drv(
     }
 
     let modulo = drv
-        .hash_modulo(true, |p| store.load_derivation(p).map_err(|e| e.to_string()))
+        .hash_modulo(true, |p| {
+            store.load_derivation(p).map_err(|e| e.to_string())
+        })
         .expect("hash_modulo failed");
     let HashModulo::Regular(hash) = modulo else {
         panic!("expected Regular HashModulo");
@@ -143,10 +144,7 @@ fn make_fod_drv(
             (b"system".to_vec(), TEST_SYSTEM.to_vec()),
             (b"builder".to_vec(), b"/bin/sh".to_vec()),
             (b"out".to_vec(), out_path.as_str().as_bytes().to_vec()),
-            (
-                b"outputHash".to_vec(),
-                expected_hash.to_hex().into_bytes(),
-            ),
+            (b"outputHash".to_vec(), expected_hash.to_hex().into_bytes()),
             (
                 b"outputHashAlgo".to_vec(),
                 expected_hash.algorithm().as_bytes().to_vec(),
@@ -168,9 +166,7 @@ fn make_fod_drv(
 }
 
 fn dir_entry_count(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .map(|it| it.count())
-        .unwrap_or(0)
+    fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -193,7 +189,8 @@ fn linux_sandbox_isolates_mount_pid_net_user_uts_ipc_namespaces() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     // Seed a synthetic input source file in the local store so we can verify RO bind-mounting.
@@ -408,7 +405,8 @@ in derived
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     let mut cfg = BuildConfig::default();
@@ -433,14 +431,8 @@ in derived
         let native_phys = store.local_physical_path(sp);
         let (up_hash, up_size) = hash_nar_with_size(&upstream_phys).unwrap();
         let (nat_hash, nat_size) = hash_nar_with_size(&native_phys).unwrap();
-        assert_eq!(
-            nat_hash, up_hash,
-            "NAR SHA-256 mismatch for output '{sp}'"
-        );
-        assert_eq!(
-            nat_size, up_size,
-            "NAR size mismatch for output '{sp}'"
-        );
+        assert_eq!(nat_hash, up_hash, "NAR SHA-256 mismatch for output '{sp}'");
+        assert_eq!(nat_size, up_size, "NAR size mismatch for output '{sp}'");
     }
 
     // Verify our local SQLite DB is readable by `nix-rs-store::LocalStoreReader`!
@@ -450,7 +442,8 @@ in derived
             .query_path_info(sp)
             .unwrap()
             .expect("built path must be registered in local SQLite DB");
-        let (expected_hash, expected_size) = hash_nar_with_size(&store.local_physical_path(sp)).unwrap();
+        let (expected_hash, expected_size) =
+            hash_nar_with_size(&store.local_physical_path(sp)).unwrap();
         assert_eq!(info.nar_hash.to_sri(), expected_hash.to_sri());
         assert_eq!(info.nar_size, expected_size);
         assert_eq!(info.deriver.as_ref(), Some(&drv_path));
@@ -467,7 +460,8 @@ fn parallel_diamond_dag_runs_concurrently_and_skips_valid_outputs() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     // base -> [branch-0, branch-1, branch-2, branch-3] -> join
@@ -514,10 +508,8 @@ fn parallel_diamond_dag_runs_concurrently_and_skips_valid_outputs() {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let join_deps: Vec<(&StorePath, &[&str])> = branch_drvs
-        .iter()
-        .map(|d| (d, &["out"][..]))
-        .collect();
+    let join_deps: Vec<(&StorePath, &[&str])> =
+        branch_drvs.iter().map(|d| (d, &["out"][..])).collect();
     let (join_drv, _, join_outs) = make_pure_drv(
         &store,
         "dag-join",
@@ -580,10 +572,8 @@ fn cycle_detection_reports_exact_cycle() {
     let store_tmp = TempDir::new().unwrap();
     let store = LocalBuildStore::open_local_root(store_tmp.path()).unwrap();
 
-    let drv_a_path =
-        make_text_path(DEFAULT_STORE_DIR, "cycle-a.drv", b"cycle-a", &[]).unwrap();
-    let drv_b_path =
-        make_text_path(DEFAULT_STORE_DIR, "cycle-b.drv", b"cycle-b", &[]).unwrap();
+    let drv_a_path = make_text_path(DEFAULT_STORE_DIR, "cycle-a.drv", b"cycle-a", &[]).unwrap();
+    let drv_b_path = make_text_path(DEFAULT_STORE_DIR, "cycle-b.drv", b"cycle-b", &[]).unwrap();
     let out_a = make_text_path(DEFAULT_STORE_DIR, "cycle-a", b"out-a", &[]).unwrap();
     let out_b = make_text_path(DEFAULT_STORE_DIR, "cycle-b", b"out-b", &[]).unwrap();
 
@@ -608,7 +598,7 @@ fn cycle_detection_reports_exact_cycle() {
     store.insert_derivation(drv_a_path.clone(), drv_a);
     store.insert_derivation(drv_b_path.clone(), drv_b);
 
-    let err = nix_rs_build::BuildDag::resolve(
+    let err = *nix_rs_build::BuildDag::resolve(
         &store,
         &[BuildTarget::all_outputs(drv_a_path.clone())],
         false,
@@ -632,7 +622,8 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     let mut cfg = BuildConfig::default();
@@ -669,7 +660,7 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
         fail_script,
         &extra_env,
     );
-    let err = scheduler
+    let err = *scheduler
         .build(&[BuildTarget::all_outputs(fail_drv)])
         .unwrap_err();
     match err {
@@ -680,8 +671,12 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
         } => assert!(log.contains("fatal-build-diagnostic")),
         other => panic!("expected BuilderFailed(42), got {other:?}"),
     }
-    assert!(!store.is_valid_path(&fail_outs["out"]));
-    assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after failure");
+    assert!(!store.is_valid_path(&fail_outs["out"]).unwrap());
+    assert_eq!(
+        dir_entry_count(work_tmp.path()),
+        0,
+        "leaked temp dir after failure"
+    );
 
     // 2. Exits 0 without creating declared `$out`.
     let (missing_drv, _, missing_outs) = make_pure_drv(
@@ -693,12 +688,19 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
         "echo forgot-to-write-out",
         &[],
     );
-    let err = scheduler
+    let err = *scheduler
         .build(&[BuildTarget::all_outputs(missing_drv)])
         .unwrap_err();
-    assert!(matches!(err, BuildError::MissingOutput { .. }), "got {err:?}");
-    assert!(!store.is_valid_path(&missing_outs["out"]));
-    assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after missing output");
+    assert!(
+        matches!(err, BuildError::MissingOutput { .. }),
+        "got {err:?}"
+    );
+    assert!(!store.is_valid_path(&missing_outs["out"]).unwrap());
+    assert_eq!(
+        dir_entry_count(work_tmp.path()),
+        0,
+        "leaked temp dir after missing output"
+    );
 
     // 3. Rejects special files (FIFO) produced in `$out`.
     if let Some(cu) = find_host_coreutils_store_path() {
@@ -712,15 +714,19 @@ fn handles_build_failures_missing_outputs_and_cleans_readonly_temp_dirs() {
             "mkdir -p \"$out\" && mkfifo \"$out/bad-pipe\"",
             &[("PATH", &cu_path)],
         );
-        let err = scheduler
+        let err = *scheduler
             .build(&[BuildTarget::all_outputs(fifo_drv)])
             .unwrap_err();
         assert!(
             matches!(err, BuildError::InvalidOutput { .. }),
             "expected InvalidOutput for FIFO, got {err:?}"
         );
-        assert!(!store.is_valid_path(&fifo_outs["out"]));
-        assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after FIFO rejection");
+        assert!(!store.is_valid_path(&fifo_outs["out"]).unwrap());
+        assert_eq!(
+            dir_entry_count(work_tmp.path()),
+            0,
+            "leaked temp dir after FIFO rejection"
+        );
     }
 }
 
@@ -732,7 +738,8 @@ fn handles_wall_clock_and_silence_timeouts_with_clean_teardown() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     // 1. Wall-clock timeout with background subshell (verifying PID namespace kills grandchildren).
@@ -753,7 +760,7 @@ fn handles_wall_clock_and_silence_timeouts_with_clean_teardown() {
     let scheduler = BuildScheduler::new(Arc::clone(&store), cfg);
 
     let t0 = Instant::now();
-    let err = scheduler
+    let err = *scheduler
         .build(&[BuildTarget::all_outputs(hang_drv)])
         .unwrap_err();
     let elapsed = t0.elapsed();
@@ -762,12 +769,18 @@ fn handles_wall_clock_and_silence_timeouts_with_clean_teardown() {
         "timeout took too long: {elapsed:?}"
     );
     match err {
-        BuildError::TimedOut { silent: false, log, .. } => {
+        BuildError::TimedOut {
+            silent: false, log, ..
+        } => {
             assert!(log.contains("starting-infinite-loop"));
         }
         other => panic!("expected wall-clock TimedOut, got {other:?}"),
     }
-    assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after timeout");
+    assert_eq!(
+        dir_entry_count(work_tmp.path()),
+        0,
+        "leaked temp dir after timeout"
+    );
 
     // 2. Silence timeout (produces initial output then goes silent).
     let (silent_drv, _, _) = make_pure_drv(
@@ -785,16 +798,22 @@ fn handles_wall_clock_and_silence_timeouts_with_clean_teardown() {
     silent_cfg.sandbox.work_dir = Some(work_tmp.path().to_path_buf());
     let silent_sched = BuildScheduler::new(Arc::clone(&store), silent_cfg);
 
-    let err = silent_sched
+    let err = *silent_sched
         .build(&[BuildTarget::all_outputs(silent_drv)])
         .unwrap_err();
     match err {
-        BuildError::TimedOut { silent: true, log, .. } => {
+        BuildError::TimedOut {
+            silent: true, log, ..
+        } => {
             assert!(log.contains("initial-heartbeat"));
         }
         other => panic!("expected silence TimedOut, got {other:?}"),
     }
-    assert_eq!(dir_entry_count(work_tmp.path()), 0, "leaked temp dir after silence timeout");
+    assert_eq!(
+        dir_entry_count(work_tmp.path()),
+        0,
+        "leaked temp dir after silence timeout"
+    );
 }
 
 #[test]
@@ -805,7 +824,8 @@ fn fail_fast_cancels_siblings_while_keep_going_finishes_independent_builds() {
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
 
     let (bad_drv, _, _) = make_pure_drv(
@@ -833,13 +853,19 @@ fn fail_fast_cancels_siblings_while_keep_going_finishes_independent_builds() {
     ff_cfg.keep_going = false;
     ff_cfg.sandbox.work_dir = Some(work_tmp.path().to_path_buf());
     let ff_sched = BuildScheduler::new(Arc::clone(&store), ff_cfg);
-    let err = ff_sched
+    let err = *ff_sched
         .build(&[
             BuildTarget::all_outputs(bad_drv.clone()),
             BuildTarget::all_outputs(slow_drv.clone()),
         ])
         .unwrap_err();
-    assert!(matches!(err, BuildError::BuilderFailed { exit_code: Some(7), .. }));
+    assert!(matches!(
+        err,
+        BuildError::BuilderFailed {
+            exit_code: Some(7),
+            ..
+        }
+    ));
     assert_eq!(dir_entry_count(work_tmp.path()), 0);
 
     // 2. `--keep-going` lets `slow_drv` finish and publish even though `bad_drv` fails.
@@ -849,15 +875,30 @@ fn fail_fast_cancels_siblings_while_keep_going_finishes_independent_builds() {
     kg_cfg.force_rebuild = true;
     kg_cfg.sandbox.work_dir = Some(work_tmp.path().to_path_buf());
     let kg_sched = BuildScheduler::new(Arc::clone(&store), kg_cfg);
-    let err = kg_sched
+    let err = *kg_sched
         .build(&[
             BuildTarget::all_outputs(bad_drv),
-            BuildTarget::all_outputs(slow_drv),
+            BuildTarget::all_outputs(slow_drv.clone()),
         ])
         .unwrap_err();
-    assert!(matches!(err, BuildError::BuilderFailed { exit_code: Some(7), .. }));
+    let BuildError::Partial(report) = err else {
+        panic!("missing partial report: {err:?}")
+    };
+    assert!(matches!(
+        report.failed.as_slice(),
+        [(
+            _,
+            BuildError::BuilderFailed {
+                exit_code: Some(7),
+                ..
+            }
+        )]
+    ));
+    assert!(report.built.contains_key(&slow_drv));
+    assert_eq!(report.resolved_targets.len(), 1);
+    assert_eq!(report.resolved_targets[&slow_drv], slow_outs);
     assert!(
-        store.is_valid_path(&slow_outs["out"]),
+        store.is_valid_path(&slow_outs["out"]).unwrap(),
         "keep_going must still build and register independent sibling derivation"
     );
     assert_eq!(dir_entry_count(work_tmp.path()), 0);
@@ -871,7 +912,8 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
     let store = Arc::new(
         LocalBuildStore::open_local_root(store_tmp.path())
             .unwrap()
-            .with_host_backing_store(),
+            .with_host_backing_store()
+            .unwrap(),
     );
     let mut cfg = BuildConfig::default();
     cfg.sandbox.work_dir = Some(work_tmp.path().to_path_buf());
@@ -891,7 +933,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         .build(&[BuildTarget::all_outputs(fod_ok_drv)])
         .expect("matching FOD should succeed");
     assert_eq!(rep.built.len(), 1);
-    assert!(store.is_valid_path(&fod_ok_out));
+    assert!(store.is_valid_path(&fod_ok_out).unwrap());
     assert!(store.query_built_info(&fod_ok_out).unwrap().ca.is_some());
 
     // 2. Flat fixed-output derivation: mismatched hash is rejected and NOT published.
@@ -902,11 +944,14 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         Hash::sha256(b"expected-something-else"),
         "printf 'wrong-bytes' > \"$out\"",
     );
-    let err = scheduler
+    let err = *scheduler
         .build(&[BuildTarget::all_outputs(fod_bad_drv)])
         .unwrap_err();
-    assert!(matches!(err, BuildError::OutputHashMismatch { .. }), "got {err:?}");
-    assert!(!store.is_valid_path(&fod_bad_out));
+    assert!(
+        matches!(err, BuildError::OutputHashMismatch { .. }),
+        "got {err:?}"
+    );
+    assert!(!store.is_valid_path(&fod_bad_out).unwrap());
 
     // 3. disallowedReferences catches forbidden store reference.
     let (disallowed_drv, _, disallowed_outs) = make_pure_drv(
@@ -918,14 +963,14 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         &format!("printf 'leaks %s\\n' '{}' > \"$out\"", fod_ok_out.as_str()),
         &[("disallowedReferences", fod_ok_out.as_str())],
     );
-    let err = scheduler
+    let err = *scheduler
         .build(&[BuildTarget::all_outputs(disallowed_drv)])
         .unwrap_err();
     assert!(
         matches!(err, BuildError::DisallowedReference { ref reference, .. } if reference == &fod_ok_out),
         "got {err:?}"
     );
-    assert!(!store.is_valid_path(&disallowed_outs["out"]));
+    assert!(!store.is_valid_path(&disallowed_outs["out"]).unwrap());
 
     // 4. passAsFile + __json (__structuredAttrs).
     let (paf_drv, _, paf_outs) = make_pure_drv(
@@ -997,7 +1042,10 @@ fn seatbelt_restricts_host_access_and_publishes_verified_outputs() {
         &[],
         &[input],
         script,
-        &[("input", input_file.to_str().unwrap()), ("secret", secret.to_str().unwrap())],
+        &[
+            ("input", input_file.to_str().unwrap()),
+            ("secret", secret.to_str().unwrap()),
+        ],
     );
     let (fixed, fixed_out) = make_fod_drv(
         &store,
@@ -1011,15 +1059,407 @@ fn seatbelt_restricts_host_access_and_publishes_verified_outputs() {
     config.sandbox.work_dir = Some(work.path().to_owned());
     config.sandbox.allow_network_for_fixed_output = true;
     let report = BuildScheduler::new(Arc::clone(&store), config)
-        .build(&[BuildTarget::all_outputs(drv.clone()), BuildTarget::all_outputs(fixed)])
+        .build(&[
+            BuildTarget::all_outputs(drv.clone()),
+            BuildTarget::all_outputs(fixed),
+        ])
         .unwrap();
     assert!(report.built[&drv].log.contains("seatbelt-ok"));
     let out = store.local_physical_path(&outputs["out"]);
     assert_eq!(fs::read(&out).unwrap(), b"allowed");
     assert_eq!(out.metadata().unwrap().mode() & 0o777, 0o444);
-    assert_eq!(hash_nar_with_size(&out).unwrap().0, report.built[&drv].outputs["out"].nar_hash);
-    assert_eq!(fs::read(store.local_physical_path(&fixed_out)).unwrap(), b"fixed");
+    assert_eq!(
+        hash_nar_with_size(&out).unwrap().0,
+        report.built[&drv].outputs["out"].nar_hash
+    );
+    assert_eq!(
+        fs::read(store.local_physical_path(&fixed_out)).unwrap(),
+        b"fixed"
+    );
     assert_eq!(fs::read(input_file).unwrap(), b"allowed\n");
     assert_eq!(fs::read(secret).unwrap(), b"private\n");
     assert_eq!(dir_entry_count(work.path()), 0);
+}
+
+#[test]
+fn missing_transitive_input_is_reported_before_launch() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let root = make_text_path(DEFAULT_STORE_DIR, "root", b"root", &[]).unwrap();
+    let missing = make_text_path(DEFAULT_STORE_DIR, "missing", b"", &[]).unwrap();
+    fs::write(store.local_physical_path(&root), b"root").unwrap();
+    let mut info = nix_rs_build::BuiltPathInfo::local(root.clone(), Hash::sha256(b"root"), 4);
+    info.references.insert(missing.clone());
+    store.register_output(info).unwrap();
+    let (drv, _, _) = make_pure_drv(
+        &store,
+        "missing-transitive",
+        &["out"],
+        &[],
+        &[root],
+        "exit 42",
+        &[],
+    );
+    let err = *BuildScheduler::new(store, BuildConfig::default())
+        .build(&[BuildTarget::all_outputs(drv)])
+        .unwrap_err();
+    assert!(matches!(err, BuildError::MissingInput { input, .. } if input == missing));
+}
+
+#[test]
+fn completion_hooks_can_wait_for_a_peer() {
+    use std::sync::{Condvar, Mutex};
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let targets: Vec<_> = ["hook-a", "hook-b"]
+        .map(|name| {
+            let (drv, _, _) =
+                make_pure_drv(&store, name, &["out"], &[], &[], "echo ok > \"$out\"", &[]);
+            BuildTarget::all_outputs(drv)
+        })
+        .into();
+    let pair = (Mutex::new(0), Condvar::new());
+    let mut config = BuildConfig::default();
+    config.max_jobs = 2;
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.event_hook = Some(Arc::new(move |event| {
+        if matches!(event, nix_rs_build::BuildEvent::Succeeded { .. }) {
+            let mut count = pair.0.lock().unwrap();
+            *count += 1;
+            pair.1.notify_all();
+            let (count, _) = pair
+                .1
+                .wait_timeout_while(count, std::time::Duration::from_secs(5), |n| *n < 2)
+                .unwrap();
+            assert_eq!(*count, 2);
+        }
+    }));
+    BuildScheduler::new(store, config).build(&targets).unwrap();
+}
+
+#[test]
+fn rebuild_cannot_replace_metadata_for_different_bytes() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, mut drv, outs) = make_pure_drv(
+        &store,
+        "rebuild-check",
+        &["out"],
+        &[],
+        &[],
+        "echo original > \"$out\"",
+        &[],
+    );
+    let targets = [BuildTarget::all_outputs(path.clone())];
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.force_rebuild = true;
+    let scheduler = BuildScheduler::new(store.clone(), config);
+    scheduler.build(&targets).unwrap();
+    scheduler.build(&targets).unwrap();
+    drv.args[2] = b"echo different > \"$out\"".to_vec();
+    store.insert_derivation(path, drv);
+    assert!(matches!(
+        *scheduler.build(&targets).unwrap_err(),
+        BuildError::InvalidOutput { .. }
+    ));
+    let reopened = LocalBuildStore::open_local_root(dir.path()).unwrap();
+    let dest = reopened.local_physical_path(&outs["out"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"original\n");
+    let info = reopened.query_built_info(&outs["out"]).unwrap();
+    assert_eq!(
+        (info.nar_hash, info.nar_size),
+        hash_nar_with_size(&dest).unwrap()
+    );
+    assert_eq!(dir_entry_count(store.physical_store_dir()), 2);
+}
+
+#[test]
+fn invalid_policy_and_fixed_output_references_fail_closed_without_leaks() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    let scheduler = BuildScheduler::new(store.clone(), config);
+    let (path, _, _) = make_pure_drv(
+        &store,
+        "bad-policy",
+        &["out"],
+        &[],
+        &[],
+        "echo test > \"$out\"",
+        &[("disallowedReferences", "typo")],
+    );
+    assert!(matches!(
+        *scheduler
+            .build(&[BuildTarget::all_outputs(path)])
+            .unwrap_err(),
+        BuildError::UnsupportedDerivation { .. }
+    ));
+    let source = make_text_path(DEFAULT_STORE_DIR, "input", b"x", &[]).unwrap();
+    fs::write(store.local_physical_path(&source), b"x").unwrap();
+    let (path, _) = make_fod_drv(
+        &store,
+        "contains-ref",
+        FileIngestionMethod::Flat,
+        Hash::sha256(source.hash_part().as_bytes()),
+        &format!("printf '{}' > \"$out\"", source.hash_part()),
+    );
+    let mut drv = store.load_derivation(&path).unwrap();
+    drv.input_srcs.insert(source.clone());
+    store.insert_derivation(path.clone(), drv);
+    assert!(
+        matches!(*scheduler.build(&[BuildTarget::all_outputs(path)]).unwrap_err(), BuildError::DisallowedReference { reference, .. } if reference == source)
+    );
+    let (path, _, _) = make_pure_drv(
+        &store,
+        "missing-second",
+        &["a", "b"],
+        &[],
+        &[],
+        "echo first > \"$a\"",
+        &[],
+    );
+    let before = dir_entry_count(store.physical_store_dir());
+    assert!(matches!(
+        *scheduler
+            .build(&[BuildTarget::all_outputs(path)])
+            .unwrap_err(),
+        BuildError::MissingOutput { .. }
+    ));
+    assert_eq!(dir_entry_count(store.physical_store_dir()), before);
+    assert!(fs::read_dir(store.physical_store_dir()).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".nix-rs-stage-")));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sixteen_parallel_sandboxes_reap_pipelines_and_background_children() {
+    let dir = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let store = Arc::new(
+        LocalBuildStore::open_local_root(dir.path())
+            .unwrap()
+            .with_host_backing_store()
+            .unwrap(),
+    );
+    let Some(tools) = find_host_coreutils_store_path() else {
+        eprintln!("requires a NixOS coreutils closure");
+        return;
+    };
+    let script = format!(
+        r#"
+        test -L /dev/ptmx
+        test -c /dev/ptmx
+        test ! -e /etc/resolv.conf
+        {tools}/bin/yes | {tools}/bin/head -n1 > "$out"
+        if test -n "${{BASH_VERSION:-}}"; then
+            {tools}/bin/yes | {tools}/bin/head -n1 > /dev/null
+            test "${{PIPESTATUS[0]}}" = 141
+        fi
+        ( {tools}/bin/sleep 30; echo late ) &
+        printf 'done'
+    "#
+    );
+    let targets: Vec<_> = (0..16)
+        .map(|i| {
+            let (drv, _, _) = make_pure_drv(
+                &store,
+                &format!("parallel-{i}"),
+                &["out"],
+                &[],
+                std::slice::from_ref(&tools),
+                &script,
+                &[],
+            );
+            BuildTarget::all_outputs(drv)
+        })
+        .collect();
+    let barrier = std::sync::Barrier::new(16);
+    let mut config = BuildConfig::default();
+    config.max_jobs = 16;
+    config.timeout = Some(Duration::from_secs(10));
+    config.max_silent_time = Some(Duration::from_secs(8));
+    config.sandbox.work_dir = Some(work.path().to_owned());
+    config.event_hook = Some(Arc::new(move |event| {
+        if matches!(event, BuildEvent::Started { .. }) {
+            barrier.wait();
+        }
+    }));
+    let report = BuildScheduler::new(store.clone(), config)
+        .build(&targets)
+        .unwrap();
+    assert_eq!(report.max_concurrency_observed, 16);
+    assert_eq!(report.built.len(), 16);
+    for built in report.built.values() {
+        assert_eq!(built.log, "done");
+        assert_eq!(
+            fs::read(store.local_physical_path(&built.outputs["out"].path)).unwrap(),
+            b"y\n"
+        );
+    }
+    assert_eq!(dir_entry_count(work.path()), 0);
+}
+
+#[test]
+fn staged_exit_does_not_wait_for_background_writer() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, _, _) = make_pure_drv(
+        &store,
+        "staged-exit",
+        &["out"],
+        &[],
+        &[],
+        "( while :; do :; done ) & echo ok > \"$out\"; printf 'last line'",
+        &[],
+    );
+    let mut cfg = BuildConfig::default();
+    cfg.sandbox.mode = SandboxMode::Disabled;
+    cfg.timeout = Some(std::time::Duration::from_secs(2));
+    let before = std::time::Instant::now();
+    let report = BuildScheduler::new(store, cfg)
+        .build(&[BuildTarget::all_outputs(path.clone())])
+        .unwrap();
+    assert!(before.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(report.built[&path].log, "last line");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reject_sandbox_target_traversal_before_setup() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, _, _) = make_pure_drv(&store, "traversal", &["out"], &[], &[], "exit 42", &[]);
+    for build_dir in [false, true] {
+        let mut config = BuildConfig::default();
+        if build_dir {
+            config.sandbox.sandbox_build_dir = "/../escape".into();
+        } else {
+            config
+                .sandbox
+                .sandbox_paths
+                .push(nix_rs_build::SandboxPathMapping {
+                    source: "/dev/null".into(),
+                    target: "/a/../../escape".into(),
+                    read_only: true,
+                });
+        }
+        let err = *BuildScheduler::new(store.clone(), config)
+            .build(&[BuildTarget::all_outputs(path.clone())])
+            .unwrap_err();
+        assert!(
+            matches!(err, BuildError::SandboxSetup { reason, .. } if reason.contains("without '..'"))
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn staged_attrs_and_pass_as_file_use_final_paths_and_environment() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let script = r#"
+        test "$NIX_STORE" = /nix/store
+        test "$NIX_BUILD_CORES" = 3
+        test "$NIX_LOG_FD" = 2
+        test "$NIX_BUILD_TOP" = "$PWD"
+        test "$TMPDIR" = "$PWD"
+        test "$PATH" = /custom
+        test "$NIX_ATTRS_SH_FILE" = "$PWD/.attrs.sh"
+        test "$NIX_ATTRS_JSON_FILE" = "$PWD/.attrs.json"
+        test -z "${payload:-}"
+        test "$( < "$payloadPath")" = "$out"
+        . "$NIX_ATTRS_SH_FILE"
+        test "${outputs[out]}" = "$out"
+        test "${items[0]}" = "$out"
+        test "${items[1]}" = "quote ' and \$HOME"
+        test "${meta[flag]}" = 1
+        test "$1" = "$out"
+        printf '%s\n' "$out" > "$out"
+        printf '%s' "$( < "$NIX_ATTRS_JSON_FILE")" >> "$out"
+    "#;
+    let (path, mut drv, outs) = make_pure_drv(
+        &store,
+        "staged-files",
+        &["out"],
+        &[],
+        &[],
+        script,
+        &[
+            ("NIX_STORE", "override"),
+            ("NIX_BUILD_CORES", "0"),
+            ("NIX_LOG_FD", "1"),
+            ("NIX_BUILD_TOP", "/x"),
+            ("TMPDIR", "/tmp"),
+            ("NIX_ATTRS_JSON_FILE", "/x"),
+            ("NIX_ATTRS_SH_FILE", "/x"),
+            ("PATH", "/custom"),
+            ("passAsFile", "payload"),
+            ("payloadPath", "/x"),
+        ],
+    );
+    let bash = fs::canonicalize("/bin/sh").unwrap();
+    if !bash.ends_with("bash") {
+        return;
+    }
+    drv.builder = bash.as_os_str().as_encoded_bytes().to_vec();
+    let logical = outs["out"].as_str();
+    drv.args.push(b"bash".to_vec());
+    drv.args.push(logical.as_bytes().to_vec());
+    drv.env
+        .insert(b"payload".to_vec(), logical.as_bytes().to_vec());
+    drv.env.insert(
+        b"__json".to_vec(),
+        serde_json::json!({
+            "outputs": ["out"], "items": [logical, "quote ' and $HOME"],
+            "ph": nix_rs_core::placeholder("out"), "meta": {"flag": true}
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    store.insert_derivation(path.clone(), drv);
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.cores_per_job = 3;
+    BuildScheduler::new(store.clone(), config)
+        .build(&[BuildTarget::all_outputs(path)])
+        .unwrap();
+    let text = fs::read_to_string(store.local_physical_path(&outs["out"])).unwrap();
+    let (staged, raw) = text.split_once('\n').unwrap();
+    assert_ne!(staged, logical);
+    let attrs: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(attrs["outputs"]["out"], staged);
+    assert_eq!(attrs["items"][0], staged);
+    assert_eq!(attrs["ph"], staged);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn network_enabled_fixed_output_gets_resolver_and_ca_bundle() {
+    if !Path::new("/etc/ssl/certs/ca-certificates.crt").is_file() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(
+        LocalBuildStore::open_local_root(dir.path())
+            .unwrap()
+            .with_host_backing_store()
+            .unwrap(),
+    );
+    let (path, _) = make_fod_drv(
+        &store,
+        "network-files",
+        FileIngestionMethod::Flat,
+        Hash::sha256(b"ok"),
+        r#"test -s /etc/resolv.conf && test -s /etc/ssl/certs/ca-certificates.crt && printf ok > "$out""#,
+    );
+    let mut config = BuildConfig::default();
+    config.sandbox.allow_network_for_fixed_output = true;
+    BuildScheduler::new(store, config)
+        .build(&[BuildTarget::all_outputs(path)])
+        .unwrap();
 }

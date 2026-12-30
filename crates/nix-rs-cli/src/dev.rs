@@ -17,6 +17,7 @@
 //!    `print-dev-env`, or launch the shell / command / build phase for `develop`.
 
 use crate::native::Command as NativeCommand;
+use nix_rs_build::attrs::{escape_shell_arg, is_valid_bash_ident, render_structured_attrs_sh};
 use nix_rs_build::{
     BuildConfig, BuildScheduler, BuildTarget, LocalBuildStore, SandboxConfig, SandboxMode,
 };
@@ -900,29 +901,6 @@ fn is_ignored_var(name: &str) -> bool {
     IGNORED_BASH_VARS.contains(&name)
 }
 
-fn is_valid_bash_ident(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn escape_shell_arg(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 fn clean_sentinel_path(path: &str) -> String {
     path.split(':')
         .filter(|entry| !entry.is_empty() && *entry != "/path-not-set")
@@ -1601,7 +1579,7 @@ fn realize_dev_inputs(
                 layout.store_dir.clone(),
             )
             .map_err(|e| format!("opening local build store: {e}"))?
-            .with_host_backing_store();
+            .with_host_backing_store().map_err(|e| e.to_string())?;
 
             for (dp, d) in &artifacts.derivations {
                 build_store.insert_derivation(dp.clone(), d.clone());
@@ -1863,7 +1841,10 @@ fn capture_dev_env_via_bash(
         let attrs_sh_path = build_top.path().join(".attrs.sh");
         let parsed: Value = serde_json::from_str(&json_str)
             .map_err(|e| format!("parsing __json structuredAttrs: {e}"))?;
-        let attrs_sh = render_structured_attrs_sh(&parsed, drv, input_remaps);
+        let outputs = drv.outputs.iter().filter_map(|(name, spec)| {
+            Some((name.clone(), apply_rewrites(spec.fixed_path()?.as_str(), input_remaps)))
+        }).collect();
+        let attrs_sh = render_structured_attrs_sh(&parsed, &outputs);
         fs::write(&attrs_json_path, json_str.as_bytes())
             .map_err(|e| format!("writing .attrs.json: {e}"))?;
         fs::write(&attrs_sh_path, attrs_sh.as_bytes())
@@ -1921,79 +1902,6 @@ fn capture_dev_env_via_bash(
     let json_raw = fs::read_to_string(&out_json_path)
         .map_err(|e| format!("reading captured dev-env JSON: {e}"))?;
     DevEnv::from_json_str(&json_raw)
-}
-
-fn render_structured_attrs_sh(
-    parsed: &Value,
-    drv: &Derivation,
-    input_remaps: &BTreeMap<String, String>,
-) -> String {
-    let mut sh = String::new();
-    if let Some(obj) = parsed.as_object() {
-        for (k, v) in obj {
-            if k == "outputs" || !is_valid_bash_ident(k) {
-                continue;
-            }
-            match v {
-                Value::String(s) => {
-                    sh.push_str(&format!("declare {k}={}\n", escape_shell_arg(s)));
-                }
-                Value::Number(n) => {
-                    sh.push_str(&format!("declare {k}={}\n", escape_shell_arg(&n.to_string())));
-                }
-                Value::Bool(b) => {
-                    sh.push_str(&format!("declare {k}={}\n", if *b { "'1'" } else { "''" }));
-                }
-                Value::Array(arr) => {
-                    sh.push_str(&format!("declare -a {k}=("));
-                    for item in arr {
-                        let s = match item {
-                            Value::String(s) => s.clone(),
-                            Value::Number(n) => n.to_string(),
-                            Value::Bool(true) => "1".into(),
-                            Value::Bool(false) | Value::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        sh.push_str(&escape_shell_arg(&s));
-                        sh.push(' ');
-                    }
-                    sh.push_str(")\n");
-                }
-                Value::Object(map) => {
-                    sh.push_str(&format!("declare -A {k}=("));
-                    for (mk, mv) in map {
-                        let s = match mv {
-                            Value::String(s) => s.clone(),
-                            Value::Number(n) => n.to_string(),
-                            Value::Bool(true) => "1".into(),
-                            Value::Bool(false) | Value::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        sh.push_str(&format!(
-                            "[{}]={} ",
-                            escape_shell_arg(mk),
-                            escape_shell_arg(&s)
-                        ));
-                    }
-                    sh.push_str(")\n");
-                }
-                Value::Null => {}
-            }
-        }
-    }
-    sh.push_str("declare -A outputs=(");
-    for (out_name, out_spec) in &drv.outputs {
-        if let Some(sp) = out_spec.fixed_path() {
-            let mapped = apply_rewrites(sp.as_str(), input_remaps);
-            sh.push_str(&format!(
-                "[{}]={} ",
-                escape_shell_arg(out_name),
-                escape_shell_arg(&mapped)
-            ));
-        }
-    }
-    sh.push_str(")\n");
-    sh
 }
 
 fn bash_supports_v4(path: &Path) -> bool {

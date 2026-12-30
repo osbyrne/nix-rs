@@ -20,7 +20,7 @@ Every `unsafe` occurrence in this repository must:
 | `nix-rs-cli` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `1 -> 0` | `0 -> 0` | Dropped `libc` dependency; shadow telemetry calls audited `nix_rs_build::rusage::self_and_children_usage()`. |
 | `nix-rs-store` | `#![forbid(unsafe_code)]` in `src/lib.rs` | `2 -> 0` | `1 -> 1` (non-Linux only) | Replaced macOS `libc::clonefile` with safe `rustix::fs::fclonefileat` shared in `unpack/share.rs`; replaced Linux `getrusage` in `tests/unpack/benchmark.rs` with safe `/proc/self/status` `VmHWM` parsing. |
 | `nix-rs-eval` | `#[forbid(unsafe_code)]` on all 18 pure modules (`ast`, `bytecode`, `compiler`, `diagnostic`, `lexer`, `literal`, `parser`, `validate`, `vm::{call,context,derivation,ops,output,pool,tests}`, and root test modules) | `27 -> 25` | `0 -> 0` | Eliminated `unsafe` in `vm/call.rs` and `vm/derivation.rs` via safe `ShardedArena::{push_cyclic, push_n_cyclic}`. Remaining `unsafe` is strictly isolated to lock-free VM heap primitives (`vm/heap.rs`) and stack-private set construction (`vm/mod.rs`). |
-| `nix-rs-build` | `#[forbid(unsafe_code)]` on `dag`, `error`, `scheduler`, `store`, `verify`, `sandbox_macos` and non-Linux `sandbox` | `20 -> 7` | `0 -> 0` | Eliminated 14 `unsafe` sites (`verify.rs` `renameat2`/`utimensat`, `sandbox.rs` `kill` and `pre_exec`, and all parent-side `sandbox_linux.rs` syscalls) via safe standard library and `rustix` wrappers. Added 1 audited `rusage.rs` wrapper. |
+| `nix-rs-build` | `#[forbid(unsafe_code)]` on `attrs`, `dag`, `error`, `scheduler`, `store`, `verify`, `sandbox_macos` and non-Linux `sandbox` | `20 -> 7` | `0 -> 0` | Eliminated 14 `unsafe` sites (`verify.rs` `renameat2`/`utimensat`, `sandbox.rs` `kill` and `pre_exec`, and all parent-side `sandbox_linux.rs` syscalls) via safe standard library and `rustix` wrappers. Added 1 audited `rusage.rs` wrapper. |
 | **Workspace Total** | **4/6 crate libraries `#![forbid(unsafe_code)]`** | **`50 -> 32`** | **`4 -> 1`** | **21 `unsafe` sites eliminated (54 -> 33 total).** |
 
 ---
@@ -38,7 +38,7 @@ Every `unsafe` occurrence in this repository must:
 | `crates/nix-rs-eval/src/vm/derivation.rs` | `SetSlot::as_mut_unshared` for multi-output derivation sets (1 site) | Safe `ShardedArena::push_n_cyclic` |
 | `crates/nix-rs-build/src/verify.rs` | `libc::syscall(SYS_renameat2, ...)` and `libc::utimensat` (2 sites) | `rustix::fs::renameat_with(..., RenameFlags::NOREPLACE)` and `rustix::fs::utimensat(..., AtFlags::SYMLINK_NOFOLLOW)` |
 | `crates/nix-rs-build/src/sandbox.rs` | `CommandExt::pre_exec` calling `libc::setpgid` (1 site) | Safe `CommandExt::process_group(0)` for staged builders |
-| `crates/nix-rs-build/src/sandbox.rs` | `libc::kill(-pid, SIGKILL)` / `libc::kill(pid, SIGKILL)` (3 sites) | Safe `kill_process_tree()` via `rustix::process::{kill_process_group, kill_process}` |
+| `crates/nix-rs-build/src/sandbox.rs` | `libc::kill(-pid, SIGKILL)` / `libc::kill(pid, SIGKILL)` (3 sites) | Safe `kill_and_reap()` via `rustix::process::{kill_process_group, kill_process}` |
 | `crates/nix-rs-build/src/sandbox_linux.rs` | Custom `OwnedFd` `libc::close`, `libc::pipe2`, `mem::zeroed()` + `libc::statvfs`, `libc::geteuid`/`getegid`, `libc::fcntl`, parent `libc::read` (x3), `libc::waitpid`, `libc::poll`, `kill_and_reap` (8 blocks) | `std::os::fd::OwnedFd`, `rustix::pipe::pipe_with`, `rustix::fs::{statvfs, fcntl_getfl, fcntl_setfl}`, `rustix::process::{geteuid, getegid, waitpid, kill_process, kill_process_group}`, `rustix::io::read`, `rustix::event::poll` |
 
 ---
@@ -46,6 +46,22 @@ Every `unsafe` occurrence in this repository must:
 ## 3. Complete Inventory of Remaining `unsafe` Code
 
 ### 3.1 `nix-rs-build` (OS Process Isolation & Telemetry Boundary — 7 sites)
+
+The parent holds a process-wide mutex across pipe creation, fork and closing
+all writer ends. It moves every pipe descriptor above 5 with safe
+`fcntl_dupfd_cloexec`. The child never touches the inherited mutex. In
+`sandbox_helper_main`, `dup3(O_CLOEXEC)` assigns the log, error and status
+writers to 3 through 5 without overwriting any source. `SYS_close_range`
+closes all descriptors from 6 through `UINT_MAX` in the child's private
+table. Failure aborts setup. The helper uses a zeroed C `sigaction` with
+an initialized empty mask and `SIG_DFL` for `SIGPIPE` and `SIGCHLD`, then
+clears the inherited signal mask before the PID namespace fork. The builder
+closes the status pipe, duplicates the log onto stdout and stderr and closes
+the original. Exec closes the remaining error channel. Interrupted waits
+retry. Other failures use the setup error pipe, and the parent requires
+both a successful helper and a complete status record. Safe Rust monitors
+nonblocking logs and polls the pidfd when available.
+
 
 The [macOS Seatbelt launcher](ADRs/0021-darwin-seatbelt-and-apfs.md) uses safe
 `std::process::Command` with a private deny-by-default profile. It does not call
@@ -57,12 +73,12 @@ within the store library's `forbid(unsafe_code)` boundary through the safe
 | Location | Construct | Category | Safety Justification |
 | --- | --- | --- | --- |
 | `crates/nix-rs-build/src/rusage.rs:24` | `unsafe` block (`libc::getrusage`, `MaybeUninit::assume_init`) | POSIX FFI | Neither `std` nor `rustix` exposes `getrusage(2)`. `who` is `RUSAGE_SELF` or `RUSAGE_CHILDREN`, the `MaybeUninit<libc::rusage>` buffer is properly aligned and writable, and `assume_init()` executes only when `getrusage` returns `0`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:458` | `unsafe` block (`libc::fork`) | Post-fork syscall | Required to enter Linux namespaces (`CLONE_NEWUSER\|NEWNS\|NEWPID\|NEWNET\|NEWUTS\|NEWIPC`) with a PID-1 builder. All `CString` paths, mount descriptors, `argv`, and `envp` tables are pre-allocated in `PreparedSandbox` before `fork()`; the child never allocates or acquires locks and terminates via `execve` or `_exit`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:469` | `unsafe` block (child entry closing read FDs & calling `sandbox_helper_main`) | Post-fork syscall | Executes only when `fork()` returns `0`; closes inherited pipe read descriptors with async-signal-safe `libc::close` and enters `sandbox_helper_main` (never returns). |
-| `crates/nix-rs-build/src/sandbox_linux.rs:760` | `unsafe fn fail_child` | Post-fork syscall | Async-signal-safe error reporter in the forked child; reads `*libc::__errno_location()`, writes an 8-byte stack buffer to `err_fd`, and calls `libc::_exit(126)`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:776` | `unsafe fn write_proc_file` | Post-fork syscall | Writes pre-formatted `setgroups`/`uid_map`/`gid_map` bytes to a static NUL-terminated `/proc/self/*` path using only async-signal-safe `open`/`write`/`close`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:807` | `unsafe fn bring_up_lo` | Post-fork syscall | Brings up loopback `lo` inside the newly unshared `CLONE_NEWNET` namespace via `socket`/`ioctl(SIOCGIFFLAGS/SIOCSIFFLAGS)`/`close` on a zero-initialized C POD `libc::ifreq`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:844` | `unsafe fn sandbox_helper_main` | Post-fork syscall | Zero-allocation Linux namespace setup (`setpgid`, `unshare`, `write_proc_file`, `bring_up_lo`, `sethostname`/`setdomainname`, `mount`, nested `fork` for PID 1, `prctl`, `SYS_pivot_root`, `umount2`, `rmdir`, `chdir`, `umask`, `open`/`dup2`, `execve`, `waitpid`, `_exit`). Every pointer comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated tables owned by `PreparedSandbox`. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:534` | `unsafe` block (`libc::fork`) | Post-fork syscall | Required to enter Linux namespaces (`CLONE_NEWUSER\|NEWNS\|NEWPID\|NEWNET\|NEWUTS\|NEWIPC`) with a PID-1 builder. All `CString` paths, mount descriptors, `argv`, and `envp` tables are pre-allocated in `PreparedSandbox` before `fork()`; the child never allocates or acquires locks and terminates via `execve` or `_exit`. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:545` | `unsafe` block (child entry closing read FDs & calling `sandbox_helper_main`) | Post-fork syscall | Executes only when `fork()` returns `0`; closes inherited pipe read descriptors with async-signal-safe `libc::close` and enters `sandbox_helper_main` (never returns). |
+| `crates/nix-rs-build/src/sandbox_linux.rs:698` | `unsafe fn fail_child` | Post-fork syscall | Async-signal-safe error reporter in the forked child; reads `*libc::__errno_location()`, writes an 8-byte stack buffer to `err_fd` with retry on interruption, and calls `libc::_exit(126)`. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:716` | `unsafe fn write_proc_file` | Post-fork syscall | Writes pre-formatted `setgroups`/`uid_map`/`gid_map` bytes to a static NUL-terminated `/proc/self/*` path using only async-signal-safe `open`/`write`/`close`. Interrupted opens and writes retry, zero-length writes fail and close is never retried. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:759` | `unsafe fn bring_up_lo` | Post-fork syscall | Brings up loopback `lo` inside the newly unshared `CLONE_NEWNET` namespace via `socket`/`ioctl(SIOCGIFFLAGS/SIOCSIFFLAGS)`/`close` on a zero-initialized C POD `libc::ifreq`. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:796` | `unsafe fn sandbox_helper_main` | Post-fork syscall | Zero-allocation Linux namespace setup (`setpgid`, `unshare`, `write_proc_file`, `bring_up_lo`, `sethostname`/`setdomainname`, `mount`, nested `fork` for PID 1, `prctl`, `SYS_pivot_root`, `umount2`, `rmdir`, `chdir`, `umask`, `open`/`dup2`, `execve`, `waitpid`, `_exit`). Every pointer comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated tables owned by `PreparedSandbox`. |
 
 ### 3.2 `nix-rs-eval` (Lock-Free Parallel VM Heap — 25 sites)
 

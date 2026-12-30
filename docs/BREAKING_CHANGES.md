@@ -8,6 +8,18 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native build scheduler and store
+
+- Linux namespace builds now require `close_range(2)` for descriptor isolation. On older kernels or under filters that deny the syscall, setup fails. Use a kernel and syscall policy that support `close_range`.
+- Linux sandbox working directories and mapping targets must be absolute, below the root and free of `..` components. Replace relative paths or traversal with their intended absolute targets.
+- Builders can no longer override generated file paths, assigned output paths, `NIX_STORE`, `NIX_BUILD_CORES`, `NIX_LOG_FD`, `NIX_BUILD_TOP` or temporary directory variables. Use the values provided by the builder. Malformed structured JSON now fails setup. Supply a JSON object and source `$NIX_ATTRS_SH_FILE` for Bash declarations.
+
+- Replace `ReferenceScanner::scan_reader` with `RefScanSink::new(&mut writer, &candidates)`, feed it via `Write`, then read `references()`. Bare candidate hashes in the entire NAR now count. Unknown policy tokens and references in fixed outputs are errors. Divergent rebuilds fail and leave the installed output intact.
+- `LocalBuildStore::with_host_backing_store` and `is_valid_path` previously hid database errors. Both now return `BuildResult`. Propagate errors with `?`. Closure expansion also reports missing transitive inputs.
+- `DrvNode::derivation` now shares an `Arc<Derivation>`. Borrow it via deref or call `load_derivation` for an owned copy.
+- `BuiltPathInfo` now names the store's `ValidPathInfo`. Replace old struct literals with `BuiltPathInfo::local(path, hash, size)` and set references, deriver and typed `ContentAddress` as needed.
+- Failed keep-going builds previously returned just the failure. Match `BuildError::Partial(report)` for the boxed report with errors and completed roots. Fail-fast behavior and CLI exit status are unchanged. `BuildResult<T>` now carries `Box<BuildError>` in place of an inline error. Dereference the box when matching variants or propagate with `?`.
+
 ### Hardened and accelerated `nix-rs-store::cas` (`StreamingChunker`, `DirectoryNode`, FastCDC warmup, strict `sync_from` / zstd bounds)
 
 Previously in `nix-rs-store::cas`:

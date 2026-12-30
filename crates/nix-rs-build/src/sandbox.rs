@@ -13,13 +13,17 @@ mod macos;
 use crate::error::{BuildError, BuildResult};
 use crate::store::{remove_dir_all_force, LocalBuildStore};
 use nix_rs_core::{derivation::Derivation, Hash, StorePath};
+use rustix::io::Errno;
+use rustix::process::{kill_process, kill_process_group, waitpid, Pid, Signal, WaitOptions};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 #[cfg(target_os = "linux")]
 use std::io::Write;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -132,39 +136,26 @@ pub struct SandboxTempDir {
 
 impl SandboxTempDir {
     pub fn create(base: Option<&Path>, tag: &str) -> BuildResult<Self> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base_dir = base
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&base_dir).map_err(|e| {
-            BuildError::io(
-                format!("creating sandbox base directory '{}'", base_dir.display()),
-                e,
-            )
-        })?;
-        let safe_tag: String = tag
+        let base = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&base).map_err(|e| BuildError::io("creating sandbox base", e))?;
+        let tag: String = tag
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .filter(char::is_ascii_alphanumeric)
             .take(48)
             .collect();
-        let dir = base_dir.join(format!(
-            "nix-rs-build-{safe_tag}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).map_err(|e| {
-            BuildError::io(format!("creating sandbox directory '{}'", dir.display()), e)
-        })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            BuildError::io(
-                format!("setting permissions on sandbox dir '{}'", dir.display()),
-                e,
-            )
-        })?;
-        Ok(Self {
-            root: dir,
-            keep: false,
-        })
+        Self::private_in(&base, &format!("nix-rs-build-{tag}-"))
+    }
+
+    pub(crate) fn private_in(base: &Path, prefix: &str) -> BuildResult<Self> {
+        // Set the mode at mkdir time. Take over cleanup so sealed and mode-000
+        // trees also get removed by the store's force-removal implementation.
+        let root = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)
+            .map_err(|e| BuildError::io("creating private build directory", e))?
+            .keep();
+        Ok(Self { root, keep: false })
     }
 
     pub fn path(&self) -> &Path {
@@ -194,134 +185,214 @@ pub struct SandboxOutcome {
 }
 
 /// Execute a single derivation builder according to `config` and `req`.
-pub fn run_builder(config: &SandboxConfig, req: &SandboxRequest<'_>) -> BuildResult<SandboxOutcome> {
+pub fn run_builder(
+    config: &SandboxConfig,
+    req: &SandboxRequest<'_>,
+) -> BuildResult<SandboxOutcome> {
     if req.drv.builder.starts_with(b"builtin:") {
-        return Err(BuildError::UnsupportedDerivation {
+        return Err(Box::new(BuildError::UnsupportedDerivation {
             drv_path: req.drv_path.clone(),
             reason: format!(
                 "builtin builder '{}' is not yet supported in local sandbox",
                 String::from_utf8_lossy(&req.drv.builder)
             ),
-        });
+        }));
     }
 
     match config.mode {
         #[cfg(target_os = "linux")]
         SandboxMode::LinuxNamespaces => linux::run_in_linux_sandbox(config, req),
         #[cfg(not(target_os = "linux"))]
-        SandboxMode::LinuxNamespaces => Err(BuildError::SandboxSetup {
+        SandboxMode::LinuxNamespaces => Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: "Linux namespace sandbox is only supported on Linux".into(),
-        }),
+        })),
         #[cfg(target_os = "macos")]
         SandboxMode::DarwinSeatbelt => run_staged(config, req, |root| {
-            macos::command(config, req, root).map_err(|e| BuildError::SandboxSetup {
-                drv_path: req.drv_path.clone(),
-                reason: format!("preparing Seatbelt sandbox: {e}"),
+            macos::command(config, req, root).map_err(|e| {
+                Box::new(BuildError::SandboxSetup {
+                    drv_path: req.drv_path.clone(),
+                    reason: format!("preparing Seatbelt sandbox: {e}"),
+                })
             })
         }),
         #[cfg(not(target_os = "macos"))]
-        SandboxMode::DarwinSeatbelt => Err(BuildError::SandboxSetup {
+        SandboxMode::DarwinSeatbelt => Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: "Seatbelt sandbox is only supported on macOS".into(),
-        }),
+        })),
         SandboxMode::Disabled => run_staged(config, req, |_| {
             Ok(Command::new(OsStr::from_bytes(&req.drv.builder)))
         }),
     }
 }
 
-/// Build the clean, scrubbed Nix derivation environment variables, writing any
-/// `passAsFile` and `__structuredAttrs` (`__json`) files into `host_build_dir`.
-pub(crate) fn prepare_build_env(
-    drv_path: &StorePath,
-    drv: &Derivation,
-    store_dir: &str,
+struct BuildEnv {
+    vars: BTreeMap<Vec<u8>, Vec<u8>>,
+    args: Vec<Vec<u8>>,
+}
+
+/// Replace logical and placeholder output paths in arbitrary bytes. Match the
+/// longest key first so a sibling name that extends another path wins.
+fn rewrite(mut data: &[u8], replacements: &[(String, String)]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(data.len());
+    while let Some(pos) = data.iter().position(|&b| b == b'/') {
+        result.extend_from_slice(&data[..pos]);
+        data = &data[pos..];
+        if let Some((from, to)) = replacements
+            .iter()
+            .find(|(from, _)| data.starts_with(from.as_bytes()))
+        {
+            result.extend_from_slice(to.as_bytes());
+            data = &data[from.len()..];
+        } else {
+            result.push(b'/');
+            data = &data[1..];
+        }
+    }
+    result.extend_from_slice(data);
+    result
+}
+
+fn rewrite_json(value: &mut serde_json::Value, replacements: &[(String, String)]) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            *s = String::from_utf8(rewrite(s.as_bytes(), replacements))
+                .expect("UTF-8 path substitution");
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|v| rewrite_json(v, replacements)),
+        Value::Object(map) => map.values_mut().for_each(|v| rewrite_json(v, replacements)),
+        _ => {}
+    }
+}
+
+fn prepare_build_env(
+    req: &SandboxRequest<'_>,
     host_build_dir: &Path,
     sandbox_build_dir: &str,
-    allocated_cores: usize,
-) -> BuildResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut env_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-
-    // Standard Nix scrubbed defaults.
-    env_map.insert(b"PATH".to_vec(), b"/path-not-set".to_vec());
-    env_map.insert(b"HOME".to_vec(), b"/homeless-shelter".to_vec());
-    env_map.insert(b"NIX_STORE".to_vec(), store_dir.as_bytes().to_vec());
-    env_map.insert(
-        b"NIX_BUILD_CORES".to_vec(),
-        allocated_cores.max(1).to_string().into_bytes(),
-    );
-    env_map.insert(
-        b"NIX_BUILD_TOP".to_vec(),
-        sandbox_build_dir.as_bytes().to_vec(),
-    );
-    env_map.insert(b"TMPDIR".to_vec(), sandbox_build_dir.as_bytes().to_vec());
-    env_map.insert(b"TEMPDIR".to_vec(), sandbox_build_dir.as_bytes().to_vec());
-    env_map.insert(b"TMP".to_vec(), sandbox_build_dir.as_bytes().to_vec());
-    env_map.insert(b"TEMP".to_vec(), sandbox_build_dir.as_bytes().to_vec());
-    env_map.insert(b"TERM".to_vec(), b"xterm-256color".to_vec());
-    env_map.insert(b"NIX_LOG_FD".to_vec(), b"2".to_vec());
-
-    // Parse passAsFile list if present.
-    let mut pass_as_file: BTreeSet<Vec<u8>> = BTreeSet::new();
-    if let Some(raw) = drv.env.get(&b"passAsFile"[..]) {
-        if let Ok(s) = std::str::from_utf8(raw) {
-            for name in s.split_ascii_whitespace() {
-                pass_as_file.insert(name.as_bytes().to_vec());
+    staging: Option<&Path>,
+) -> BuildResult<BuildEnv> {
+    let drv = req.drv;
+    let invalid = |reason: String| BuildError::SandboxSetup {
+        drv_path: req.drv_path.clone(),
+        reason,
+    };
+    let mut outputs = BTreeMap::new();
+    let mut replacements = Vec::new();
+    for (name, spec) in &drv.outputs {
+        let Some(sp) = spec.fixed_path() else {
+            continue;
+        };
+        let path = match staging {
+            Some(root) => root
+                .join(sp.base_name())
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid("non-UTF-8 staged output path".into()))?,
+            None => sp.as_str().to_owned(),
+        };
+        if path != sp.as_str() {
+            replacements.push((sp.as_str().to_owned(), path.clone()));
+        }
+        replacements.push((nix_rs_core::placeholder(name), path.clone()));
+        outputs.insert(name.clone(), path);
+    }
+    replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let mut vars = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let pass_as_file: BTreeSet<_> = drv
+        .env
+        .get(b"passAsFile".as_slice())
+        .into_iter()
+        .flat_map(|v| v.split(u8::is_ascii_whitespace))
+        .filter(|n| !n.is_empty())
+        .collect();
+    for (key, raw) in &drv.env {
+        if key == b"__json" {
+            let mut parsed: serde_json::Value = serde_json::from_slice(raw)
+                .map_err(|e| invalid(format!("invalid structured attributes: {e}")))?;
+            rewrite_json(&mut parsed, &replacements);
+            let obj = parsed
+                .as_object_mut()
+                .ok_or_else(|| invalid("expected structured attribute object".into()))?;
+            if obj.contains_key("outputs") {
+                obj.insert("outputs".into(), serde_json::json!(outputs));
             }
-        }
-    }
-
-    for (k, v) in &drv.env {
-        if k == b"__json" {
-            // Structured attributes: write .attrs.json inside build dir.
-            let json_host = host_build_dir.join(".attrs.json");
-            fs::write(&json_host, v).map_err(|e| {
-                BuildError::io(
-                    format!("writing structured attrs '{}'", json_host.display()),
-                    e,
-                )
-            })?;
-            env_map.insert(
-                b"NIX_ATTRS_JSON_FILE".to_vec(),
-                format!("{sandbox_build_dir}/.attrs.json").into_bytes(),
-            );
+            let shell = crate::attrs::render_structured_attrs_sh(&parsed, &outputs);
+            for (env, name, bytes) in [
+                (
+                    "NIX_ATTRS_JSON_FILE",
+                    ".attrs.json",
+                    parsed.to_string().into_bytes(),
+                ),
+                ("NIX_ATTRS_SH_FILE", ".attrs.sh", shell.into_bytes()),
+            ] {
+                fs::write(host_build_dir.join(name), bytes)
+                    .map_err(|e| BuildError::io(format!("writing {name}"), e))?;
+                files.insert(
+                    env.as_bytes().to_vec(),
+                    format!("{sandbox_build_dir}/{name}").into_bytes(),
+                );
+            }
             continue;
         }
-
-        if pass_as_file.contains(k) {
-            let hash = Hash::sha256(k).to_base32();
-            let file_name = format!(".attr-{hash}");
-            let host_file = host_build_dir.join(&file_name);
-            fs::write(&host_file, v).map_err(|e| {
-                BuildError::io(
-                    format!("writing passAsFile attribute '{}'", host_file.display()),
-                    e,
-                )
-            })?;
-            let mut path_key = k.clone();
+        let value = rewrite(raw, &replacements);
+        if pass_as_file.contains(key.as_slice()) {
+            let name = format!(".attr-{}", Hash::sha256(key).to_base32());
+            fs::write(host_build_dir.join(&name), value)
+                .map_err(|e| BuildError::io("writing passAsFile", e))?;
+            let mut path_key = key.clone();
             path_key.extend_from_slice(b"Path");
-            env_map.insert(
-                path_key,
-                format!("{sandbox_build_dir}/{file_name}").into_bytes(),
-            );
-            continue;
-        }
-
-        env_map.insert(k.clone(), v.clone());
-    }
-
-    // Validate no embedded NUL bytes.
-    for (k, v) in &env_map {
-        if k.contains(&0) || v.contains(&0) {
-            return Err(BuildError::SandboxSetup {
-                drv_path: drv_path.clone(),
-                reason: "derivation environment variable contains NUL byte".into(),
-            });
+            files.insert(path_key, format!("{sandbox_build_dir}/{name}").into_bytes());
+        } else {
+            vars.insert(key.clone(), value);
         }
     }
-
-    Ok(env_map.into_iter().collect())
+    // Ordinary defaults may be overridden by the derivation. Generated
+    // file names, output paths and builder-controlled settings take precedence.
+    for (key, value) in [
+        ("PATH", "/path-not-set"),
+        ("HOME", "/homeless-shelter"),
+        ("TERM", "xterm-256color"),
+    ] {
+        vars.entry(key.as_bytes().to_vec())
+            .or_insert_with(|| value.as_bytes().to_vec());
+    }
+    vars.extend(files);
+    for (name, path) in outputs {
+        vars.insert(name.into_bytes(), path.into_bytes());
+    }
+    for key in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP"] {
+        vars.insert(
+            key.as_bytes().to_vec(),
+            sandbox_build_dir.as_bytes().to_vec(),
+        );
+    }
+    vars.insert(
+        b"NIX_STORE".to_vec(),
+        req.store.store_dir().as_bytes().to_vec(),
+    );
+    vars.insert(
+        b"NIX_BUILD_CORES".to_vec(),
+        req.allocated_cores.max(1).to_string().into_bytes(),
+    );
+    vars.insert(b"NIX_LOG_FD".to_vec(), b"2".to_vec());
+    for (key, value) in &vars {
+        if key.is_empty() || key.contains(&b'=') || key.contains(&0) || value.contains(&0) {
+            return Err(Box::new(invalid(
+                "invalid builder environment key or NUL in value".into(),
+            )));
+        }
+    }
+    let args = drv
+        .args
+        .iter()
+        .map(|arg| rewrite(arg, &replacements))
+        .collect();
+    Ok(BuildEnv { vars, args })
 }
 
 /// Resolve extra sandbox path mappings (such as `/bin/sh`) plus any backing
@@ -330,11 +401,9 @@ pub(crate) fn prepare_build_env(
 pub(crate) fn resolve_extra_sandbox_mounts(
     config: &SandboxConfig,
     store: &LocalBuildStore,
-) -> (Vec<SandboxPathMapping>, BTreeMap<StorePath, PathBuf>) {
+) -> BuildResult<(Vec<SandboxPathMapping>, BTreeMap<StorePath, PathBuf>)> {
     let mut mappings = config.sandbox_paths.clone();
-    let has_bin_sh = mappings
-        .iter()
-        .any(|m| m.target == Path::new("/bin/sh"));
+    let has_bin_sh = mappings.iter().any(|m| m.target == Path::new("/bin/sh"));
 
     if config.auto_discover_sh && !has_bin_sh {
         if let Some(sh_source) = discover_sandbox_sh() {
@@ -358,10 +427,10 @@ pub(crate) fn resolve_extra_sandbox_mounts(
     let extra_store_mounts = if closure_roots.is_empty() {
         BTreeMap::new()
     } else {
-        store.compute_closure(closure_roots).unwrap_or_default()
+        store.compute_closure(closure_roots)?
     };
 
-    (mappings, extra_store_mounts)
+    Ok((mappings, extra_store_mounts))
 }
 
 fn extract_store_path_prefix(
@@ -436,8 +505,7 @@ fn run_staged(
     req: &SandboxRequest<'_>,
     launcher: impl FnOnce(&Path) -> BuildResult<Command>,
 ) -> BuildResult<SandboxOutcome> {
-    use std::io::Read;
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     let start = Instant::now();
@@ -447,220 +515,64 @@ fn run_staged(
         .map_err(|e| BuildError::io("resolving build directory", e))?;
     let build_dir = root.join("build");
     let store_staging = root.join("store");
-    fs::create_dir_all(&build_dir)
-        .map_err(|e| BuildError::io("creating build dir", e))?;
+    fs::create_dir_all(&build_dir).map_err(|e| BuildError::io("creating build dir", e))?;
     fs::create_dir_all(&store_staging)
         .map_err(|e| BuildError::io("creating store staging dir", e))?;
 
     let build_dir_str = build_dir.to_string_lossy().into_owned();
-    let mut env_pairs = prepare_build_env(
-        req.drv_path,
-        req.drv,
-        req.store.store_dir(),
-        &build_dir,
-        &build_dir_str,
-        req.allocated_cores,
-    )?;
-
-    // Point output env vars at our temporary staging store dir
-    // so outputs don't collide with read-only `/nix/store`.
-    for (out_name, out_spec) in &req.drv.outputs {
-        let Some(sp) = out_spec.fixed_path() else {
-            continue;
-        };
-        let staged_out = store_staging.join(sp.base_name());
-        let key = out_name.as_bytes().to_vec();
-        let val = staged_out.as_os_str().as_bytes().to_vec();
-        if let Some(entry) = env_pairs.iter_mut().find(|(k, _)| k == &key) {
-            entry.1 = val;
-        } else {
-            env_pairs.push((key, val));
-        }
-    }
-
+    let env = prepare_build_env(req, &build_dir, &build_dir_str, Some(&store_staging))?;
     let mut cmd = launcher(&root)?;
-    for arg in &req.drv.args {
+    for arg in &env.args {
         cmd.arg(OsStr::from_bytes(arg));
     }
     cmd.env_clear();
-    for (k, v) in &env_pairs {
+    for (k, v) in &env.vars {
         cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(v));
     }
     cmd.current_dir(&build_dir);
     cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    // Put child in its own process group so timeout kills all descendants.
     cmd.process_group(0);
-
-    let mut child = cmd.spawn().map_err(|e| BuildError::SandboxSetup {
-        drv_path: req.drv_path.clone(),
-        reason: format!(
-            "failed to spawn builder '{}': {e}",
-            String::from_utf8_lossy(&req.drv.builder)
-        ),
-    })?;
-    let pid = child.id();
-
-    // Drain stdout and stderr in background threads with shared log buffer.
-    let shared_log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
-    let max_bytes = config.max_log_bytes;
-
-    let spawn_reader = |mut pipe: Box<dyn Read + Send>,
-                        log_buf: Arc<std::sync::Mutex<Vec<u8>>>,
-                        activity: Arc<std::sync::Mutex<Instant>>,
-                        drv_path: StorePath,
-                        cb: Option<LogLineCallback>| {
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut line_acc = Vec::new();
-            while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                {
-                    let mut g = log_buf.lock().unwrap_or_else(|e| e.into_inner());
-                    let rem = max_bytes.saturating_sub(g.len());
-                    if rem > 0 {
-                        g.extend_from_slice(&buf[..n.min(rem)]);
-                    }
-                }
-                if let Some(ref hook) = cb {
-                    for &b in &buf[..n] {
-                        if b == b'\n' {
-                            hook(&drv_path, &String::from_utf8_lossy(&line_acc));
-                            line_acc.clear();
-                        } else {
-                            line_acc.push(b);
-                        }
-                    }
-                }
-            }
-            if let Some(ref hook) = cb {
-                if !line_acc.is_empty() {
-                    hook(&drv_path, &String::from_utf8_lossy(&line_acc));
-                }
-            }
-        })
-    };
-
-    let t_out = child.stdout.take().map(|p| {
-        spawn_reader(
-            Box::new(p),
-            Arc::clone(&shared_log),
-            Arc::clone(&last_activity),
-            req.drv_path.clone(),
-            req.on_log_line.clone(),
+    let (reader, pid) = {
+        let _fork = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (reader, writer) =
+            io::pipe().map_err(|e| BuildError::io("creating build log pipe", e))?;
+        nonblocking(&reader)?;
+        cmd.stdout(
+            writer
+                .try_clone()
+                .map_err(|e| BuildError::io("duplicating log pipe", e))?,
+        );
+        cmd.stderr(writer);
+        let spawned = cmd.spawn();
+        drop(cmd);
+        let child = spawned.map_err(|e| BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: format!(
+                "failed to spawn builder '{}': {e}",
+                String::from_utf8_lossy(&req.drv.builder)
+            ),
+        })?;
+        (
+            reader,
+            Pid::from_raw(child.id() as i32).expect("positive child PID"),
         )
-    });
-    let t_err = child.stderr.take().map(|p| {
-        spawn_reader(
-            Box::new(p),
-            Arc::clone(&shared_log),
-            Arc::clone(&last_activity),
-            req.drv_path.clone(),
-            req.on_log_line.clone(),
-        )
-    });
-
-    let status = loop {
-        if req.cancel.load(Ordering::Relaxed) {
-            kill_process_tree(pid);
-            let _ = child.wait();
-            if let Some(t) = t_out {
-                let _ = t.join();
-            }
-            if let Some(t) = t_err {
-                let _ = t.join();
-            }
-            return Err(BuildError::Cancelled {
-                drv_path: req.drv_path.clone(),
-            });
-        }
-        if let Some(limit) = req.timeout {
-            if start.elapsed() >= limit {
-                kill_process_tree(pid);
-                let _ = child.wait();
-                if let Some(t) = t_out {
-                    let _ = t.join();
-                }
-                if let Some(t) = t_err {
-                    let _ = t.join();
-                }
-                let log = String::from_utf8_lossy(
-                    &shared_log.lock().unwrap_or_else(|e| e.into_inner()),
-                )
-                .into_owned();
-                if config.keep_failed {
-                    temp.keep();
-                }
-                return Err(BuildError::TimedOut {
-                    drv_path: req.drv_path.clone(),
-                    timeout: limit,
-                    silent: false,
-                    log,
-                });
-            }
-        }
-        if let Some(silent_limit) = req.max_silent_time {
-            let idle = last_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .elapsed();
-            if idle >= silent_limit {
-                kill_process_tree(pid);
-                let _ = child.wait();
-                if let Some(t) = t_out {
-                    let _ = t.join();
-                }
-                if let Some(t) = t_err {
-                    let _ = t.join();
-                }
-                let log = String::from_utf8_lossy(
-                    &shared_log.lock().unwrap_or_else(|e| e.into_inner()),
-                )
-                .into_owned();
-                if config.keep_failed {
-                    temp.keep();
-                }
-                return Err(BuildError::TimedOut {
-                    drv_path: req.drv_path.clone(),
-                    timeout: silent_limit,
-                    silent: true,
-                    log,
-                });
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                return Err(BuildError::io("waiting for builder", e));
-            }
-        }
     };
-
-    if let Some(t) = t_out {
-        let _ = t.join();
-    }
-    if let Some(t) = t_err {
-        let _ = t.join();
-    }
-
-    let log = String::from_utf8_lossy(&shared_log.lock().unwrap_or_else(|e| e.into_inner()))
-        .into_owned();
-    if !status.success() {
+    let (status, log) =
+        monitor(req, config, start, pid, reader.as_fd(), true).inspect_err(|_| {
+            if config.keep_failed {
+                temp.keep();
+            }
+        })?;
+    if status.exit_status() != Some(0) {
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::BuilderFailed {
+        return Err(Box::new(BuildError::BuilderFailed {
             drv_path: req.drv_path.clone(),
-            exit_code: status.code(),
-            signal: status.signal(),
+            exit_code: status.exit_status(),
+            signal: status.terminating_signal(),
             log,
-        });
+        }));
     }
 
     Ok(SandboxOutcome {
@@ -671,22 +583,200 @@ fn run_staged(
     })
 }
 
-/// Send `SIGKILL` to the builder's process group and process via safe `rustix` wrappers.
-fn kill_process_tree(raw_pid: u32) {
-    if let Some(pid) = i32::try_from(raw_pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+/// Serialize creation of pipe writers through their last close in the parent.
+/// No child may touch this mutex, including dropping its guard after fork.
+static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct LogCollector<'a> {
+    req: &'a SandboxRequest<'a>,
+    start: Instant,
+    last_activity: AtomicU64,
+    limit: usize,
+    captured: Vec<u8>,
+    line: Vec<u8>,
+}
+
+impl<'a> LogCollector<'a> {
+    fn new(req: &'a SandboxRequest<'a>, start: Instant, limit: usize) -> Self {
+        Self {
+            req,
+            start,
+            limit,
+            captured: Vec::new(),
+            line: Vec::new(),
+            last_activity: AtomicU64::new(start.elapsed().as_nanos() as u64),
+        }
+    }
+
+    fn emit(&mut self) {
+        if let Some(hook) = &self.req.on_log_line {
+            hook(self.req.drv_path, &String::from_utf8_lossy(&self.line));
+        }
+        self.line.clear();
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        self.last_activity
+            .store(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let n = data.len().min(self.limit - self.captured.len());
+        self.captured.extend_from_slice(&data[..n]);
+        if self.req.on_log_line.is_some() {
+            for part in data.split_inclusive(|&b| b == b'\n') {
+                let body = part.strip_suffix(b"\n").unwrap_or(part);
+                let n = body.len().min(self.limit - self.line.len());
+                self.line.extend_from_slice(&body[..n]);
+                if body.len() < part.len() {
+                    self.emit();
+                }
+            }
+        }
+    }
+
+    // Bound each drain so continuous output cannot starve cancellation or reaping.
+    fn drain(&mut self, fd: BorrowedFd<'_>, batches: usize) -> io::Result<bool> {
+        let mut buf = [0; 16384];
+        for _ in 0..batches {
+            match rustix::io::read(fd, &mut buf) {
+                Ok(0) => return Ok(true),
+                Ok(n) => self.append(&buf[..n]),
+                Err(Errno::INTR) => continue,
+                Err(Errno::WOULDBLOCK) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(mut self) -> String {
+        if !self.line.is_empty() {
+            self.emit();
+        }
+        String::from_utf8_lossy(&self.captured).into_owned()
+    }
+}
+
+fn nonblocking(fd: impl AsFd) -> BuildResult<()> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    fcntl_getfl(&fd)
+        .and_then(|flags| fcntl_setfl(fd, flags | OFlags::NONBLOCK))
+        .map_err(|e| Box::new(BuildError::io("setting nonblocking pipe", e.into())))
+}
+
+fn kill_and_reap(pid: Pid) {
+    let _ = kill_process_group(pid, Signal::KILL);
+    let _ = kill_process(pid, Signal::KILL);
+    while let Err(Errno::INTR) = waitpid(Some(pid), WaitOptions::empty()) {}
+}
+
+/// A single reader owns both streams. Reap independently of EOF, since even
+/// a descendant that starts a new session can retain the writer indefinitely.
+fn monitor(
+    req: &SandboxRequest<'_>,
+    config: &SandboxConfig,
+    start: Instant,
+    pid: Pid,
+    pipe: BorrowedFd<'_>,
+    staged: bool,
+) -> BuildResult<(rustix::process::WaitStatus, String)> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    #[cfg(target_os = "linux")]
+    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok();
+    #[cfg(not(target_os = "linux"))]
+    let pidfd: Option<std::os::fd::OwnedFd> = None;
+    let mut log = LogCollector::new(req, start, config.max_log_bytes);
+    let mut eof = false;
+    let mut fds = Vec::with_capacity(2);
+    loop {
+        if !eof {
+            eof = log.drain(pipe, 16).map_err(|e| {
+                kill_and_reap(pid);
+                BuildError::io("reading build log", e)
+            })?;
+        }
+        match waitpid(Some(pid), WaitOptions::NOHANG) {
+            Ok(Some((_, status))) => {
+                if staged {
+                    // The leader has already been reaped. Only signal its group.
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
+                if !eof {
+                    log.drain(pipe, 256)
+                        .map_err(|e| BuildError::io("draining build log", e))?;
+                }
+                return Ok((status, log.finish()));
+            }
+            Ok(None) => {}
+            Err(Errno::INTR) => continue,
+            Err(e) => {
+                if e != Errno::CHILD {
+                    kill_and_reap(pid);
+                }
+                return Err(Box::new(BuildError::io(
+                    "waiting for sandbox process",
+                    e.into(),
+                )));
+            }
+        }
+        if req.cancel.load(Ordering::Acquire) {
+            kill_and_reap(pid);
+            return Err(Box::new(BuildError::Cancelled {
+                drv_path: req.drv_path.clone(),
+            }));
+        }
+
+        // Cancellation is an atomic flag without a wakeup fd. Bound its
+        // latency while always polling to the nearer actual timeout deadline.
+        let mut sleep = Duration::from_millis(20);
+        let elapsed = start.elapsed();
+        let idle = elapsed.saturating_sub(Duration::from_nanos(
+            log.last_activity.load(Ordering::Relaxed),
+        ));
+        for (limit, age, silent) in [
+            (req.timeout, elapsed, false),
+            (req.max_silent_time, idle, true),
+        ] {
+            if let Some(limit) = limit {
+                if age >= limit {
+                    kill_and_reap(pid);
+                    let _ = log.drain(pipe, 256);
+                    return Err(Box::new(BuildError::TimedOut {
+                        drv_path: req.drv_path.clone(),
+                        timeout: limit,
+                        silent,
+                        log: log.finish(),
+                    }));
+                }
+                sleep = sleep.min(limit - age);
+            }
+        }
+        fds.clear();
+        if !eof {
+            fds.push(PollFd::from_borrowed_fd(pipe, PollFlags::IN));
+        }
+        if let Some(fd) = &pidfd {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: sleep.subsec_nanos().into(),
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(e) => {
+                kill_and_reap(pid);
+                return Err(Box::new(BuildError::io(
+                    "polling sandbox process",
+                    e.into(),
+                )));
+            }
+        }
     }
 }
 
 /// Write standard Nix `/etc/{passwd,group,hosts}` into `chroot_etc`.
 #[cfg(target_os = "linux")]
 pub(crate) fn write_sandbox_etc(chroot_etc: &Path, uid: u32, gid: u32) -> BuildResult<()> {
-    fs::create_dir_all(chroot_etc)
-        .map_err(|e| BuildError::io("creating sandbox /etc", e))?;
+    fs::create_dir_all(chroot_etc).map_err(|e| BuildError::io("creating sandbox /etc", e))?;
     let passwd = format!(
         "root:x:0:0:Nix build user:/build:/noshell\n\
          nixbld:x:{uid}:{gid}:Nix build user:/build:/noshell\n\
@@ -699,7 +789,11 @@ pub(crate) fn write_sandbox_etc(chroot_etc: &Path, uid: u32, gid: u32) -> BuildR
     );
     let hosts = "127.0.0.1 localhost\n::1 localhost\n";
 
-    for (name, content) in [("passwd", passwd.as_str()), ("group", group.as_str()), ("hosts", hosts)] {
+    for (name, content) in [
+        ("passwd", passwd.as_str()),
+        ("group", group.as_str()),
+        ("hosts", hosts),
+    ] {
         let p = chroot_etc.join(name);
         let mut f = fs::File::create(&p)
             .map_err(|e| BuildError::io(format!("creating sandbox /etc/{name}"), e))?;

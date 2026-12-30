@@ -1035,7 +1035,7 @@ fn discover_file_cache_closure(
                 }
             }
         }
-        graph.insert(sp.clone(), narinfo_to_valid_path_info(&ni));
+        graph.insert(sp.clone(), ValidPathInfo::from(&ni));
         narinfos.insert(sp, ni);
     }
 
@@ -1183,7 +1183,7 @@ fn copy_http_cache_to_local(
 
     let graph: BTreeMap<StorePath, ValidPathInfo> = hits
         .iter()
-        .map(|(sp, hit)| (sp.clone(), narinfo_to_valid_path_info(&hit.info)))
+        .map(|(sp, hit)| (sp.clone(), ValidPathInfo::from(hit.info.as_ref())))
         .collect();
     let ordered = topo_sort_paths(&graph);
 
@@ -1704,7 +1704,7 @@ fn copy_cache_to_cache(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
                 })?;
                 let graph = hits
                     .iter()
-                    .map(|(sp, ni)| (sp.clone(), narinfo_to_valid_path_info(ni)))
+                    .map(|(sp, ni)| (sp.clone(), ValidPathInfo::from(ni)))
                     .collect();
                 (hits, graph)
             }
@@ -2294,26 +2294,6 @@ fn pull_paths(
     }
 
     Ok(report)
-}
-
-fn narinfo_to_valid_path_info(ni: &NarInfo) -> ValidPathInfo {
-    let mut signatures = BTreeSet::new();
-    if !ni.signature.is_empty() {
-        signatures.insert(ni.signature.clone());
-    }
-    ValidPathInfo {
-        path: ni.path.clone(),
-        nar_hash: ni.nar_hash,
-        nar_size: ni.nar_size,
-        registration_time: 0,
-        deriver: ni.deriver.clone(),
-        references: ni.references.clone(),
-        ultimate: false,
-        signatures,
-        ca: ni.ca,
-        provenance: None,
-        has_provenance_field: false,
-    }
 }
 
 struct CountingWriter<'a> {

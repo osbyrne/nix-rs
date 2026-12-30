@@ -14,6 +14,8 @@ use std::process::Command;
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow process-fork sysctl-read)
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
 (allow signal (target same-sandbox))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-read-metadata (literal "/etc") (literal "/var") (literal "/dev"))
@@ -112,7 +114,8 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
         Ok(())
     };
 
-    grant(&root.join("build"), true)?;
+    let build = root.join("build");
+    grant(&build, true)?;
     let store_dir = req.store.store_dir();
     let prefix = format!("{}/", store_dir.trim_end_matches('/'));
     let mut extra = Vec::new();
@@ -131,6 +134,17 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
     for input in req.input_mounts.values().chain(closure.values()) {
         grant(input, false)?;
     }
+    let build = quoted(&build.join(""))?;
+    writeln!(
+        rules,
+        "(allow network-bind network-inbound (local unix-socket (path-prefix {build})))"
+    )
+    .unwrap();
+    writeln!(
+        rules,
+        "(allow network-outbound (remote unix-socket (path-prefix {build})))"
+    )
+    .unwrap();
     for parent in ancestors {
         writeln!(
             rules,
@@ -157,7 +171,7 @@ pub(super) fn command(
     let file = root.join("sandbox.sb");
     fs::write(&file, profile(config, req, root)?)?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    command.arg("-f").arg(file).arg(builder);
+    command.arg("-f").arg(file).arg("--").arg(builder);
     Ok(command)
 }
 
@@ -232,12 +246,22 @@ mod tests {
             assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
             assert_eq!(
                 cmd.get_args().collect::<Vec<_>>(),
-                [OsStr::new("-f"), file.as_os_str(), OsStr::new("/bin/sh")]
+                [
+                    OsStr::new("-f"),
+                    file.as_os_str(),
+                    OsStr::new("--"),
+                    OsStr::new("/bin/sh")
+                ]
             );
             let rules = fs::read_to_string(file).unwrap();
             assert!(rules.starts_with("(version 1)\n(deny default)\n"));
             assert!(rules.contains(SHELL));
-            assert!(!rules.contains("(allow network"));
+            assert!(!rules.contains("(allow network*"));
+            assert!(rules.contains(r#"(remote ip "localhost:*")"#));
+            assert!(rules.contains(&format!(
+                "unix-socket (path-prefix {})",
+                quoted(&root.join("build/")).unwrap()
+            )));
             let Output::InputAddressed(out) = &req.drv.outputs["out"] else {
                 unreachable!()
             };
@@ -330,7 +354,7 @@ mod tests {
             }
             assert!(matches!(
                 super::super::run_builder(&config, &req),
-                Err(crate::BuildError::SandboxSetup { .. })
+                Err(e) if matches!(*e, crate::BuildError::SandboxSetup { .. })
             ));
         });
     }

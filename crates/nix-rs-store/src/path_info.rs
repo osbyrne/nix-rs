@@ -117,7 +117,46 @@ pub struct ValidPathInfo {
     pub has_provenance_field: bool,
 }
 
+impl From<&crate::NarInfo> for ValidPathInfo {
+    fn from(ni: &crate::NarInfo) -> Self {
+        let mut signatures = BTreeSet::new();
+        if !ni.signature.is_empty() {
+            signatures.insert(ni.signature.clone());
+        }
+        ValidPathInfo {
+            path: ni.path.clone(),
+            nar_hash: ni.nar_hash,
+            nar_size: ni.nar_size,
+            registration_time: 0,
+            deriver: ni.deriver.clone(),
+            references: ni.references.clone(),
+            ultimate: false,
+            signatures,
+            ca: ni.ca,
+            provenance: None,
+            has_provenance_field: false,
+        }
+    }
+}
+
 impl ValidPathInfo {
+    /// Metadata for a locally verified build or source before registration.
+    pub fn local(path: StorePath, nar_hash: Hash, nar_size: u64) -> Self {
+        Self {
+            path,
+            nar_hash,
+            nar_size,
+            registration_time: 0,
+            deriver: None,
+            references: BTreeSet::new(),
+            ultimate: true,
+            signatures: BTreeSet::new(),
+            ca: None,
+            provenance: None,
+            has_provenance_field: false,
+        }
+    }
+
     /// Split a `<keyName>:<base64Sig>` signature entry.
     pub fn split_signature(sig: &str) -> Option<(&str, &str)> {
         sig.split_once(':')

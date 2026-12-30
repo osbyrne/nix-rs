@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Fast source ingestion, Git tree walking, and Lazy Trees for nix-rs"
 
 [dependencies]
+rustc-hash.workspace = true
 nix-rs-core = { workspace = true }
 ignore = "0.4"
 rustix = { version = "1", features = ["fs"] }

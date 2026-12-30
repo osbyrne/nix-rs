@@ -16,6 +16,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/osbyrne/nix-rs"
 
 [workspace.dependencies]
+rustc-hash = "1.1"
 nix-rs-core = { path = "crates/nix-rs-core" }
 nix-rs-fetcher = { path = "crates/nix-rs-fetcher" }
 nix-rs-store = { path = "crates/nix-rs-store" }
@@ -26,3 +27,11 @@ nix-rs-build = { path = "crates/nix-rs-build" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+disallowed_types = "deny"

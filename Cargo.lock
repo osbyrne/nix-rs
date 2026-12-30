@@ -564,11 +564,12 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-build"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "libc",
  "nix-rs-core",
  "nix-rs-store",
+ "rustc-hash",
  "rustix",
  "serde_json",
  "tempfile",
@@ -576,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-cli"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "nix-rs-build",
@@ -585,6 +586,7 @@ dependencies = [
  "nix-rs-fetcher",
  "nix-rs-store",
  "ring",
+ "rustc-hash",
  "serde_json",
  "tempfile",
  "zstd",
@@ -592,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "rustix",
@@ -601,21 +603,24 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-eval"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "aho-corasick",
+ "lru",
  "nix-rs-core",
  "nix-rs-fetcher",
  "regex-automata",
+ "rustc-hash",
  "serde_json",
 ]
 
 [[package]]
 name = "nix-rs-fetcher"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "ignore",
  "nix-rs-core",
+ "rustc-hash",
  "rustix",
  "serde_json",
  "tempfile",
@@ -623,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "nix-rs-store"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "blake3",
@@ -638,6 +643,7 @@ dependencies = [
  "nix-rs-core",
  "ring",
  "rusqlite",
+ "rustc-hash",
  "rustix",
  "rustls",
  "tempfile",
@@ -741,6 +747,12 @@ dependencies = [
  "smallvec",
  "sqlite-wasm-rs",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustix"

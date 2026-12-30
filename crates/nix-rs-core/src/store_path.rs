@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::{fmt, str::FromStr};
 
 const HASH_LEN: usize = 32;
-const MAX_NAME_LEN: usize = 211;
+use crate::limits::MAX_NAME_LEN;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorePathError {
@@ -57,6 +57,22 @@ pub struct StorePath {
 }
 
 impl StorePath {
+    fn offset(dir: &str) -> u16 {
+        let Ok(offset) = u16::try_from(dir.len() + 1) else {
+            unreachable!("validated store directory exceeds u16");
+        };
+        assert_eq!(usize::from(offset), dir.len() + 1);
+        offset
+    }
+
+    #[inline]
+    fn base_start(&self) -> usize {
+        let start = usize::from(self.base_offset);
+        assert_eq!(self.full.as_bytes()[start - 1], b'/');
+        assert_eq!(self.full.as_bytes()[start + HASH_LEN], b'-');
+        start
+    }
+
     /// Validate a Nix store object name (the suffix after `<32-char-hash>-`).
     pub fn validate_name(name: &str) -> Result<(), StorePathError> {
         if name.is_empty()
@@ -90,13 +106,13 @@ impl StorePath {
         Self::validate_name(name)?;
         Ok(Self {
             full: Arc::from(path),
-            base_offset: (store_dir.len() + 1) as u16,
+            base_offset: Self::offset(store_dir),
         })
     }
 
     fn from_parts(store_dir: &str, hash_part: &str, name: &str) -> Self {
-        debug_assert_eq!(hash_part.len(), HASH_LEN);
-        debug_assert!(store_dir.len() < u16::MAX as usize);
+        assert_eq!(hash_part.len(), HASH_LEN);
+        assert!(store_dir.len() < u16::MAX as usize);
         let mut full = String::with_capacity(store_dir.len() + 1 + HASH_LEN + 1 + name.len());
         full.push_str(store_dir);
         full.push('/');
@@ -105,7 +121,7 @@ impl StorePath {
         full.push_str(name);
         Self {
             full: Arc::from(full),
-            base_offset: (store_dir.len() + 1) as u16,
+            base_offset: Self::offset(store_dir),
         }
     }
 
@@ -116,23 +132,23 @@ impl StorePath {
 
     #[inline]
     pub fn store_dir(&self) -> &str {
-        &self.full[..usize::from(self.base_offset) - 1]
+        &self.full[..self.base_start() - 1]
     }
 
     #[inline]
     pub fn base_name(&self) -> &str {
-        &self.full[usize::from(self.base_offset)..]
+        &self.full[self.base_start()..]
     }
 
     #[inline]
     pub fn hash_part(&self) -> &str {
-        let start = usize::from(self.base_offset);
+        let start = self.base_start();
         &self.full[start..start + HASH_LEN]
     }
 
     #[inline]
     pub fn name(&self) -> &str {
-        &self.full[usize::from(self.base_offset) + HASH_LEN + 1..]
+        &self.full[self.base_start() + HASH_LEN + 1..]
     }
 }
 

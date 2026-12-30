@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod limits;
+
 mod blake3;
 pub mod derivation;
 pub mod hash;

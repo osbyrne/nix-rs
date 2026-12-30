@@ -50,7 +50,7 @@ pub(crate) fn encode_hex_buf<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a [u8] {
 pub(crate) fn encode_hex_string(bytes: &[u8]) -> String {
     let mut buf = vec![0u8; bytes.len() * 2];
     encode_hex_buf(bytes, &mut buf);
-    String::from_utf8(buf).expect("hex digits are ASCII")
+    String::from_utf8(buf).unwrap_or_else(|_| unreachable!("hex digits are ASCII"))
 }
 
 /// Strictly decode ASCII hex digits (no leading `+`/`-`, no whitespace) into `out`.
@@ -63,7 +63,7 @@ pub(crate) fn decode_hex_into(input: &str, out: &mut [u8]) -> Result<(), String>
             raw.len()
         ));
     }
-    for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+    for (dst, pair) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
         let hi = HEX_DECODE[pair[0] as usize];
         let lo = HEX_DECODE[pair[1] as usize];
         if ((hi | lo) & 0xF0) != 0 {
@@ -144,7 +144,7 @@ impl AsRef<[u8]> for Sha256Digest {
 impl fmt::Display for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.to_hex_bytes();
-        let s = std::str::from_utf8(&hex).expect("hex digits are ASCII");
+        let s = std::str::from_utf8(&hex).unwrap_or_else(|_| unreachable!("hex digits are ASCII"));
         f.write_str(s)
     }
 }
@@ -325,11 +325,17 @@ impl Hash {
             ));
         }
         Ok(match algo {
-            HashAlgorithm::Md5 => Self::Md5(bytes.try_into().unwrap()),
-            HashAlgorithm::Sha1 => Self::Sha1(bytes.try_into().unwrap()),
-            HashAlgorithm::Sha256 => Self::Sha256(bytes.try_into().unwrap()),
-            HashAlgorithm::Sha512 => Self::Sha512(bytes.try_into().unwrap()),
-            HashAlgorithm::Blake3 => Self::Blake3(bytes.try_into().unwrap()),
+            HashAlgorithm::Md5 => Self::Md5(bytes.try_into().map_err(|_| "invalid digest size")?),
+            HashAlgorithm::Sha1 => Self::Sha1(bytes.try_into().map_err(|_| "invalid digest size")?),
+            HashAlgorithm::Sha256 => {
+                Self::Sha256(bytes.try_into().map_err(|_| "invalid digest size")?)
+            }
+            HashAlgorithm::Sha512 => {
+                Self::Sha512(bytes.try_into().map_err(|_| "invalid digest size")?)
+            }
+            HashAlgorithm::Blake3 => {
+                Self::Blake3(bytes.try_into().map_err(|_| "invalid digest size")?)
+            }
         })
     }
 
@@ -346,7 +352,7 @@ impl Hash {
             _ => false,
         };
         if is_sri {
-            let (prefix, rest) = input.split_once('-').unwrap();
+            let (prefix, rest) = input.split_once('-').ok_or("missing SRI separator")?;
             let algo = HashAlgorithm::parse(prefix)?;
             if let Some(hint) = algo_hint {
                 if hint != algo {

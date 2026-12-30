@@ -107,14 +107,14 @@ fn compress(
 
 #[inline(always)]
 fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
-    compression_output[0..8].try_into().unwrap()
+    compression_output.as_chunks::<8>().0[0]
 }
 
 #[inline(always)]
 fn words_from_le_bytes_64(bytes: &[u8; 64]) -> [u32; 16] {
     let mut words = [0u32; 16];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
-        *word = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*chunk);
     }
     words
 }

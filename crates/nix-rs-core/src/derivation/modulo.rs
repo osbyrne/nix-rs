@@ -34,6 +34,10 @@ impl HashModuloCache {
 
     #[inline]
     pub fn insert(&mut self, path: StorePath, value: HashModulo) -> Option<HashModulo> {
+        if self.entries.len() >= crate::limits::MODULO_ENTRIES && !self.entries.contains_key(&path)
+        {
+            self.entries.pop_first();
+        }
         self.entries.insert(path, value)
     }
 
@@ -151,6 +155,9 @@ impl Derivation {
         // `finish` holds `(path, drv, visit_len_mark)` frames ready to complete once
         // all of their pushed children have been popped from `visit` (O(1) push/pop,
         // no `Vec::insert`).
+        let mut remaining = crate::limits::MODULO_EDGES
+            .checked_sub(self.input_drvs.len())
+            .ok_or("too many derivation inputs")?;
         let mut visiting: BTreeSet<StorePath> = BTreeSet::new();
         let mut visit: Vec<StorePath> = self.input_drvs.keys().cloned().collect();
         let mut finish: Vec<(StorePath, Derivation, usize)> = Vec::new();
@@ -160,9 +167,15 @@ impl Derivation {
                 if visit.len() > mark {
                     break;
                 }
-                let (path, drv, _) = finish.pop().unwrap();
+                let Some((path, drv, _)) = finish.pop() else {
+                    unreachable!("unpaired derivation traversal")
+                };
                 visiting.remove(&path);
                 let modulo = drv.hash_with_inputs(false, cache)?;
+                // Never evict an input while another pending hash may still need it.
+                if cache.len() >= crate::limits::MODULO_ENTRIES {
+                    return Err("derivation hash cache limit exceeded".into());
+                }
                 cache.insert(path, modulo);
             }
 
@@ -175,9 +188,15 @@ impl Derivation {
             if !visiting.insert(path.clone()) {
                 return Err(format!("cyclic derivation input {path}"));
             }
+            if finish.len() >= crate::limits::MODULO_ENTRIES {
+                return Err("derivation depth limit exceeded".into());
+            }
             let drv = load(&path)?;
             let mark = visit.len();
             if drv.needs_inputs() {
+                remaining = remaining
+                    .checked_sub(drv.input_drvs.len())
+                    .ok_or("too many derivation inputs")?;
                 visit.extend(drv.input_drvs.keys().cloned());
             }
             finish.push((path, drv, mark));
@@ -190,17 +209,10 @@ impl Derivation {
         self.outputs
             .values()
             .all(|o| matches!(o, Output::InputAddressed(_) | Output::Deferred))
-            && self
-                .input_drvs
-                .values()
-                .all(|i| !i.has_dynamic_outputs())
+            && self.input_drvs.values().all(|i| !i.has_dynamic_outputs())
     }
 
-    fn hash_with_inputs(
-        &self,
-        mask: bool,
-        cache: &HashModuloCache,
-    ) -> Result<HashModulo, String> {
+    fn hash_with_inputs(&self, mask: bool, cache: &HashModuloCache) -> Result<HashModulo, String> {
         let first = self
             .outputs
             .values()
@@ -284,7 +296,7 @@ impl Derivation {
 
         let mut sink = Sha256Buf::new();
         self.encode_modulo_into(mask, &inputs, &mut sink)
-            .expect("hashing ATerm into Sha256 cannot fail");
+            .unwrap_or_else(|_| unreachable!("hashing ATerm into Sha256 cannot fail"));
         Ok(HashModulo::Regular(Hash::Sha256(sink.finalize())))
     }
 }

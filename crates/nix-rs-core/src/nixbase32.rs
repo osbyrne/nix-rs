@@ -55,14 +55,14 @@ pub(crate) fn encode_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
         out[pos] = ALPHABET[pending as usize];
     }
     debug_assert_eq!(pos, 0);
-    std::str::from_utf8(out).expect("the Nix32 alphabet is ASCII")
+    std::str::from_utf8(out).unwrap_or_else(|_| unreachable!("the Nix32 alphabet is ASCII"))
 }
 
 pub fn encode(bytes: &[u8]) -> String {
     let len = (bytes.len() * 8).div_ceil(5);
     let mut digits = vec![0u8; len];
     encode_into(bytes, &mut digits);
-    String::from_utf8(digits).expect("the Nix32 alphabet is ASCII")
+    String::from_utf8(digits).unwrap_or_else(|_| unreachable!("the Nix32 alphabet is ASCII"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -10,7 +10,8 @@ use crate::{
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use nix_rs_core::{StorePath, DEFAULT_STORE_DIR};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,18 +81,27 @@ pub fn narinfo_config_from_nix_conf() -> NarInfoConfig {
     let conf_dir = env::var_os("NIX_CONF_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/nix"));
-    for name in ["nix.conf", "nix.custom.conf"] {
-        if let Ok(s) = fs::read_to_string(conf_dir.join(name)) {
-            texts.push(s);
-        }
-    }
     let user_conf = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .map(|d| d.join("nix/nix.conf"));
-    if let Some(p) = user_conf {
-        if let Ok(s) = fs::read_to_string(p) {
-            texts.push(s);
+    for p in [conf_dir.join("nix.conf"), conf_dir.join("nix.custom.conf")]
+        .into_iter()
+        .chain(user_conf)
+    {
+        match fs::read_to_string(&p) {
+            Ok(s) => texts.push(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => {
+                eprintln!(
+                    "warning: disabling substitution, cannot read '{}': {e}",
+                    p.display()
+                );
+                return NarInfoConfig {
+                    substituters: Vec::new(),
+                    ..Default::default()
+                };
+            }
         }
     }
     if let Ok(extra) = env::var("NIX_CONFIG") {
@@ -124,9 +134,7 @@ fn parse_http_substituter(raw: &str) -> Option<ParsedSubstituter> {
     }
     let base_url = base_part.trim_end_matches('/').to_owned();
     let uri: hyper::Uri = base_url.parse().ok()?;
-    if uri.host().is_none() {
-        return None;
-    }
+    uri.host()?;
 
     let mut priority = DEFAULT_SUBSTITUTER_PRIORITY;
     if let Some(query) = query_opt {
@@ -166,7 +174,8 @@ pub fn parse_nix_conf_substituters(configs: &[String]) -> NarInfoConfig {
         base_url: "https://cache.nixos.org".to_owned(),
         priority: DEFAULT_SUBSTITUTER_PRIORITY,
     }];
-    let mut trusted_keys = vec![TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()];
+    let mut trusted_keys = vec![TrustedKey::parse(NIXOS_CACHE_KEY)
+        .unwrap_or_else(|_| unreachable!("invalid built-in cache key"))];
 
     for text in configs {
         for raw in text.lines() {
@@ -218,10 +227,11 @@ pub fn parse_nix_conf_substituters(configs: &[String]) -> NarInfoConfig {
     // Rust's `sort_by_key` is stable, preserving config order for equal priorities.
     substituters.sort_by_key(|s| s.priority);
 
-    let mut cfg = NarInfoConfig::default();
-    cfg.substituters = substituters.into_iter().map(|s| s.base_url).collect();
-    cfg.trusted_keys = trusted_keys;
-    cfg
+    NarInfoConfig {
+        substituters: substituters.into_iter().map(|s| s.base_url).collect(),
+        trusted_keys,
+        ..NarInfoConfig::default()
+    }
 }
 
 fn find_local(config: &RealizeConfig, path: &StorePath) -> Option<PathBuf> {
@@ -328,7 +338,10 @@ async fn substitute_missing_async(
     roots: &[StorePath],
     report: &mut RealizeReport,
 ) -> Result<(), String> {
-    let sub_cfg = config.substituter_config.clone().unwrap();
+    let sub_cfg = config
+        .substituter_config
+        .clone()
+        .ok_or("missing substituter config")?;
     if sub_cfg.substituters.is_empty() {
         for sp in roots {
             report.missing.insert(sp.clone());
@@ -353,7 +366,7 @@ async fn substitute_missing_async(
         None => None,
     };
 
-    let mut hits: HashMap<StorePath, NarInfoHit> = HashMap::new();
+    let mut hits: FxHashMap<StorePath, NarInfoHit> = FxHashMap::default();
     let mut stream = std::pin::pin!(client.lookup_closure(roots.iter().cloned()));
     while let Some((sp, res)) = stream.next().await {
         match res {
@@ -369,7 +382,6 @@ async fn substitute_missing_async(
             }
         }
     }
-    drop(stream);
 
     if hits.is_empty() {
         return Ok(());
@@ -513,7 +525,7 @@ async fn substitute_missing_async(
 
 fn closure_complete(
     root: &StorePath,
-    hits: &HashMap<StorePath, NarInfoHit>,
+    hits: &FxHashMap<StorePath, NarInfoHit>,
     physical: &BTreeMap<StorePath, PathBuf>,
 ) -> bool {
     let mut visited = BTreeSet::new();
@@ -675,8 +687,11 @@ mod tests {
             std::slice::from_ref(&dep_sp),
         );
 
-        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
-        routes.insert(format!("/{}.narinfo", dep_sp.hash_part()), dep_info.into_bytes());
+        let mut routes: FxHashMap<String, Vec<u8>> = FxHashMap::default();
+        routes.insert(
+            format!("/{}.narinfo", dep_sp.hash_part()),
+            dep_info.into_bytes(),
+        );
         routes.insert(
             format!("/{}.narinfo", root_sp.hash_part()),
             root_info.into_bytes(),

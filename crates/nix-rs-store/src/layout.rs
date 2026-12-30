@@ -2,14 +2,13 @@
 //! locking (`StoreLock` over `<state_dir>/gc.lock`), and transactional SQLite
 //! store writer (`StoreDbWriter`) shared by `nix-rs-store` and `nix-rs-build`.
 
-use crate::db::{
-    LocalStoreReader, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR,
-};
+use rustc_hash::FxHashMap;
+use crate::db::{LocalStoreReader, StoreConfig, StoreError, StoreResult, DEFAULT_STATE_DIR};
 use crate::path_info::{ContentAddress, ValidPathInfo};
 use nix_rs_core::{Hash, StorePath, DEFAULT_STORE_DIR};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use rustix::fs::{flock, FlockOperation};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -138,6 +137,7 @@ pub enum LockMode {
 }
 
 /// RAII advisory `flock(2)` guard over `<state_dir>/gc.lock`.
+#[must_use]
 pub struct StoreLock {
     _file: File,
 }
@@ -285,7 +285,8 @@ impl StoreDbWriter {
             .as_secs() as i64;
 
         let mut ids: Vec<i64> = Vec::with_capacity(entries.len());
-        let mut path_to_id: HashMap<String, i64> = HashMap::with_capacity(entries.len());
+        let mut path_to_id: FxHashMap<String, i64> =
+            FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
 
         // Pass 1: upsert ValidPaths rows with merged signatures and collect IDs via RETURNING id.
         {
@@ -402,7 +403,7 @@ impl StoreDbWriter {
         &self,
         store_dir: &str,
     ) -> StoreResult<BTreeMap<StorePath, ValidPathInfo>> {
-        let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::new();
+        let mut by_id: FxHashMap<i64, ValidPathInfo> = FxHashMap::default();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca \
@@ -455,7 +456,7 @@ impl StoreDbWriter {
             }
         }
 
-        let id_to_path: HashMap<i64, StorePath> = by_id
+        let id_to_path: FxHashMap<i64, StorePath> = by_id
             .iter()
             .map(|(&id, info)| (id, info.path.clone()))
             .collect();

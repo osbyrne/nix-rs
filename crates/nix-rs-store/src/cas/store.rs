@@ -10,8 +10,10 @@ use crate::cas::merkle::{
 use crate::unpack::Deduplication;
 use nix_rs_core::{nar, StorePath};
 use ring::digest::{Context as Sha256Context, SHA256};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use rustix::fs::{renameat_with, RenameFlags, CWD};
-use std::collections::{HashMap, HashSet};
+
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::{self, IoSlice, Read, Write};
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const NAR_ZEROES: [u8; 8] = [0; 8];
-const MAX_TREE_DEPTH: usize = 1024;
+use crate::limits::MAX_TREE_DEPTH;
 
 // Pre-framed 8-byte-aligned static NAR token clusters to minimize hash/write calls.
 const NAR_FRAMED_MAGIC: &[u8] = b"\x0d\x00\x00\x00\x00\x00\x00\x00nix-archive-1\x00\x00\x00";
@@ -252,6 +254,48 @@ pub struct ChunkStore {
     shards: Arc<ShardDirCache>,
 }
 
+enum Visit<'a> {
+    Node(&'a DirEntryKind),
+    Entry(&'a [u8]),
+    EndEntry,
+    EndDirectory(&'a DirectoryNode),
+}
+
+/// Visit directory entries in NAR order. The visitor can prune a subtree by
+/// returning None for its directory. Keep only the active ancestor chain.
+fn walk_merkle(
+    root: &DirEntryKind,
+    mut visit: impl FnMut(Visit<'_>) -> io::Result<Option<DirectoryNode>>,
+) -> io::Result<()> {
+    let Some(dir) = visit(Visit::Node(root))? else {
+        return Ok(());
+    };
+    let mut stack = vec![(dir, 0usize)];
+    let mut remaining = crate::limits::TREE_ITEMS - 1;
+    while let Some((dir, index)) = stack.last_mut() {
+        if *index != 0 {
+            visit(Visit::EndEntry)?;
+        }
+        let Some((name, child)) = dir.entry(*index) else {
+            visit(Visit::EndDirectory(dir))?;
+            stack.pop();
+            continue;
+        };
+        *index += 1;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| invalid("CAS tree item limit exceeded"))?;
+        visit(Visit::Entry(name))?;
+        if let Some(next) = visit(Visit::Node(child))? {
+            if stack.len() >= MAX_TREE_DEPTH {
+                return Err(invalid("CAS Merkle tree exceeds maximum depth"));
+            }
+            stack.push((next, 0));
+        }
+    }
+    Ok(())
+}
+
 impl ChunkStore {
     /// Open or initialize a content-addressed chunk store at `root`.
     pub fn open(root: impl Into<PathBuf>, config: ChunkStoreConfig) -> io::Result<Self> {
@@ -290,7 +334,8 @@ impl ChunkStore {
     }
 
     fn sharded_hex_path(&self, dir_name: &str, hex: &[u8; 64]) -> PathBuf {
-        let hex_str = std::str::from_utf8(hex).expect("hex digits are ASCII");
+        let hex_str =
+            std::str::from_utf8(hex).unwrap_or_else(|_| unreachable!("hex digits are ASCII"));
         let mut p = PathBuf::with_capacity(self.root.as_os_str().len() + dir_name.len() + 69);
         p.push(&self.root);
         p.push(dir_name);
@@ -310,7 +355,8 @@ impl ChunkStore {
             HEX_DIGITS[(shard >> 4) as usize],
             HEX_DIGITS[(shard & 0x0f) as usize],
         ];
-        let prefix_str = std::str::from_utf8(&prefix).expect("hex digits are ASCII");
+        let prefix_str =
+            std::str::from_utf8(&prefix).unwrap_or_else(|_| unreachable!("hex digits are ASCII"));
         let dir_name = ns.dir_name();
         let mut p = PathBuf::with_capacity(self.root.as_os_str().len() + dir_name.len() + 4);
         p.push(&self.root);
@@ -514,15 +560,16 @@ impl ChunkStore {
 
         match tag[0] {
             CHUNK_ENCODING_RAW => {
-                if let Ok(meta) = file.metadata() {
-                    let hint = usize::try_from(meta.len().saturating_sub(1))
-                        .unwrap_or(0)
-                        .min(ABSOLUTE_MAX_CHUNK_SIZE);
-                    if out.capacity() < hint {
-                        out.reserve(hint);
-                    }
+                let hint = usize::try_from(file.metadata()?.len().saturating_sub(1))
+                    .ok()
+                    .filter(|&len| len <= ABSOLUTE_MAX_CHUNK_SIZE)
+                    .ok_or_else(|| invalid("oversized raw CAS chunk"))?;
+                out.reserve(hint);
+                file.take(ABSOLUTE_MAX_CHUNK_SIZE as u64 + 1)
+                    .read_to_end(out)?;
+                if out.len() > ABSOLUTE_MAX_CHUNK_SIZE {
+                    return Err(invalid("oversized raw CAS chunk"));
                 }
-                file.read_to_end(out)?;
             }
             CHUNK_ENCODING_ZSTD => {
                 let mut decoder = zstd::Decoder::new(file)?;
@@ -565,12 +612,8 @@ impl ChunkStore {
         Ok((digest, was_new))
     }
 
-    fn get_manifest_checked(
-        &self,
-        digest: Blake3Digest,
-        verify: bool,
-    ) -> io::Result<FileManifest> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Manifests, digest))?;
+    fn get_manifest_checked(&self, digest: Blake3Digest, verify: bool) -> io::Result<FileManifest> {
+        let bytes = read_object(self.sharded_path(ShardNamespace::Manifests, digest))?;
         if verify && blake3_hash(&bytes) != digest {
             return Err(invalid("CAS file manifest BLAKE3 digest mismatch"));
         }
@@ -583,6 +626,9 @@ impl ChunkStore {
 
     pub fn put_directory(&self, dir: &DirectoryNode) -> io::Result<(Blake3Digest, bool)> {
         let bytes = dir.encode();
+        if bytes.len() as u64 > crate::limits::CAS_OBJECT_BYTES {
+            return Err(invalid("oversized CAS directory"));
+        }
         let digest = blake3_hash(&bytes);
         let dest = self.sharded_path(ShardNamespace::Nodes, digest);
         let (was_new, _) =
@@ -595,7 +641,7 @@ impl ChunkStore {
         digest: Blake3Digest,
         verify: bool,
     ) -> io::Result<DirectoryNode> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Nodes, digest))?;
+        let bytes = read_object(self.sharded_path(ShardNamespace::Nodes, digest))?;
         if verify && blake3_hash(&bytes) != digest {
             return Err(invalid("CAS directory node BLAKE3 digest mismatch"));
         }
@@ -621,7 +667,7 @@ impl ChunkStore {
     }
 
     pub fn get_root(&self, digest: Blake3Digest) -> io::Result<StoreObjectRoot> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Roots, digest))?;
+        let bytes = read_object(self.sharded_path(ShardNamespace::Roots, digest))?;
         if self.config.verify_on_read && blake3_hash(&bytes) != digest {
             return Err(invalid("CAS store object root BLAKE3 digest mismatch"));
         }
@@ -645,7 +691,11 @@ impl ChunkStore {
                 format!("CAS root {root_digest} does not exist"),
             ));
         }
-        self.write_index(None, &self.by_store_path(store_path), root_digest.as_bytes())
+        self.write_index(
+            None,
+            &self.by_store_path(store_path),
+            root_digest.as_bytes(),
+        )
     }
 
     /// Look up the CAS root digest registered for a `/nix/store` path.
@@ -740,7 +790,7 @@ impl ChunkStore {
         let mut nar_sink = Sha256CountingWriter::new(io::sink());
         nar_sink.write_all(NAR_FRAMED_MAGIC)?;
         let mut stats = IngestCounters::default();
-        let root_node = self.ingest_fs_node(&root_path, 0, &mut nar_sink, &mut stats)?;
+        let root_node = self.ingest_fs_node(&root_path, &mut nar_sink, &mut stats)?;
         let (nar_sha256, nar_size) = nar_sink.finish();
         let root = StoreObjectRoot::new(nar_sha256, nar_size, root_node)?;
         let (root_digest, _) = self.put_root(&root)?;
@@ -762,55 +812,96 @@ impl ChunkStore {
 
     fn ingest_fs_node(
         &self,
-        path: &Path,
-        depth: usize,
+        root: &Path,
         nar_sink: &mut Sha256CountingWriter<io::Sink>,
         stats: &mut IngestCounters,
     ) -> io::Result<DirEntryKind> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid("directory nesting exceeds NAR limit"));
+        struct Parent {
+            names: std::vec::IntoIter<Vec<u8>>,
+            current: Vec<u8>,
+            builder: DirectoryNodeBuilder,
         }
-        let meta = path.symlink_metadata()?;
-        if !meta.is_dir() && !meta.is_file() && !meta.is_symlink() {
+
+        let mut path = root.to_path_buf();
+        let mut parents = Vec::new();
+        let mut remaining = crate::limits::TREE_ITEMS - 1;
+        loop {
+            let meta = path.symlink_metadata()?;
+            let mut completed = if meta.is_dir() {
+                if parents.len() >= MAX_TREE_DEPTH {
+                    return Err(invalid("directory nesting exceeds NAR limit"));
+                }
+                nar_sink.write_all(NAR_FRAMED_DIR_OPEN)?;
+                let mut names = Vec::new();
+                let mut total = 0usize;
+                for entry in fs::read_dir(&path)? {
+                    if names.len() >= crate::limits::CAS_ENTRIES || remaining == 0 {
+                        return Err(invalid("CAS tree item limit exceeded"));
+                    }
+                    remaining -= 1;
+                    let name = entry?.file_name().as_bytes().to_vec();
+                    validate_entry_name(&name)?;
+                    total = total
+                        .checked_add(name.len())
+                        .ok_or_else(|| invalid("directory size overflow"))?;
+                    names.push(name);
+                }
+                names.sort_unstable();
+                parents.push(Parent {
+                    builder: DirectoryNodeBuilder::with_capacity(names.len(), total),
+                    names: names.into_iter(),
+                    current: Vec::new(),
+                });
+                None
+            } else {
+                Some(self.ingest_leaf(&path, &meta, nar_sink, stats)?)
+            };
+            loop {
+                let Some(parent) = parents.last_mut() else {
+                    return completed.ok_or_else(|| invalid("missing CAS root"));
+                };
+                if let Some(kind) = completed.take() {
+                    path.pop();
+                    nar_sink.write_all(NAR_FRAMED_CLOSE)?;
+                    parent.builder.push_sorted(&parent.current, kind)?;
+                }
+                if let Some(name) = parent.names.next() {
+                    nar_sink.write_all(NAR_FRAMED_ENTRY_OPEN)?;
+                    write_nar_string(nar_sink, &name)?;
+                    nar_sink.write_all(NAR_FRAMED_NODE)?;
+                    path.push(OsStr::from_bytes(&name));
+                    parent.current = name;
+                    break;
+                }
+                nar_sink.write_all(NAR_FRAMED_CLOSE)?;
+                let Some(done) = parents.pop() else {
+                    unreachable!("missing CAS parent")
+                };
+                let (digest, was_new) = self.put_directory(&done.builder.finish())?;
+                if was_new {
+                    stats.directories_new += 1;
+                } else {
+                    stats.directories_deduped += 1;
+                }
+                completed = Some(DirEntryKind::Directory { digest });
+            }
+        }
+    }
+
+    fn ingest_leaf(
+        &self,
+        path: &Path,
+        meta: &fs::Metadata,
+        nar_sink: &mut Sha256CountingWriter<io::Sink>,
+        stats: &mut IngestCounters,
+    ) -> io::Result<DirEntryKind> {
+        if !meta.is_file() && !meta.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("unsupported file type at {}", path.display()),
             ));
         }
-
-        let kind = if meta.is_dir() {
-            nar_sink.write_all(NAR_FRAMED_DIR_OPEN)?;
-            let mut names: Vec<Vec<u8>> = fs::read_dir(path)?
-                .map(|entry| entry.map(|e| e.file_name().as_bytes().to_vec()))
-                .collect::<io::Result<Vec<_>>>()?;
-            names.sort_unstable();
-            let total_name_bytes: usize = names.iter().map(Vec::len).sum();
-            let mut builder = DirectoryNodeBuilder::with_capacity(names.len(), total_name_bytes);
-            for (i, name) in names.iter().enumerate() {
-                validate_entry_name(name)?;
-                if i > 0 && names[i - 1] == *name {
-                    return Err(invalid("duplicate directory entry name"));
-                }
-                nar_sink.write_all(NAR_FRAMED_ENTRY_OPEN)?;
-                write_nar_string(nar_sink, name)?;
-                nar_sink.write_all(NAR_FRAMED_NODE)?;
-
-                let child_path = path.join(OsStr::from_bytes(name));
-                let child_kind = self.ingest_fs_node(&child_path, depth + 1, nar_sink, stats)?;
-                nar_sink.write_all(NAR_FRAMED_CLOSE)?;
-                builder.push_sorted(name, child_kind)?;
-            }
-            nar_sink.write_all(NAR_FRAMED_CLOSE)?;
-
-            let node = builder.finish();
-            let (digest, was_new) = self.put_directory(&node)?;
-            if was_new {
-                stats.directories_new += 1;
-            } else {
-                stats.directories_deduped += 1;
-            }
-            DirEntryKind::Directory { digest }
-        } else if meta.is_file() {
+        let kind = if meta.is_file() {
             let executable = meta.permissions().mode() & 0o100 != 0;
             let size = meta.len();
             nar_sink.write_all(if executable {
@@ -883,6 +974,9 @@ impl ChunkStore {
             }
             let chunk_size =
                 u32::try_from(chunk.len()).map_err(|_| invalid("chunk length exceeds u32"))?;
+            if chunks.len() >= crate::limits::CAS_ENTRIES {
+                return Err(invalid("CAS chunk limit exceeded"));
+            }
             chunks.push(ChunkRef {
                 digest,
                 size: chunk_size,
@@ -902,7 +996,7 @@ impl ChunkStore {
             Ok(FileRef::SingleChunk(chunks[0].digest))
         } else {
             let content_digest = file_hasher
-                .expect("multi-chunk file exceeds min_size")
+                .ok_or_else(|| invalid("missing multi-chunk digest"))?
                 .finalize();
             let manifest = FileManifest::new(total, content_digest, chunks)?;
             let (digest, was_new) = self.put_manifest(&manifest)?;
@@ -929,7 +1023,6 @@ impl ChunkStore {
         sink.write_all(NAR_FRAMED_MAGIC)?;
         self.emit_nar_node(
             &root.root,
-            0,
             self.config.verify_on_read,
             &mut chunk_buf,
             &mut sink,
@@ -938,6 +1031,7 @@ impl ChunkStore {
         if actual_size != root.nar_size {
             return Err(invalid("reconstructed NAR size mismatch"));
         }
+        assert_eq!(actual_size, root.nar_size);
         if actual_sha256 != root.nar_sha256 {
             return Err(invalid("reconstructed NAR SHA-256 mismatch"));
         }
@@ -962,11 +1056,12 @@ impl ChunkStore {
         let mut sink = Sha256CountingWriter::new(io::sink());
         let mut chunk_buf = Vec::new();
         sink.write_all(NAR_FRAMED_MAGIC)?;
-        self.emit_nar_node(&root.root, 0, true, &mut chunk_buf, &mut sink)?;
+        self.emit_nar_node(&root.root, true, &mut chunk_buf, &mut sink)?;
         let (actual_sha256, actual_size) = sink.finish();
         if actual_size != root.nar_size {
             return Err(invalid("delta sync reconstructed NAR size mismatch"));
         }
+        assert_eq!(actual_size, root.nar_size);
         if actual_sha256 != root.nar_sha256 {
             return Err(invalid("delta sync reconstructed NAR SHA-256 mismatch"));
         }
@@ -976,49 +1071,52 @@ impl ChunkStore {
     fn emit_nar_node(
         &self,
         kind: &DirEntryKind,
-        depth: usize,
         verify_digests: bool,
         chunk_buf: &mut Vec<u8>,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid("CAS Merkle tree exceeds maximum depth"));
-        }
-        match kind {
-            DirEntryKind::Directory { digest } => {
-                out.write_all(NAR_FRAMED_DIR_OPEN)?;
-                let dir = self.get_directory_checked(*digest, verify_digests)?;
-                for (name, child_kind) in dir.iter() {
+        walk_merkle(kind, |event| {
+            match event {
+                Visit::Entry(name) => {
                     out.write_all(NAR_FRAMED_ENTRY_OPEN)?;
                     write_nar_string(out, name)?;
                     out.write_all(NAR_FRAMED_NODE)?;
-                    self.emit_nar_node(child_kind, depth + 1, verify_digests, chunk_buf, out)?;
+                }
+                Visit::EndEntry => {
                     out.write_all(NAR_FRAMED_CLOSE)?;
                 }
-                out.write_all(NAR_FRAMED_CLOSE)?;
+                Visit::EndDirectory(_) => out.write_all(NAR_FRAMED_CLOSE)?,
+                Visit::Node(node) => match node {
+                    DirEntryKind::Directory { digest } => {
+                        out.write_all(NAR_FRAMED_DIR_OPEN)?;
+                        return self
+                            .get_directory_checked(*digest, verify_digests)
+                            .map(Some);
+                    }
+                    DirEntryKind::Symlink { target } => {
+                        out.write_all(NAR_FRAMED_SYMLINK_OPEN)?;
+                        write_nar_string(out, target)?;
+                        out.write_all(NAR_FRAMED_CLOSE)?;
+                    }
+                    DirEntryKind::Regular {
+                        executable,
+                        size,
+                        file_ref,
+                    } => {
+                        out.write_all(if *executable {
+                            NAR_FRAMED_REGULAR_EXEC_OPEN
+                        } else {
+                            NAR_FRAMED_REGULAR_OPEN
+                        })?;
+                        out.write_all(&size.to_le_bytes())?;
+                        self.stream_file_bytes(*file_ref, *size, verify_digests, chunk_buf, out)?;
+                        out.write_all(&NAR_ZEROES[..nar_padding(*size)])?;
+                        out.write_all(NAR_FRAMED_CLOSE)?;
+                    }
+                },
             }
-            DirEntryKind::Symlink { target } => {
-                out.write_all(NAR_FRAMED_SYMLINK_OPEN)?;
-                write_nar_string(out, target)?;
-                out.write_all(NAR_FRAMED_CLOSE)?;
-            }
-            DirEntryKind::Regular {
-                executable,
-                size,
-                file_ref,
-            } => {
-                out.write_all(if *executable {
-                    NAR_FRAMED_REGULAR_EXEC_OPEN
-                } else {
-                    NAR_FRAMED_REGULAR_OPEN
-                })?;
-                out.write_all(&size.to_le_bytes())?;
-                self.stream_file_bytes(*file_ref, *size, verify_digests, chunk_buf, out)?;
-                out.write_all(&NAR_ZEROES[..nar_padding(*size)])?;
-                out.write_all(NAR_FRAMED_CLOSE)?;
-            }
-        }
-        Ok(())
+            Ok(None)
+        })
     }
 
     fn stream_file_bytes(
@@ -1050,7 +1148,10 @@ impl ChunkStore {
                 let mut file_hasher = verify_digests.then(Blake3Hasher::new);
                 for chunk_ref in &manifest.chunks {
                     self.read_chunk_into(chunk_ref.digest, verify_digests, chunk_buf)?;
-                    if chunk_buf.len() != chunk_ref.size as usize {
+                    if chunk_buf.len()
+                        != usize::try_from(chunk_ref.size)
+                            .map_err(|_| invalid("oversized chunk"))?
+                    {
                         return Err(invalid("CAS chunk size mismatch against manifest"));
                     }
                     if let Some(hasher) = file_hasher.as_mut() {
@@ -1089,12 +1190,11 @@ impl ChunkStore {
 
         let mut nar_sink = Sha256CountingWriter::new(io::sink());
         nar_sink.write_all(NAR_FRAMED_MAGIC)?;
-        let mut seen: HashMap<(FileRef, bool), PathBuf> = HashMap::new();
+        let mut seen: FxHashMap<(FileRef, bool), PathBuf> = FxHashMap::default();
         let mut chunk_buf = Vec::new();
         self.materialize_node(
             &root.root,
             &stage_root,
-            0,
             dedup,
             &mut seen,
             &mut chunk_buf,
@@ -1108,6 +1208,7 @@ impl ChunkStore {
             ));
         }
 
+        assert_eq!(actual_size, root.nar_size);
         renameat_with(CWD, &stage_root, CWD, &destination, RenameFlags::NOREPLACE)?;
         Ok(destination)
     }
@@ -1117,99 +1218,100 @@ impl ChunkStore {
         &self,
         kind: &DirEntryKind,
         path: &Path,
-        depth: usize,
         dedup: Deduplication,
-        seen: &mut HashMap<(FileRef, bool), PathBuf>,
+        seen: &mut FxHashMap<(FileRef, bool), PathBuf>,
         chunk_buf: &mut Vec<u8>,
         nar_sink: &mut Sha256CountingWriter<io::Sink>,
     ) -> io::Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid("CAS Merkle tree exceeds maximum depth"));
-        }
-
-        match kind {
-            DirEntryKind::Directory { digest } => {
-                nar_sink.write_all(NAR_FRAMED_DIR_OPEN)?;
-                fs::create_dir(path)?;
-                let dir = self.get_directory(*digest)?;
-                for (name, child_kind) in dir.iter() {
+        let mut path = path.to_owned();
+        walk_merkle(kind, |event| {
+            match event {
+                Visit::Entry(name) => {
                     nar_sink.write_all(NAR_FRAMED_ENTRY_OPEN)?;
                     write_nar_string(nar_sink, name)?;
                     nar_sink.write_all(NAR_FRAMED_NODE)?;
-                    let child = path.join(OsStr::from_bytes(name));
-                    self.materialize_node(
-                        child_kind,
-                        &child,
-                        depth + 1,
-                        dedup,
-                        seen,
-                        chunk_buf,
-                        nar_sink,
-                    )?;
+                    path.push(OsStr::from_bytes(name));
+                }
+                Visit::EndEntry => {
+                    path.pop();
                     nar_sink.write_all(NAR_FRAMED_CLOSE)?;
                 }
-                nar_sink.write_all(NAR_FRAMED_CLOSE)?;
-            }
-            DirEntryKind::Symlink { target } => {
-                nar_sink.write_all(NAR_FRAMED_SYMLINK_OPEN)?;
-                write_nar_string(nar_sink, target)?;
-                nar_sink.write_all(NAR_FRAMED_CLOSE)?;
-                symlink(OsStr::from_bytes(target), path)?;
-            }
-            DirEntryKind::Regular {
-                executable,
-                size,
-                file_ref,
-            } => {
-                nar_sink.write_all(if *executable {
-                    NAR_FRAMED_REGULAR_EXEC_OPEN
-                } else {
-                    NAR_FRAMED_REGULAR_OPEN
-                })?;
-                nar_sink.write_all(&size.to_le_bytes())?;
+                Visit::EndDirectory(_) => nar_sink.write_all(NAR_FRAMED_CLOSE)?,
+                Visit::Node(node) => match node {
+                    DirEntryKind::Directory { digest } => {
+                        nar_sink.write_all(NAR_FRAMED_DIR_OPEN)?;
+                        fs::create_dir(&path)?;
+                        return self.get_directory(*digest).map(Some);
+                    }
+                    DirEntryKind::Symlink { target } => {
+                        nar_sink.write_all(NAR_FRAMED_SYMLINK_OPEN)?;
+                        write_nar_string(nar_sink, target)?;
+                        nar_sink.write_all(NAR_FRAMED_CLOSE)?;
+                        symlink(OsStr::from_bytes(target), &path)?;
+                    }
+                    DirEntryKind::Regular {
+                        executable,
+                        size,
+                        file_ref,
+                    } => {
+                        nar_sink.write_all(if *executable {
+                            NAR_FRAMED_REGULAR_EXEC_OPEN
+                        } else {
+                            NAR_FRAMED_REGULAR_OPEN
+                        })?;
+                        nar_sink.write_all(&size.to_le_bytes())?;
 
-                let verify = self.config.verify_on_read;
-                let key = (*file_ref, *executable);
-                let shared_ok = if dedup != Deduplication::None && *size > 0 {
-                    if let Some(existing) = seen.get(&key) {
-                        if dedup.try_share(existing, path).is_ok() {
-                            // Still hash the verified bytes into the NAR SHA-256 context.
-                            self.stream_file_bytes(*file_ref, *size, verify, chunk_buf, nar_sink)?;
-                            true
+                        let verify = self.config.verify_on_read;
+                        let key = (*file_ref, *executable);
+                        let shared_ok = if dedup != Deduplication::None && *size > 0 {
+                            if let Some(existing) = seen.get(&key) {
+                                if dedup.try_share(existing, &path).is_ok() {
+                                    // Still hash the verified bytes into the NAR SHA-256 context.
+                                    self.stream_file_bytes(
+                                        *file_ref, *size, verify, chunk_buf, nar_sink,
+                                    )?;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
                         } else {
                             false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !shared_ok {
-                    let mut file = File::create_new(path)?;
-                    {
-                        let mut tee = DualWriter {
-                            a: &mut file,
-                            b: &mut *nar_sink,
                         };
-                        self.stream_file_bytes(*file_ref, *size, verify, chunk_buf, &mut tee)?;
-                    }
-                    file.set_permissions(Permissions::from_mode(if *executable {
-                        0o555
-                    } else {
-                        0o444
-                    }))?;
-                    if dedup != Deduplication::None && *size > 0 {
-                        seen.entry(key).or_insert_with(|| path.to_path_buf());
-                    }
-                }
 
-                nar_sink.write_all(&NAR_ZEROES[..nar_padding(*size)])?;
-                nar_sink.write_all(NAR_FRAMED_CLOSE)?;
+                        if !shared_ok {
+                            let mut file = File::create_new(&path)?;
+                            {
+                                let mut tee = DualWriter {
+                                    a: &mut file,
+                                    b: &mut *nar_sink,
+                                };
+                                self.stream_file_bytes(
+                                    *file_ref, *size, verify, chunk_buf, &mut tee,
+                                )?;
+                            }
+                            file.set_permissions(Permissions::from_mode(if *executable {
+                                0o555
+                            } else {
+                                0o444
+                            }))?;
+                            if dedup != Deduplication::None
+                                && *size > 0
+                                && seen.len() < crate::limits::CACHE_ENTRIES
+                            {
+                                seen.entry(key).or_insert_with(|| path.to_path_buf());
+                            }
+                        }
+
+                        nar_sink.write_all(&NAR_ZEROES[..nar_padding(*size)])?;
+                        nar_sink.write_all(NAR_FRAMED_CLOSE)?;
+                    }
+                },
             }
-        }
-        Ok(())
+            Ok(None)
+        })
     }
 
     /// Perform a Merkle delta synchronization from `source` for `root_digest`.
@@ -1242,14 +1344,13 @@ impl ChunkStore {
         report.bytes_transferred += root_bytes.len() as u64;
         let root = StoreObjectRoot::decode(&root_bytes)?;
 
-        let mut synced_dirs = HashSet::new();
-        let mut synced_manifests = HashMap::new();
-        let mut synced_chunks = HashMap::new();
+        let mut synced_dirs = FxHashSet::default();
+        let mut synced_manifests = FxHashMap::default();
+        let mut synced_chunks = FxHashMap::default();
 
         self.sync_entry_kind(
             source,
             &root.root,
-            0,
             &mut synced_dirs,
             &mut synced_manifests,
             &mut synced_chunks,
@@ -1270,61 +1371,51 @@ impl ChunkStore {
         &self,
         source: &impl ChunkSource,
         kind: &DirEntryKind,
-        depth: usize,
-        synced_dirs: &mut HashSet<Blake3Digest>,
-        synced_manifests: &mut HashMap<Blake3Digest, u64>,
-        synced_chunks: &mut HashMap<Blake3Digest, u64>,
+        synced_dirs: &mut FxHashSet<Blake3Digest>,
+        synced_manifests: &mut FxHashMap<Blake3Digest, u64>,
+        synced_chunks: &mut FxHashMap<Blake3Digest, u64>,
         report: &mut DeltaSyncReport,
     ) -> io::Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid("delta sync Merkle tree exceeds maximum depth"));
-        }
-        match kind {
-            DirEntryKind::Symlink { .. } => Ok(()),
-            DirEntryKind::Regular { size, file_ref, .. } => match *file_ref {
-                FileRef::Empty => Ok(()),
-                FileRef::SingleChunk(digest) => {
-                    self.sync_chunk(source, digest, *size, synced_chunks, report)
+        walk_merkle(kind, |event| {
+            match event {
+                Visit::Entry(_) | Visit::EndEntry => (),
+                Visit::EndDirectory(dir) => {
+                    self.put_directory(dir)?;
+                    report.directories_transferred += 1;
                 }
-                FileRef::Chunked(manifest_digest) => self.sync_manifest(
-                    source,
-                    manifest_digest,
-                    *size,
-                    synced_manifests,
-                    synced_chunks,
-                    report,
-                ),
-            },
-            DirEntryKind::Directory { digest } => {
-                if !synced_dirs.insert(*digest) {
-                    return Ok(());
-                }
-                if self.has_directory(*digest) {
-                    report.directories_skipped += 1;
-                    return Ok(());
-                }
-                let dir_bytes = source.fetch_directory(*digest)?;
-                if blake3_hash(&dir_bytes) != *digest {
-                    return Err(invalid("delta sync directory BLAKE3 digest mismatch"));
-                }
-                report.bytes_transferred += dir_bytes.len() as u64;
-                let dir = DirectoryNode::decode(&dir_bytes)?;
-                for (_, child_kind) in dir.iter() {
-                    self.sync_entry_kind(
+                Visit::Node(DirEntryKind::Symlink { .. }) => (),
+                Visit::Node(DirEntryKind::Regular { size, file_ref, .. }) => match *file_ref {
+                    FileRef::Empty => (),
+                    FileRef::SingleChunk(digest) => {
+                        self.sync_chunk(source, digest, *size, synced_chunks, report)?
+                    }
+                    FileRef::Chunked(digest) => self.sync_manifest(
                         source,
-                        child_kind,
-                        depth + 1,
-                        synced_dirs,
+                        digest,
+                        *size,
                         synced_manifests,
                         synced_chunks,
                         report,
-                    )?;
+                    )?,
+                },
+                Visit::Node(DirEntryKind::Directory { digest }) => {
+                    if !synced_dirs.insert(*digest) {
+                        return Ok(None);
+                    }
+                    if self.has_directory(*digest) {
+                        report.directories_skipped += 1;
+                        return Ok(None);
+                    }
+                    let dir_bytes = source.fetch_directory(*digest)?;
+                    if blake3_hash(&dir_bytes) != *digest {
+                        return Err(invalid("delta sync directory BLAKE3 digest mismatch"));
+                    }
+                    report.bytes_transferred += dir_bytes.len() as u64;
+                    return DirectoryNode::decode(&dir_bytes).map(Some);
                 }
-                self.put_directory(&dir)?;
-                report.directories_transferred += 1;
-                Ok(())
             }
-        }
+            Ok(None)
+        })
     }
 
     fn sync_manifest(
@@ -1332,8 +1423,8 @@ impl ChunkStore {
         source: &impl ChunkSource,
         digest: Blake3Digest,
         expected_total_size: u64,
-        synced_manifests: &mut HashMap<Blake3Digest, u64>,
-        synced_chunks: &mut HashMap<Blake3Digest, u64>,
+        synced_manifests: &mut FxHashMap<Blake3Digest, u64>,
+        synced_chunks: &mut FxHashMap<Blake3Digest, u64>,
         report: &mut DeltaSyncReport,
     ) -> io::Result<()> {
         if let Some(&prev_size) = synced_manifests.get(&digest) {
@@ -1376,7 +1467,7 @@ impl ChunkStore {
         source: &impl ChunkSource,
         digest: Blake3Digest,
         expected_size: u64,
-        synced_chunks: &mut HashMap<Blake3Digest, u64>,
+        synced_chunks: &mut FxHashMap<Blake3Digest, u64>,
         report: &mut DeltaSyncReport,
     ) -> io::Result<()> {
         if expected_size > ABSOLUTE_MAX_CHUNK_SIZE as u64 {
@@ -1389,6 +1480,9 @@ impl ChunkStore {
                 return Err(invalid("delta sync chunk size mismatch"));
             }
             return Ok(());
+        }
+        if synced_chunks.len() >= crate::limits::TREE_ITEMS {
+            return Err(invalid("delta sync chunk limit exceeded"));
         }
         if self.has_chunk(digest) {
             report.chunks_skipped += 1;
@@ -1460,7 +1554,7 @@ impl ChunkStore {
 
 impl ChunkSource for ChunkStore {
     fn fetch_root(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Roots, digest))?;
+        let bytes = read_object(self.sharded_path(ShardNamespace::Roots, digest))?;
         if self.config.verify_on_read && blake3_hash(&bytes) != digest {
             return Err(invalid("source CAS root BLAKE3 digest mismatch"));
         }
@@ -1468,7 +1562,7 @@ impl ChunkSource for ChunkStore {
     }
 
     fn fetch_directory(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Nodes, digest))?;
+        let bytes = read_object(self.sharded_path(ShardNamespace::Nodes, digest))?;
         if self.config.verify_on_read && blake3_hash(&bytes) != digest {
             return Err(invalid("source CAS directory BLAKE3 digest mismatch"));
         }
@@ -1476,7 +1570,7 @@ impl ChunkSource for ChunkStore {
     }
 
     fn fetch_manifest(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
-        let bytes = fs::read(self.sharded_path(ShardNamespace::Manifests, digest))?;
+        let bytes = read_object(self.sharded_path(ShardNamespace::Manifests, digest))?;
         if self.config.verify_on_read && blake3_hash(&bytes) != digest {
             return Err(invalid("source CAS manifest BLAKE3 digest mismatch"));
         }
@@ -1544,12 +1638,25 @@ impl IngestCounters {
     }
 }
 
+fn read_object(path: PathBuf) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(crate::limits::CAS_OBJECT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > crate::limits::CAS_OBJECT_BYTES {
+        return Err(invalid("oversized CAS metadata object"));
+    }
+    Ok(bytes)
+}
+
 fn read_digest_index(path: &Path) -> io::Result<Option<Blake3Digest>> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| invalid("corrupt CAS digest index length"))?;
+    match File::open(path) {
+        Ok(mut file) => {
+            let mut arr = [0; 32];
+            file.read_exact(&mut arr)?;
+            if file.read(&mut [0u8])? != 0 {
+                return Err(invalid("corrupt CAS digest index length"));
+            }
             Ok(Some(Blake3Digest::from_bytes(arr)))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1606,17 +1713,24 @@ fn scan_dir_stats(root: &Path) -> io::Result<(u64, u64, u64)> {
 }
 
 fn for_each_file(root: &Path, f: &mut dyn FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
-    if !root.exists() {
+    if !root.try_exists()? {
         return Ok(());
     }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 1)];
+    let mut remaining = crate::limits::TREE_ITEMS;
+    while let Some((dir, depth)) = stack.pop() {
         for entry in fs::read_dir(dir)? {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| invalid("CAS scan limit exceeded"))?;
             let entry = entry?;
             let path = entry.path();
             let ft = entry.file_type()?;
             if ft.is_dir() {
-                stack.push(path);
+                if depth >= MAX_TREE_DEPTH {
+                    return Err(invalid("CAS scan depth limit exceeded"));
+                }
+                stack.push((path, depth + 1));
             } else if ft.is_file() {
                 f(&path)?;
             }
@@ -1670,7 +1784,13 @@ impl<R> Sha256CountingReader<R> {
 
     fn finish(self) -> ([u8; 32], u64) {
         let digest = self.hash.finish();
-        (digest.as_ref().try_into().unwrap(), self.bytes)
+        (
+            digest
+                .as_ref()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("SHA256 digest width")),
+            self.bytes,
+        )
     }
 }
 
@@ -1700,7 +1820,13 @@ impl<W> Sha256CountingWriter<W> {
 
     fn finish(self) -> ([u8; 32], u64) {
         let digest = self.hash.finish();
-        (digest.as_ref().try_into().unwrap(), self.bytes)
+        (
+            digest
+                .as_ref()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("SHA256 digest width")),
+            self.bytes,
+        )
     }
 }
 
@@ -1748,4 +1874,27 @@ impl<A: Write, B: Write> Write for DualWriter<A, B> {
         self.a.flush()?;
         self.b.flush()
     }
+}
+
+#[test]
+fn merkle_walk_stops_at_directory_limit() {
+    let root = DirEntryKind::Directory {
+        digest: blake3_hash(b"loop"),
+    };
+    let dir = DirectoryNode::from_entries(vec![crate::cas::merkle::DirEntry {
+        name: b"x".to_vec(),
+        kind: root.clone(),
+    }])
+    .unwrap();
+    let mut entries = 0;
+    let err = walk_merkle(&root, |event| {
+        if let Visit::Node(_) = event {
+            entries += 1;
+            return Ok(Some(dir.clone()));
+        }
+        Ok(None)
+    })
+    .unwrap_err();
+    assert_eq!(entries, MAX_TREE_DEPTH + 1);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }

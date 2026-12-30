@@ -38,7 +38,8 @@ impl Blake3Digest {
         let mut buf = [0u8; DIGEST_LEN * 2];
         self.write_hex_bytes(&mut buf);
         // SAFETY-free: `buf` only contains ASCII hex digits.
-        String::from_utf8(buf.to_vec()).expect("hex digits are valid UTF-8")
+        String::from_utf8(buf.to_vec())
+            .unwrap_or_else(|_| unreachable!("hex digits are valid UTF-8"))
     }
 
     pub fn from_hex(hex: &str) -> Result<Self, String> {
@@ -88,7 +89,8 @@ impl fmt::Debug for Blake3Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut buf = [0u8; DIGEST_LEN * 2];
         self.write_hex_bytes(&mut buf);
-        let hex = std::str::from_utf8(&buf).expect("hex digits are ASCII");
+        let hex =
+            std::str::from_utf8(&buf).unwrap_or_else(|_| unreachable!("hex digits are ASCII"));
         write!(f, "Blake3Digest({hex})")
     }
 }
@@ -97,7 +99,8 @@ impl fmt::Display for Blake3Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut buf = [0u8; DIGEST_LEN * 2];
         self.write_hex_bytes(&mut buf);
-        let hex = std::str::from_utf8(&buf).expect("hex digits are ASCII");
+        let hex =
+            std::str::from_utf8(&buf).unwrap_or_else(|_| unreachable!("hex digits are ASCII"));
         f.write_str(hex)
     }
 }

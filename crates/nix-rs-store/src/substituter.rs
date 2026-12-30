@@ -1,6 +1,8 @@
 //! Asynchronous Nix binary cache queries. Run on a Tokio runtime with
 //! networking and timers enabled. Reuse one client across closures.
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{unpack_nar, Deduplication, NarInfo, TrustedKey, NIXOS_CACHE_KEY};
 use futures_util::{
     stream::{self, FuturesUnordered},
@@ -17,7 +19,7 @@ use lru::LruCache;
 use nix_rs_core::StorePath;
 use std::{
     borrow::Borrow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     hash::{Hash, Hasher},
     io::{self, Read},
     num::NonZeroUsize,
@@ -30,7 +32,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+use crate::limits::MAX_NARINFO_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct NarInfoConfig {
@@ -55,7 +57,8 @@ impl Default for NarInfoConfig {
     fn default() -> Self {
         Self {
             substituters: vec!["https://cache.nixos.org".into()],
-            trusted_keys: vec![TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()],
+            trusted_keys: vec![TrustedKey::parse(NIXOS_CACHE_KEY)
+                .unwrap_or_else(|_| unreachable!("invalid built-in cache key"))],
             check_sigs: true,
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(15),
@@ -83,7 +86,7 @@ struct Entry {
     info: Option<Arc<NarInfo>>,
 }
 
-/// Zero-allocation composite lookup trait so `LruCache::get` and `HashMap::get`
+/// Zero-allocation composite lookup trait so `LruCache::get` and `FxHashMap::get`
 /// can probe `(substituter_index, path.as_str())` without cloning `StorePath`.
 trait CacheKeyRef {
     fn key_parts(&self) -> (usize, &str);
@@ -130,10 +133,11 @@ impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
 }
 
 type InflightResult = Result<Option<Arc<NarInfo>>, String>;
-type InflightMap = HashMap<CacheKey, watch::Receiver<Option<InflightResult>>>;
+type InflightMap = FxHashMap<CacheKey, watch::Receiver<Option<InflightResult>>>;
 
 /// Cancellation-safe singleflight guard: removes the key from `inflight` if the
 /// leader task completes or is dropped/cancelled mid-flight.
+#[must_use]
 struct InflightGuard<'a> {
     inflight: &'a Mutex<InflightMap>,
     key: Option<CacheKey>,
@@ -154,7 +158,7 @@ pub struct NarInfoClient {
     config: NarInfoConfig,
     http: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
     permits: Semaphore,
-    cache: Mutex<LruCache<CacheKey, Entry>>,
+    cache: Mutex<LruCache<CacheKey, Entry, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>>,
     inflight: Mutex<InflightMap>,
 }
 
@@ -163,7 +167,7 @@ impl NarInfoClient {
         if config.substituters.is_empty() || (config.check_sigs && config.trusted_keys.is_empty()) {
             return Err("at least one substituter and trusted key are required".into());
         }
-        if !(1..=Semaphore::MAX_PERMITS).contains(&config.concurrency) {
+        if !(1..=crate::limits::INFLIGHT).contains(&config.concurrency) {
             return Err("invalid narinfo concurrency".into());
         }
         for base in &mut config.substituters {
@@ -200,10 +204,12 @@ impl NarInfoClient {
         Ok(Self {
             http,
             permits: Semaphore::new(config.concurrency),
-            cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(config.cache_capacity.max(1)).unwrap(),
+            cache: Mutex::new(LruCache::with_hasher(
+                NonZeroUsize::new(config.cache_capacity.clamp(1, crate::limits::CACHE_ENTRIES))
+                    .ok_or("invalid cache capacity")?,
+                Default::default(),
             )),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(FxHashMap::default()),
             config,
         })
     }
@@ -276,6 +282,9 @@ impl NarInfoClient {
                 if let Some(rx) = inflight.get(lookup_ref) {
                     Role::Follower(rx.clone())
                 } else {
+                    if inflight.len() >= crate::limits::INFLIGHT {
+                        return Err("too many in-flight narinfo requests".into());
+                    }
                     let (tx, rx) = watch::channel(None);
                     let key = CacheKey(index, path.clone());
                     inflight.insert(key.clone(), rx);
@@ -306,7 +315,7 @@ impl NarInfoClient {
                                 .permits
                                 .acquire()
                                 .await
-                                .expect("client never closes permits");
+                                .map_err(|_| "substituter closed")?;
                             match timeout(self.config.request_timeout, self.fetch(uri, path)).await
                             {
                                 Ok(inner) => inner,
@@ -316,16 +325,13 @@ impl NarInfoClient {
                     };
                     if let Ok(ref info) = res {
                         if self.config.cache_capacity != 0 && !self.ttl(info.is_some()).is_zero() {
-                            self.cache
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .put(
-                                    key,
-                                    Entry {
-                                        inserted: Instant::now(),
-                                        info: info.clone(),
-                                    },
-                                );
+                            self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+                                key,
+                                Entry {
+                                    inserted: Instant::now(),
+                                    info: info.clone(),
+                                },
+                            );
                         }
                     }
                     let _ = tx.send(Some(res.clone()));
@@ -400,7 +406,7 @@ impl NarInfoClient {
             .permits
             .acquire()
             .await
-            .expect("client never closes permits");
+            .map_err(|_| "substituter closed")?;
         let response = timeout(self.config.request_timeout, self.http.get(uri))
             .await
             .map_err(|_| format!("timed out fetching NAR '{url_str}'"))?
@@ -494,14 +500,29 @@ impl NarInfoClient {
         paths: impl IntoIterator<Item = StorePath>,
         recursive: bool,
     ) -> impl Stream<Item = (StorePath, LookupResult)> + '_ {
-        let mut seen = HashSet::new();
-        let queue: VecDeque<_> = paths
-            .into_iter()
-            .filter(|p| seen.insert(p.clone()))
-            .collect();
+        let mut seen = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        let mut overflow = None;
+        for (i, path) in paths.into_iter().enumerate() {
+            if i >= crate::limits::CLOSURE_PATHS {
+                overflow = Some(path);
+                break;
+            }
+            if seen.insert(path.clone()) {
+                queue.push_back(path);
+            }
+        }
         stream::unfold(
-            (queue, seen, FuturesUnordered::new()),
-            move |(mut queue, mut seen, mut active)| async move {
+            (queue, seen, FuturesUnordered::new(), overflow),
+            move |(mut queue, mut seen, mut active, mut overflow)| async move {
+                if let Some(path) = overflow.take() {
+                    queue.clear();
+                    active.clear();
+                    return Some((
+                        (path, Err("substitution closure limit exceeded".into())),
+                        (queue, seen, active, None),
+                    ));
+                }
                 while active.len() < self.config.concurrency {
                     let Some(path) = queue.pop_front() else { break };
                     active.push(async move {
@@ -512,16 +533,20 @@ impl NarInfoClient {
                 let (path, result) = active.next().await?;
                 if recursive {
                     if let Ok(Some(hit)) = &result {
-                        queue.extend(
-                            hit.info
-                                .references
-                                .iter()
-                                .filter(|p| seen.insert((*p).clone()))
-                                .cloned(),
-                        );
+                        for reference in &hit.info.references {
+                            if seen.len() >= crate::limits::CLOSURE_PATHS
+                                && !seen.contains(reference)
+                            {
+                                overflow = Some(reference.clone());
+                                break;
+                            }
+                            if seen.insert(reference.clone()) {
+                                queue.push_back(reference.clone());
+                            }
+                        }
                     }
                 }
-                Some(((path, result), (queue, seen, active)))
+                Some(((path, result), (queue, seen, active, overflow)))
             },
         )
     }

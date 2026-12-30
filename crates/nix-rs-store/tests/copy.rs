@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_types)
+)]
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nix_rs_core::{make_text_path, nar, Hash, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_store::{
@@ -431,8 +436,10 @@ fn ssh_serve_wire_protocol_roundtrip_push_and_pull() {
 
     // Push dep + top via CMD_IMPORT_PATHS
     let src_reader = LocalStoreReader::open(StoreConfig::with_root(&src, None)).unwrap();
-    let infos = src_reader.query_closure(std::slice::from_ref(&top)).unwrap();
-    let ordered = vec![dep.clone(), top.clone()];
+    let infos = src_reader
+        .query_closure(std::slice::from_ref(&top))
+        .unwrap();
+    let ordered = [dep.clone(), top.clone()];
     client
         .import_paths(ordered.len(), |idx, writer| {
             let sp = &ordered[idx];

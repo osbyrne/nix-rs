@@ -31,3 +31,6 @@ tokio = { version = "1", features = ["io-util", "net", "test-util"] }
 
 [target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

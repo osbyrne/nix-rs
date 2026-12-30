@@ -39,7 +39,7 @@ const CMD_STORE_DIR: u64 = 0x5253_0001;
 const CMD_FULL_INFOS: u64 = 0x5253_0002;
 
 const ZERO_PAD: [u8; 8] = [0u8; 8];
-const NAR_COPY_BUF: usize = 64 * 1024;
+use crate::limits::NAR_COPY_BUF;
 
 /// Security and resource bounds enforced when decoding untrusted wire frames
 /// and NAR payloads on `ssh_serve` and `nix-rs daemon` sessions.
@@ -61,16 +61,31 @@ pub struct ServeLimits {
     pub max_import_paths: usize,
 }
 
+impl ServeLimits {
+    /// Callers may tighten any wire limit for their deployment.
+    fn bounded(self) -> Self {
+        Self {
+            max_string_set_count: self.max_string_set_count.min(crate::limits::SET_COUNT),
+            max_string_set_bytes: self.max_string_set_bytes.min(crate::limits::SET_BYTES),
+            max_string_bytes: self.max_string_bytes.min(crate::limits::STRING_BYTES),
+            max_nar_bytes: self.max_nar_bytes.min(crate::limits::NAR_BYTES),
+            max_nar_depth: self.max_nar_depth.min(crate::limits::NAR_DEPTH),
+            max_nar_items: self.max_nar_items.min(crate::limits::NAR_ITEMS),
+            max_import_paths: self.max_import_paths.min(crate::limits::IMPORT_PATHS),
+        }
+    }
+}
+
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            max_string_set_count: 100_000,
-            max_string_set_bytes: 32 * 1024 * 1024,
-            max_string_bytes: 1024 * 1024,
-            max_nar_bytes: 8 * 1024 * 1024 * 1024, // 8 GiB
-            max_nar_depth: 512,
-            max_nar_items: 1_000_000,
-            max_import_paths: 100_000,
+            max_string_set_count: crate::limits::SET_COUNT,
+            max_string_set_bytes: crate::limits::SET_BYTES,
+            max_string_bytes: crate::limits::STRING_BYTES,
+            max_nar_bytes: crate::limits::NAR_BYTES,
+            max_nar_depth: crate::limits::NAR_DEPTH,
+            max_nar_items: crate::limits::NAR_ITEMS,
+            max_import_paths: crate::limits::IMPORT_PATHS,
         }
     }
 }
@@ -207,10 +222,56 @@ fn shell_quote(s: &str) -> String {
     out
 }
 
+/// Count actual transport bytes, including headers and padding. A depleted
+/// budget must return an error even at a command boundary (not a clean EOF).
+struct Budget<T> {
+    inner: T,
+    left: u64,
+}
+
+impl<T> Budget<T> {
+    fn session(inner: T) -> Self {
+        Self {
+            inner,
+            left: crate::limits::SESSION_BYTES,
+        }
+    }
+
+    fn available(&self, len: usize) -> io::Result<usize> {
+        if len > 0 && self.left == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serve byte budget exceeded",
+            ));
+        }
+        Ok(len.min(usize::try_from(self.left).unwrap_or(usize::MAX)))
+    }
+}
+
+impl<T: Read> Read for Budget<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = self.available(buf.len())?;
+        let n = self.inner.read(&mut buf[..limit])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+impl<T: Write> Write for Budget<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(&buf[..self.available(buf.len())?])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Wire-protocol client for `nix-store --serve`.
 pub struct ServeClient<R: Read, W: Write> {
-    reader: R,
-    writer: W,
+    reader: Budget<R>,
+    writer: Budget<W>,
     server_version: u64,
     limits: ServeLimits,
 }
@@ -223,10 +284,13 @@ impl<R: Read, W: Write> ServeClient<R, W> {
 
     /// Perform the Nix serve protocol handshake with explicit wire limits.
     pub fn handshake_with_limits(
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
         limits: ServeLimits,
     ) -> Result<Self, String> {
+        let limits = limits.bounded();
+        let mut reader = Budget::session(reader);
+        let mut writer = Budget::session(writer);
         write_u64(&mut writer, SERVE_MAGIC_1)?;
         write_u64(&mut writer, SERVE_PROTOCOL_VERSION)?;
         writer
@@ -267,7 +331,11 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         write_u64(&mut self.writer, CMD_QUERY_VALID_PATHS)?;
         write_u64(&mut self.writer, 0)?; // lock = false
         write_u64(&mut self.writer, u64::from(substitute))?;
-        write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
+        write_string_set(
+            &mut self.writer,
+            &self.limits,
+            paths.iter().map(StorePath::as_str),
+        )?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
         let raw = read_string_set(&mut self.reader, &self.limits)?;
@@ -283,7 +351,11 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         paths: &[StorePath],
     ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
         write_u64(&mut self.writer, CMD_QUERY_PATH_INFOS)?;
-        write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
+        write_string_set(
+            &mut self.writer,
+            &self.limits,
+            paths.iter().map(StorePath::as_str),
+        )?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
         self.read_infos(store_dir, false)
@@ -313,7 +385,11 @@ impl<R: Read, W: Write> ServeClient<R, W> {
                 PathQuery::All => 2,
             },
         )?;
-        write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
+        write_string_set(
+            &mut self.writer,
+            &self.limits,
+            paths.iter().map(StorePath::as_str),
+        )?;
         self.writer.flush().map_err(|e| e.to_string())?;
         self.read_infos(store_dir, true)
     }
@@ -325,8 +401,12 @@ impl<R: Read, W: Write> ServeClient<R, W> {
     ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
         let mut infos = BTreeMap::new();
         let limits = self.limits;
+        let mut frame = Budget {
+            inner: &mut self.reader,
+            left: crate::limits::INFO_FRAME_BYTES,
+        };
         loop {
-            let path_str = read_bounded_str(&mut self.reader, 4096)?;
+            let path_str = read_bounded_str(&mut frame, 4096)?;
             if path_str.is_empty() {
                 break;
             }
@@ -337,37 +417,35 @@ impl<R: Read, W: Write> ServeClient<R, W> {
                 ));
             }
             let path = StorePath::parse_in(store_dir, &path_str).map_err(|e| e.to_string())?;
-            let deriver_str = read_bounded_str(&mut self.reader, 4096)?;
+            let deriver_str = read_bounded_str(&mut frame, 4096)?;
             let deriver = if deriver_str.is_empty() {
                 None
             } else {
                 Some(StorePath::parse_in(store_dir, &deriver_str).map_err(|e| e.to_string())?)
             };
-            let refs_raw = read_string_set(&mut self.reader, &limits)?;
+            let refs_raw = read_string_set(&mut frame, &limits)?;
             let mut references = BTreeSet::new();
             for r in refs_raw {
                 references.insert(StorePath::parse_in(store_dir, &r).map_err(|e| e.to_string())?);
             }
-            let _download_size = read_u64(&mut self.reader)?;
-            let nar_size = read_u64(&mut self.reader)?;
+            let _download_size = read_u64(&mut frame)?;
+            let nar_size = read_u64(&mut frame)?;
 
             let (nar_hash, ca, signatures) = if self.server_version >= 0x0204 {
-                let hash_str = read_bounded_str(&mut self.reader, 512)?;
+                let hash_str = read_bounded_str(&mut frame, 512)?;
                 let nar_hash = if hash_str.is_empty() {
                     Hash::Sha256([0u8; 32])
                 } else {
                     Hash::parse_nix(None, &hash_str)?
                 };
-                let ca_str = read_bounded_str(&mut self.reader, 512)?;
+                let ca_str = read_bounded_str(&mut frame, 512)?;
                 let ca = if ca_str.is_empty() {
                     None
                 } else {
                     Some(ContentAddress::parse(&ca_str)?)
                 };
                 let sigs: BTreeSet<String> =
-                    read_string_set(&mut self.reader, &limits)?
-                        .into_iter()
-                        .collect();
+                    read_string_set(&mut frame, &limits)?.into_iter().collect();
                 (nar_hash, ca, sigs)
             } else {
                 (Hash::Sha256([0u8; 32]), None, BTreeSet::new())
@@ -387,15 +465,17 @@ impl<R: Read, W: Write> ServeClient<R, W> {
                 has_provenance_field: false,
             };
             if full {
-                info.registration_time = read_u64(&mut self.reader)? as i64;
-                info.ultimate = read_u64(&mut self.reader)? != 0;
-                info.has_provenance_field = read_u64(&mut self.reader)? != 0;
-                if info.has_provenance_field && read_u64(&mut self.reader)? != 0 {
-                    info.provenance =
-                        Some(read_bounded_str(&mut self.reader, limits.max_string_bytes)?);
+                info.registration_time = i64::try_from(read_u64(&mut frame)?)
+                    .map_err(|_| "invalid registration time")?;
+                info.ultimate = read_u64(&mut frame)? != 0;
+                info.has_provenance_field = read_u64(&mut frame)? != 0;
+                if info.has_provenance_field && read_u64(&mut frame)? != 0 {
+                    info.provenance = Some(read_bounded_str(&mut frame, limits.max_string_bytes)?);
                 }
             }
-            infos.insert(info.path.clone(), info);
+            if infos.insert(info.path.clone(), info).is_some() {
+                return Err("duplicate path info".into());
+            }
         }
         Ok(infos)
     }
@@ -408,7 +488,11 @@ impl<R: Read, W: Write> ServeClient<R, W> {
     ) -> Result<BTreeSet<StorePath>, String> {
         write_u64(&mut self.writer, CMD_QUERY_CLOSURE)?;
         write_u64(&mut self.writer, 0)?; // includeOutputs = false
-        write_string_set(&mut self.writer, roots.iter().map(StorePath::as_str))?;
+        write_string_set(
+            &mut self.writer,
+            &self.limits,
+            roots.iter().map(StorePath::as_str),
+        )?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
         let raw = read_string_set(&mut self.reader, &self.limits)?;
@@ -457,21 +541,40 @@ impl<R: Read, W: Write> ServeClient<R, W> {
     where
         F: FnMut(usize, &mut dyn Write) -> Result<ValidPathInfo, String>,
     {
+        if count > self.limits.max_import_paths {
+            return Err("serve import path count exceeded".into());
+        }
         write_u64(&mut self.writer, CMD_IMPORT_PATHS)?;
+        let mut metadata_left = crate::limits::INFO_FRAME_BYTES;
         for idx in 0..count {
             write_u64(&mut self.writer, 1)?;
-            let info = emit_item(idx, &mut self.writer)?;
-            write_u64(&mut self.writer, EXPORT_MAGIC)?;
-            write_str(&mut self.writer, info.path.as_str())?;
+            let mut frame = Budget {
+                inner: &mut self.writer,
+                left: self.limits.max_nar_bytes,
+            };
+            let info = emit_item(idx, &mut frame)?;
+            let bytes_written = self.limits.max_nar_bytes - frame.left;
+            if info.nar_size != 0 && info.nar_size != bytes_written {
+                return Err("outgoing NAR size mismatch".into());
+            }
+            assert!(info.nar_size == 0 || bytes_written == info.nar_size);
+            let metadata = &mut Budget {
+                inner: &mut self.writer,
+                left: metadata_left,
+            };
+            write_u64(metadata, EXPORT_MAGIC)?;
+            write_str(metadata, info.path.as_str())?;
             write_string_set(
-                &mut self.writer,
+                metadata,
+                &self.limits,
                 info.references.iter().map(StorePath::as_str),
             )?;
             write_str(
-                &mut self.writer,
+                metadata,
                 info.deriver.as_ref().map_or("", StorePath::as_str),
             )?;
-            write_u64(&mut self.writer, 0)?; // no legacy signature
+            write_u64(metadata, 0)?; // no legacy signature
+            metadata_left = metadata.left;
         }
         write_u64(&mut self.writer, 0)?;
         self.writer.flush().map_err(|e| e.to_string())?;
@@ -583,8 +686,11 @@ pub(crate) fn serve_session_with_limits(
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<(), String> {
+    let limits = &limits.bounded();
     let store_dir = store.layout.store_dir.as_str();
     let physical_store_dir = &store.layout.physical_store_dir;
+    let reader = &mut Budget::session(reader);
+    let writer = &mut Budget::session(writer);
     let magic = read_u64(reader)?;
     if magic != SERVE_MAGIC_1 {
         return Err(format!("invalid client serve magic 0x{magic:x}"));
@@ -596,11 +702,11 @@ pub(crate) fn serve_session_with_limits(
 
     let proto = client_ver.min(SERVE_PROTOCOL_VERSION);
 
-    loop {
-        let cmd = match read_u64_eof(reader)? {
-            Some(c) => c,
-            None => break,
-        };
+    let mut commands = crate::limits::SESSION_COMMANDS;
+    while let Some(cmd) = read_u64_eof(reader)? {
+        commands = commands
+            .checked_sub(1)
+            .ok_or("serve command budget exceeded")?;
         match cmd {
             CMD_QUERY_VALID_PATHS => {
                 let _lock = read_u64(reader)?;
@@ -616,12 +722,16 @@ pub(crate) fn serve_session_with_limits(
                         .query_path_infos(&parsed)
                         .map_err(|e| e.to_string())?;
                     for sp in infos.into_keys() {
-                        if fs::symlink_metadata(physical_store_dir.join(sp.base_name())).is_ok() {
-                            valid.insert(sp);
+                        match fs::symlink_metadata(physical_store_dir.join(sp.base_name())) {
+                            Ok(_) => {
+                                valid.insert(sp);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(format!("checking store path {sp}: {e}")),
                         }
                     }
                 }
-                write_string_set(writer, valid.iter().map(StorePath::as_str))?;
+                write_string_set(writer, limits, valid.iter().map(StorePath::as_str))?;
                 writer.flush().map_err(|e| e.to_string())?;
             }
             CMD_STORE_DIR => {
@@ -641,12 +751,23 @@ pub(crate) fn serve_session_with_limits(
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
                     .collect();
+                let writer = &mut Budget {
+                    inner: &mut *writer,
+                    left: crate::limits::INFO_FRAME_BYTES,
+                };
                 if let Some(store_reader) = store.reader()? {
                     let infos = query.execute(store_reader, &parsed)?;
+                    if infos.len() > limits.max_string_set_count {
+                        return Err("too many path infos".into());
+                    }
                     for info in infos.values() {
                         write_str(writer, info.path.as_str())?;
                         write_str(writer, info.deriver.as_ref().map_or("", StorePath::as_str))?;
-                        write_string_set(writer, info.references.iter().map(StorePath::as_str))?;
+                        write_string_set(
+                            writer,
+                            limits,
+                            info.references.iter().map(StorePath::as_str),
+                        )?;
                         write_u64(writer, info.nar_size)?; // downloadSize
                         write_u64(writer, info.nar_size)?;
                         if proto >= 0x0204 {
@@ -660,10 +781,18 @@ pub(crate) fn serve_session_with_limits(
                             )?;
                             let ca_str = info.ca.map(|c| c.to_nix_string()).unwrap_or_default();
                             write_str(writer, &ca_str)?;
-                            write_string_set(writer, info.signatures.iter().map(String::as_str))?;
+                            write_string_set(
+                                writer,
+                                limits,
+                                info.signatures.iter().map(String::as_str),
+                            )?;
                         }
                         if full {
-                            write_u64(writer, info.registration_time as u64)?;
+                            write_u64(
+                                writer,
+                                u64::try_from(info.registration_time)
+                                    .map_err(|_| "negative registration time")?,
+                            )?;
                             write_u64(writer, u64::from(info.ultimate))?;
                             write_u64(writer, u64::from(info.has_provenance_field))?;
                             if info.has_provenance_field {
@@ -686,8 +815,14 @@ pub(crate) fn serve_session_with_limits(
                     return Err("cannot dump an unregistered store path".into());
                 }
                 let phys = physical_store_dir.join(sp.base_name());
-                nar::encode(&phys, writer)
-                    .map_err(|e| format!("encoding NAR for '{}': {e}", phys.display()))?;
+                nar::encode(
+                    &phys,
+                    &mut Budget {
+                        inner: &mut *writer,
+                        left: limits.max_nar_bytes,
+                    },
+                )
+                .map_err(|e| format!("encoding NAR for '{}': {e}", phys.display()))?;
                 writer.flush().map_err(|e| e.to_string())?;
             }
             CMD_IMPORT_PATHS => {
@@ -697,6 +832,7 @@ pub(crate) fn serve_session_with_limits(
                 let db = store.writer.as_ref().ok_or("read-only store")?;
                 let mut staged = Vec::new();
                 let mut imported: Vec<ValidPathInfo> = Vec::new();
+                let mut metadata_left = crate::limits::INFO_FRAME_BYTES;
                 loop {
                     let more = read_u64(reader)?;
                     if more == 0 {
@@ -725,6 +861,10 @@ pub(crate) fn serve_session_with_limits(
                             }
                         };
 
+                    let reader = &mut Budget {
+                        inner: &mut *reader,
+                        left: metadata_left,
+                    };
                     let magic = read_u64(reader)?;
                     if magic != EXPORT_MAGIC {
                         let _ = remove_path_force(&staged_root);
@@ -756,6 +896,7 @@ pub(crate) fn serve_session_with_limits(
                         let _legacy_sig = read_bounded_str(reader, limits.max_string_bytes)?;
                     }
 
+                    metadata_left = reader.left;
                     staged.push(stage);
                     imported.push(ValidPathInfo {
                         path: sp,
@@ -820,7 +961,7 @@ pub(crate) fn serve_session_with_limits(
                         .map_err(|e| e.to_string())?;
                     closure.extend(infos.into_keys());
                 }
-                write_string_set(writer, closure.iter().map(StorePath::as_str))?;
+                write_string_set(writer, limits, closure.iter().map(StorePath::as_str))?;
                 writer.flush().map_err(|e| e.to_string())?;
             }
             other => {
@@ -856,7 +997,6 @@ pub(crate) fn decode_nar_and_hash_with_limits(
     let mut depth = 0usize;
     let mut items = 0usize;
     let mut copy_buf = vec![0u8; NAR_COPY_BUF];
-    let mut dirs_post_order: Vec<PathBuf> = Vec::new();
 
     let decode_res = nar::decode_one(&mut hashing_reader, |event| {
         match event {
@@ -883,8 +1023,8 @@ pub(crate) fn decode_nar_and_hash_with_limits(
                 return Ok(());
             }
             NarEvent::EndDirectory => {
-                depth = depth.saturating_sub(1);
-                dirs_post_order.push(path.clone());
+                depth -= 1;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
             }
             NarEvent::Symlink(target) => {
                 items += 1;
@@ -929,144 +1069,64 @@ pub(crate) fn decode_nar_and_hash_with_limits(
         return Err(format!("decoding NAR stream: {e}"));
     }
 
-    // Post-order chmod 0o555 on all unpacked store directories.
-    for dir in dirs_post_order {
-        if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)) {
-            let _ = remove_path_force(root);
-            return Err(format!("sealing unpacked directory '{}': {e}", dir.display()));
-        }
-    }
-
+    assert_eq!(depth, 0);
     Ok(hashing_reader.finish())
 }
 
-/// Stream one exact self-delimiting NAR from `reader` into `writer` in O(1)
-/// memory without reading past the final byte of the NAR, enforcing wire limits.
+/// Forward exactly one archive. Use the same canonical framing, name and
+/// ordering checks as unpacking, without buffering a file or reading ahead.
 pub(crate) fn copy_single_nar(
     reader: &mut impl Read,
     writer: &mut impl Write,
     limits: &ServeLimits,
 ) -> io::Result<()> {
-    let mut total_bytes = 0u64;
-    let mut add_bytes = |n: u64| -> io::Result<()> {
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > limits.max_nar_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("NAR exceeds maximum size ({} bytes)", limits.max_nar_bytes),
-            ));
+    struct Forward<R, W>(R, W);
+    impl<R: Read, W: Write> Read for Forward<R, W> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.write_all(&buf[..n])?;
+            Ok(n)
+        }
+    }
+
+    let mut stream = Forward(
+        Budget {
+            inner: reader,
+            left: limits.max_nar_bytes,
+        },
+        writer,
+    );
+    let mut depth = 0usize;
+    let mut remaining = limits.max_nar_items;
+    let mut buffer = vec![0; NAR_COPY_BUF];
+    nar::decode_one(&mut stream, |event| {
+        match event {
+            NarEvent::Entry(_) => return Ok(()),
+            NarEvent::EndDirectory => {
+                depth -= 1;
+                return Ok(());
+            }
+            NarEvent::Directory => {
+                depth += 1;
+                if depth > limits.max_nar_depth {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "NAR nesting depth exceeded",
+                    ));
+                }
+            }
+            NarEvent::Regular { .. } | NarEvent::Symlink(_) => {}
+        }
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NAR item count exceeded"))?;
+        if let NarEvent::Regular { contents, .. } = event {
+            while contents.read(&mut buffer)? != 0 {}
         }
         Ok(())
-    };
-
-    // 1. Read and forward the magic header string `"nix-archive-1"`.
-    let (magic, hdr_bytes) = read_forward_token(reader, writer)?;
-    add_bytes(hdr_bytes)?;
-    if magic != b"nix-archive-1" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid NAR header in stream",
-        ));
-    }
-
-    let mut depth: usize = 0;
-    let mut items: usize = 0;
-    let mut expect_payload = false;
-    let mut buf = vec![0u8; NAR_COPY_BUF];
-
-    loop {
-        if expect_payload {
-            let mut len_bytes = [0u8; 8];
-            reader.read_exact(&mut len_bytes)?;
-            writer.write_all(&len_bytes)?;
-            let len = u64::from_le_bytes(len_bytes);
-            let pad = ((8 - (len % 8)) % 8) as usize;
-            add_bytes(8u64.saturating_add(len).saturating_add(pad as u64))?;
-            let mut remaining = len;
-            while remaining > 0 {
-                let chunk = (remaining as usize).min(buf.len());
-                reader.read_exact(&mut buf[..chunk])?;
-                writer.write_all(&buf[..chunk])?;
-                remaining -= chunk as u64;
-            }
-            if pad > 0 {
-                let mut pad_bytes = [0u8; 8];
-                reader.read_exact(&mut pad_bytes[..pad])?;
-                writer.write_all(&pad_bytes[..pad])?;
-            }
-            expect_payload = false;
-            continue;
-        }
-
-        let (token, tok_bytes) = read_forward_token(reader, writer)?;
-        add_bytes(tok_bytes)?;
-        match token.as_slice() {
-            b"(" => {
-                depth += 1;
-                // Each directory entry introduces 2 nested '(' frames (entry + node).
-                if depth > limits.max_nar_depth.saturating_mul(2).saturating_add(2) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("NAR nesting depth exceeds limit ({})", limits.max_nar_depth),
-                    ));
-                }
-            }
-            b")" => {
-                depth = depth.checked_sub(1).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unmatched ')' in NAR")
-                })?;
-                if depth == 0 {
-                    return Ok(());
-                }
-            }
-            b"type" => {
-                items += 1;
-                if items > limits.max_nar_items {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("NAR item count exceeds limit ({})", limits.max_nar_items),
-                    ));
-                }
-                expect_payload = true;
-            }
-            b"executable" | b"contents" | b"target" | b"name" => {
-                expect_payload = true;
-            }
-            b"entry" | b"node" => {}
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected NAR structural token",
-                ));
-            }
-        }
-    }
-}
-
-fn read_forward_token(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-) -> io::Result<(Vec<u8>, u64)> {
-    let mut len_bytes = [0u8; 8];
-    reader.read_exact(&mut len_bytes)?;
-    writer.write_all(&len_bytes)?;
-    let len = u64::from_le_bytes(len_bytes);
-    if len > 64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "NAR structural token unexpectedly long",
-        ));
-    }
-    let mut data = vec![0u8; len as usize];
-    reader.read_exact(&mut data)?;
-    writer.write_all(&data)?;
-    let pad = ((8 - (len % 8)) % 8) as usize;
-    if pad > 0 {
-        let mut pad_bytes = [0u8; 8];
-        reader.read_exact(&mut pad_bytes[..pad])?;
-        writer.write_all(&pad_bytes[..pad])?;
-    }
-    Ok((data, 8 + len + pad as u64))
+    })?;
+    assert_eq!(depth, 0);
+    Ok(())
 }
 
 fn write_u64(w: &mut impl Write, v: u64) -> Result<(), String> {
@@ -1096,6 +1156,9 @@ fn read_u64_eof(r: &mut impl Read) -> Result<Option<u64>, String> {
 
 fn write_str(w: &mut impl Write, s: &str) -> Result<(), String> {
     let bytes = s.as_bytes();
+    if bytes.len() > crate::limits::STRING_BYTES {
+        return Err("serve string too large".into());
+    }
     write_u64(w, bytes.len() as u64)?;
     w.write_all(bytes).map_err(|e| e.to_string())?;
     let pad = (8 - (bytes.len() % 8)) % 8;
@@ -1107,8 +1170,10 @@ fn write_str(w: &mut impl Write, s: &str) -> Result<(), String> {
 
 fn read_bounded_str(r: &mut impl Read, limit: usize) -> Result<String, String> {
     let len = usize::try_from(read_u64(r)?).map_err(|_| "invalid string size")?;
-    if len > limit {
-        return Err(format!("serve wire string too large ({len} bytes > {limit})"));
+    if len > limit.min(crate::limits::STRING_BYTES) {
+        return Err(format!(
+            "serve wire string too large ({len} bytes > {limit})"
+        ));
     }
     let mut bytes = vec![0u8; len];
     r.read_exact(&mut bytes).map_err(|e| e.to_string())?;
@@ -1123,10 +1188,21 @@ fn read_bounded_str(r: &mut impl Read, limit: usize) -> Result<String, String> {
 
 fn write_string_set<'a>(
     w: &mut impl Write,
+    limits: &ServeLimits,
     items: impl ExactSizeIterator<Item = &'a str>,
 ) -> Result<(), String> {
+    if items.len() > limits.max_string_set_count {
+        return Err("too many strings in serve set".into());
+    }
+    let mut remaining = limits.max_string_set_bytes;
     write_u64(w, items.len() as u64)?;
     for s in items {
+        if s.len() > limits.max_string_bytes {
+            return Err("serve string too large".into());
+        }
+        remaining = remaining
+            .checked_sub(s.len())
+            .ok_or("serve string set too large")?;
         write_str(w, s)?;
     }
     Ok(())
@@ -1166,9 +1242,58 @@ fn read_paths(reader: &mut impl Read, limits: &ServeLimits) -> Result<Vec<String
     let mut budget = limits.max_string_set_bytes.min(16 * 1024 * 1024);
     let mut paths = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let path = read_bounded_str(reader, budget.min(4096))?;
+        let path = read_bounded_str(reader, budget.min(4096).min(limits.max_string_bytes))?;
         budget -= path.len();
         paths.push(path);
     }
     Ok(paths)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn exhausting_a_frame_does_not_consume_the_next_byte() {
+        let mut reader = Budget {
+            inner: &b"abcd"[..],
+            left: 3,
+        };
+        let mut buf = [0; 4];
+        assert_eq!(reader.read(&mut buf).unwrap(), 3);
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.inner, b"d");
+        let mut writer = Budget {
+            inner: Vec::new(),
+            left: 3,
+        };
+        assert_eq!(
+            writer.write_all(b"abcd").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(writer.inner, b"abc");
+    }
+
+    #[test]
+    fn forwarded_nar_is_canonical_and_self_delimiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nar = Vec::new();
+        nar::encode(dir.path(), &mut nar).unwrap();
+        let mut stream = [nar.as_slice(), b"tail"].concat();
+        let mut reader = stream.as_slice();
+        let mut out = Vec::new();
+        copy_single_nar(&mut reader, &mut out, &ServeLimits::default()).unwrap();
+        assert_eq!(out, nar);
+        assert_eq!(reader, b"tail");
+        stream[20] = 1; // non-zero magic padding
+        assert!(copy_single_nar(
+            &mut stream.as_slice(),
+            &mut io::sink(),
+            &ServeLimits::default()
+        )
+        .is_err());
+    }
 }

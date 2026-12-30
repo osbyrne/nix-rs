@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 pub(super) const BLOCK: usize = 128 * 1024;
-const MAX_POOLED_BUFFERS: usize = 24;
+use crate::limits::MAX_POOLED_BUFFERS;
 
 /// Lock-light recycling pool of `BLOCK`-sized (`128 KiB`) byte buffers shared
 /// across the decompressor, NAR reader, and file writer threads to eliminate
@@ -101,7 +101,7 @@ pub fn unpack_nar(
     let pool = BufPool::new();
 
     let dirs_to_seal = thread::scope(|scope| {
-        let (tx, rx) = sync_channel(4);
+        let (tx, rx) = sync_channel(crate::limits::BLOCK_QUEUE);
         let dec_pool = Arc::clone(&pool);
         let decoder = thread::Builder::new()
             .spawn_scoped(scope, move || decompress(input, info, tx, &dec_pool))?;
@@ -207,15 +207,18 @@ fn decompress(
     // Read through the codec trailer even after NarSize bytes. A truncated
     // checksum or trailing compressed garbage must fail the import.
     let mut remaining = info.nar_size;
+    let mut bytes_written = 0u64;
     while remaining > 0 {
-        let take_len = remaining.min(BLOCK as u64) as usize;
+        let take_len = usize::try_from(remaining).unwrap_or(usize::MAX).min(BLOCK);
         let mut block = pool.take(take_len);
         decoder.read_exact(&mut block)?;
         remaining -= block.len() as u64;
+        bytes_written += block.len() as u64;
         if tx.send(block).is_err() {
             return Ok(()); // the consumer has already failed
         }
     }
+    assert_eq!(bytes_written, info.nar_size);
     if decoder.read(&mut [0])? != 0 {
         return Err(invalid("NAR exceeds NarSize"));
     }
@@ -276,12 +279,12 @@ fn restore(
     pool: &Arc<BufPool>,
 ) -> io::Result<Vec<PathBuf>> {
     thread::scope(|scope| {
-        let (a, rx_a) = sync_channel(8);
-        let (b, rx_b) = sync_channel(8);
+        let (a, rx_a) = sync_channel(crate::limits::FILE_QUEUE);
+        let (b, rx_b) = sync_channel(crate::limits::FILE_QUEUE);
         // A private clone destination per worker, outside the NAR namespace.
         let stage = root
             .parent()
-            .expect("restore root is inside a staging directory");
+            .ok_or_else(|| invalid("missing staging directory"))?;
         let pool_a = Arc::clone(pool);
         let pool_b = Arc::clone(pool);
         let first = thread::Builder::new().spawn_scoped(scope, move || {

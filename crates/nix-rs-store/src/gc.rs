@@ -20,7 +20,7 @@ use std::time::Duration;
 /// Maximum dead paths deleted per SQLite transaction. Kept <= 250 so the
 /// `reference IN (?,...) AND referrer NOT IN (?,...)` guard stays well below
 /// SQLite's bind-parameter limit (999).
-const GC_DB_BATCH_SIZE: usize = 250;
+use crate::limits::GC_DB_BATCH_SIZE;
 
 /// Configuration for running garbage collection on a local Nix store.
 #[derive(Clone, Debug)]
@@ -146,7 +146,11 @@ fn discover_roots_internal(config: &GcConfig) -> StoreResult<(BTreeSet<StorePath
     let mut roots = BTreeSet::new();
     let mut dead_auto_links = Vec::new();
 
-    let canonical_phys = fs::canonicalize(&config.physical_store_dir).ok();
+    let canonical_phys = match fs::canonicalize(&config.physical_store_dir) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let matcher = StorePathMatcher {
         store_dir: &config.store_dir,
         physical_store_dir: &config.physical_store_dir,
@@ -155,7 +159,7 @@ fn discover_roots_internal(config: &GcConfig) -> StoreResult<(BTreeSet<StorePath
 
     let auto_dir = config.state_dir.join("gcroots").join("auto");
     let gcroots_dir = config.state_dir.join("gcroots");
-    if gcroots_dir.is_dir() {
+    if gcroots_dir.try_exists()? {
         scan_root_tree(
             &gcroots_dir,
             Some(&auto_dir),
@@ -166,7 +170,7 @@ fn discover_roots_internal(config: &GcConfig) -> StoreResult<(BTreeSet<StorePath
     }
 
     let profiles_dir = config.state_dir.join("profiles");
-    if profiles_dir.is_dir() {
+    if profiles_dir.try_exists()? {
         scan_root_tree(
             &profiles_dir,
             None,
@@ -177,14 +181,19 @@ fn discover_roots_internal(config: &GcConfig) -> StoreResult<(BTreeSet<StorePath
     }
 
     let temproots_dir = config.state_dir.join("temproots");
-    if temproots_dir.is_dir() {
+    if temproots_dir.try_exists()? {
         scan_temproots(&temproots_dir, &matcher, &mut roots)?;
     }
 
     for extra in &config.extra_roots {
-        if let Ok(meta) = fs::symlink_metadata(extra) {
+        let metadata = match fs::symlink_metadata(extra) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(meta) = metadata {
             if meta.file_type().is_symlink() {
-                if let Some(sp) = resolve_symlink_to_store_path(extra, &matcher) {
+                if let Some(sp) = resolve_symlink_to_store_path(extra, &matcher)? {
                     roots.insert(sp);
                 }
             } else if meta.file_type().is_dir() {
@@ -240,32 +249,35 @@ fn extract_under_prefix(store_dir: &str, prefix: &Path, candidate: &Path) -> Opt
 fn resolve_symlink_to_store_path(
     start: &Path,
     matcher: &StorePathMatcher<'_>,
-) -> Option<StorePath> {
+) -> io::Result<Option<StorePath>> {
     let mut cur = if start.is_absolute() {
         lexical_normalize(start)
     } else {
-        let cwd = env::current_dir().ok()?;
+        let cwd = env::current_dir()?;
         lexical_normalize(&cwd.join(start))
     };
 
-    const MAX_HOPS: usize = 64;
+    use crate::limits::MAX_HOPS;
     for _ in 0..MAX_HOPS {
         if let Some(sp) = matcher.extract(&cur) {
-            return Some(sp);
+            return Ok(Some(sp));
         }
-        let meta = fs::symlink_metadata(&cur).ok()?;
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         if !meta.file_type().is_symlink() {
             // Check canonicalized parent in case a parent directory itself is a symlink into the store.
             if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-                if let Ok(canon_parent) = fs::canonicalize(parent) {
-                    if let Some(sp) = matcher.extract(&canon_parent.join(name)) {
-                        return Some(sp);
-                    }
+                let canon_parent = fs::canonicalize(parent)?;
+                if let Some(sp) = matcher.extract(&canon_parent.join(name)) {
+                    return Ok(Some(sp));
                 }
             }
-            return None;
+            return Ok(None);
         }
-        let target = fs::read_link(&cur).ok()?;
+        let target = fs::read_link(&cur)?;
         cur = if target.is_absolute() {
             lexical_normalize(&target)
         } else {
@@ -273,7 +285,10 @@ fn resolve_symlink_to_store_path(
             lexical_normalize(&parent.join(target))
         };
     }
-    None
+    matcher
+        .extract(&cur)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("GC root symlink hop limit exceeded"))
 }
 
 fn scan_root_tree(
@@ -283,38 +298,36 @@ fn scan_root_tree(
     roots: &mut BTreeSet<StorePath>,
     dead_auto_links: &mut Vec<PathBuf>,
 ) -> StoreResult<()> {
+    let mut remaining = crate::limits::GC_ROOT_ENTRIES;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur_dir) = stack.pop() {
         let entries = match fs::read_dir(&cur_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
             Err(e) => return Err(StoreError::Io(e)),
         };
         for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| StoreError::InvalidData("too many GC root entries".into()))?;
+            let entry = entry?;
             let path = entry.path();
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
+            let ft = entry.file_type()?;
             if ft.is_symlink() {
-                if let Some(sp) = resolve_symlink_to_store_path(&path, matcher) {
+                if let Some(sp) = resolve_symlink_to_store_path(&path, matcher)? {
                     roots.insert(sp);
                 } else if auto_dir.is_some_and(|ad| path.starts_with(ad)) {
                     // Indirect auto-root whose target no longer exists.
-                    if let Ok(target) = fs::read_link(&path) {
-                        let resolved = if target.is_absolute() {
-                            target
-                        } else {
-                            cur_dir.join(target)
-                        };
-                        if fs::symlink_metadata(&resolved).is_err() {
-                            dead_auto_links.push(path);
-                        }
+                    let target = fs::read_link(&path)?;
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        cur_dir.join(target)
+                    };
+                    match fs::symlink_metadata(&resolved) {
+                        Ok(_) => (),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => dead_auto_links.push(path),
+                        Err(e) => return Err(e.into()),
                     }
                 }
             } else if ft.is_dir() {
@@ -333,16 +346,18 @@ fn scan_temproots(
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
         Err(e) => return Err(StoreError::Io(e)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
-        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
         };
         for chunk in bytes.split(|&b| b == 0 || b == b'\n') {
             if chunk.is_empty() {
@@ -392,7 +407,7 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
     let db_path = config.db_path();
 
     // Load the store graph directly into CSR layout (`PathId(u32)`).
-    let (graph, mut rw_conn, has_external_refs) = if db_path.exists() {
+    let (graph, mut rw_conn, has_external_refs) = if db_path.try_exists()? {
         if config.dry_run {
             let reader = LocalStoreReader::open(StoreConfig::new(&config.store_dir, &db_path))?;
             let g = reader.load_graph()?;
@@ -415,7 +430,13 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
     let mut live_paths: BTreeSet<StorePath> = roots.clone();
     for (idx, &is_live) in live_mask.iter().enumerate() {
         if is_live {
-            live_paths.insert(graph.path(PathId(idx as u32)).clone());
+            live_paths.insert(graph.path(PathId::from_index(idx)).clone());
+        }
+    }
+
+    for (from, target) in &graph.external {
+        if live_mask[from.index()] {
+            live_paths.insert(target.clone());
         }
     }
 
@@ -425,23 +446,25 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
 
     // Discover orphaned unregistered store paths in `physical_store_dir`.
     let mut unregistered_dead: Vec<StorePath> = Vec::new();
-    if config.physical_store_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&config.physical_store_dir) {
-            for entry in entries.flatten() {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if name.starts_with('.') || name.ends_with(".lock") || name.ends_with(".chroot") {
-                    continue;
+    if config.physical_store_dir.try_exists()? {
+        for entry in fs::read_dir(&config.physical_store_dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.ends_with(".lock") || name.ends_with(".chroot") {
+                continue;
+            }
+            let Ok(sp) =
+                StorePath::parse_in(&config.store_dir, &format!("{}/{name}", config.store_dir))
+            else {
+                continue;
+            };
+            if !live_paths.contains(&sp) && graph.find(&sp).is_none() {
+                if unregistered_dead.len() >= crate::limits::TREE_ITEMS {
+                    return Err(StoreError::InvalidData("GC orphan limit exceeded".into()));
                 }
-                let Ok(sp) =
-                    StorePath::parse_in(&config.store_dir, &format!("{}/{name}", config.store_dir))
-                else {
-                    continue;
-                };
-                if !live_paths.contains(&sp) && graph.find(&sp).is_none() {
-                    unregistered_dead.push(sp);
-                }
+                unregistered_dead.push(sp);
             }
         }
     }
@@ -460,14 +483,14 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
             for pid in scc {
                 let sp = graph.path(pid);
                 let phys = config.physical_store_dir.join(sp.base_name());
-                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
+                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)))?;
                 report.bytes_freed = report.bytes_freed.saturating_add(size);
                 report.deleted_paths.push(sp.clone());
             }
         }
         for sp in unregistered_dead {
             let phys = config.physical_store_dir.join(sp.base_name());
-            let size = physical_size_or_nar(&phys, None);
+            let size = physical_size_or_nar(&phys, None)?;
             report.bytes_freed = report.bytes_freed.saturating_add(size);
             report.deleted_paths.push(sp);
         }
@@ -476,8 +499,8 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
 
     // Prepare crash-safe trash directory and sweep any leftover entries from a prior crash.
     let trash_dir = layout.trash_dir();
-    if trash_dir.exists() {
-        sweep_trash_dir(&trash_dir);
+    if trash_dir.try_exists()? {
+        sweep_trash_dir(&trash_dir, config, &graph, &report.live_paths)?;
     }
 
     let mut reached_max = false;
@@ -519,7 +542,7 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
             for &pid in scc {
                 let sp = graph.path(pid);
                 let phys = config.physical_store_dir.join(sp.base_name());
-                let sz = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
+                let sz = physical_size_or_nar(&phys, Some(graph.nar_size(pid)))?;
                 projected_bytes = projected_bytes.saturating_add(sz);
             }
             batch_sccs.push(scc.as_slice());
@@ -572,7 +595,7 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
                 let sp = graph.path(pid).clone();
                 let phys = config.physical_store_dir.join(sp.base_name());
                 let trashed = trash_dir.join(sp.base_name());
-                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
+                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)))?;
                 items.push((pid, sp, phys, trashed, size));
             }
 
@@ -591,22 +614,25 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
                 }
             }
             if let Some(err) = move_err {
-                rollback_from_trash(&moved);
+                rollback_from_trash(&moved)?;
                 return Err(StoreError::Io(err));
             }
 
             // Step 2: Commit batched SQLite deletion. If commit fails or an
             // external referrer appeared, restore moved paths from `.trash/`.
             if let Some(conn) = rw_conn.as_mut() {
-                let ids: Vec<i64> = items.iter().map(|(pid, _, _, _, _)| graph.db_id(*pid)).collect();
+                let ids: Vec<i64> = items
+                    .iter()
+                    .map(|(pid, _, _, _, _)| graph.db_id(*pid))
+                    .collect();
                 match delete_db_batch_if_unreferenced(conn, &ids, has_external_refs) {
                     Ok(true) => {}
                     Ok(false) => {
-                        rollback_from_trash(&moved);
+                        rollback_from_trash(&moved)?;
                         continue;
                     }
                     Err(err) => {
-                        rollback_from_trash(&moved);
+                        rollback_from_trash(&moved)?;
                         return Err(err);
                     }
                 }
@@ -614,6 +640,7 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
 
             // Step 3: DB commit succeeded — permanently unlink trashed paths.
             for (_, sp, _, trashed, size) in items {
+                assert!(!report.roots.contains(&sp) && !report.live_paths.contains(&sp));
                 remove_path_force(&trashed)?;
                 report.bytes_freed = report.bytes_freed.saturating_add(size);
                 report.deleted_paths.push(sp);
@@ -632,10 +659,11 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
                 continue;
             }
             let phys = config.physical_store_dir.join(sp.base_name());
-            let size = physical_size_or_nar(&phys, None);
+            let size = physical_size_or_nar(&phys, None)?;
             ensure_trash_dir(&trash_dir)?;
             let trashed = trash_dir.join(sp.base_name());
             if move_to_trash(&phys, &trashed)?.is_some() {
+                assert!(!report.roots.contains(&sp) && !report.live_paths.contains(&sp));
                 remove_path_force(&trashed)?;
             }
             report.bytes_freed = report.bytes_freed.saturating_add(size);
@@ -644,11 +672,19 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
     }
 
     // Remove `.trash/` directory if empty.
-    let _ = fs::remove_dir(&trash_dir);
+    match fs::remove_dir(&trash_dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
 
     if config.prune_dead_auto_roots {
         for link in dead_auto_links {
-            let _ = fs::remove_file(link);
+            match fs::remove_file(link) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -656,9 +692,12 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
 }
 
 fn ensure_trash_dir(trash_dir: &Path) -> io::Result<()> {
-    if !trash_dir.is_dir() {
-        fs::create_dir_all(trash_dir)?;
-        let _ = fs::set_permissions(trash_dir, fs::Permissions::from_mode(0o700));
+    match fs::create_dir(trash_dir) {
+        Ok(()) => fs::set_permissions(trash_dir, fs::Permissions::from_mode(0o700))?,
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(trash_dir)?.is_dir() => {}
+        Err(e) => return Err(e),
     }
     Ok(())
 }
@@ -673,9 +712,7 @@ fn move_to_trash(phys: &Path, trashed: &Path) -> io::Result<Option<Option<u32>>>
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if fs::symlink_metadata(trashed).is_ok() {
-        remove_path_force(trashed)?;
-    }
+    remove_path_force(trashed)?;
     let orig_dir_mode = if meta.file_type().is_dir() {
         let mode = meta.permissions().mode() & 0o7777;
         if mode & 0o200 == 0 {
@@ -692,30 +729,66 @@ fn move_to_trash(phys: &Path, trashed: &Path) -> io::Result<Option<Option<u32>>>
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => {
             if let Some(mode) = orig_dir_mode {
-                let _ = fs::set_permissions(phys, fs::Permissions::from_mode(mode));
+                fs::set_permissions(phys, fs::Permissions::from_mode(mode))?;
             }
             Err(e)
         }
     }
 }
 
-fn rollback_from_trash(moved: &[(PathBuf, PathBuf, Option<u32>)]) {
+fn rollback_from_trash(moved: &[(PathBuf, PathBuf, Option<u32>)]) -> io::Result<()> {
+    let mut result = Ok(());
     for (orig, trashed, orig_dir_mode) in moved.iter().rev() {
-        if fs::rename(trashed, orig).is_ok() {
-            if let Some(mode) = orig_dir_mode {
-                let _ = fs::set_permissions(orig, fs::Permissions::from_mode(*mode));
-            }
-        }
+        let restored = fs::rename(trashed, orig).and_then(|()| match orig_dir_mode {
+            Some(mode) => fs::set_permissions(orig, fs::Permissions::from_mode(*mode)),
+            None => Ok(()),
+        });
+        result = result.and(restored);
     }
+    result
 }
 
-fn sweep_trash_dir(trash_dir: &Path) {
-    let Ok(entries) = fs::read_dir(trash_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let _ = remove_path_force(&entry.path());
+fn sweep_trash_dir(
+    trash_dir: &Path,
+    config: &GcConfig,
+    graph: &StoreGraph,
+    live: &BTreeSet<StorePath>,
+) -> io::Result<()> {
+    if !fs::symlink_metadata(trash_dir)?.is_dir() {
+        return Err(io::Error::other("invalid GC trash directory"));
     }
+    for entry in fs::read_dir(trash_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let sp = name.to_str().and_then(|base| {
+            StorePath::parse_in(&config.store_dir, &format!("{}/{base}", config.store_dir)).ok()
+        });
+        if let Some(sp) = sp {
+            // A crash between rename and commit leaves the old DB row in
+            // place. Restore the object before considering it for collection.
+            if live.contains(&sp) || graph.find(&sp).is_some() {
+                let dest = config.physical_store_dir.join(&name);
+                match fs::symlink_metadata(&dest) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::rename(entry.path(), &dest)?;
+                        if fs::symlink_metadata(&dest)?.is_dir() {
+                            fs::set_permissions(dest, fs::Permissions::from_mode(0o555))?;
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::other(
+                            "GC recovery found conflicting store objects",
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            assert!(!live.contains(&sp) && graph.find(&sp).is_none());
+        }
+        remove_path_force(&entry.path())?;
+    }
+    Ok(())
 }
 
 fn open_rw_connection(db_path: &Path) -> StoreResult<Connection> {
@@ -730,15 +803,13 @@ fn check_db_batch_unreferenced(conn: &Connection, ids: &[i64]) -> StoreResult<bo
         return Ok(true);
     }
     let ph = sql_placeholders(ids.len());
-    let check_sql = format!(
-        "SELECT COUNT(*) FROM Refs WHERE reference IN ({ph}) AND referrer NOT IN ({ph})"
-    );
+    let check_sql =
+        format!("SELECT COUNT(*) FROM Refs WHERE reference IN ({ph}) AND referrer NOT IN ({ph})");
     let mut check_params = Vec::with_capacity(ids.len() * 2);
     check_params.extend_from_slice(ids);
     check_params.extend_from_slice(ids);
-    let ext_referrers: i64 = conn.query_row(&check_sql, params_from_iter(check_params), |r| {
-        r.get(0)
-    })?;
+    let ext_referrers: i64 =
+        conn.query_row(&check_sql, params_from_iter(check_params), |r| r.get(0))?;
     Ok(ext_referrers == 0)
 }
 
@@ -753,19 +824,18 @@ fn delete_db_batch_if_unreferenced(
     let ph = sql_placeholders(ids.len());
 
     // Safety guard: verify no external referrer points to any path in `ids`.
-    let check_sql = format!(
-        "SELECT COUNT(*) FROM Refs WHERE reference IN ({ph}) AND referrer NOT IN ({ph})"
-    );
+    let check_sql =
+        format!("SELECT COUNT(*) FROM Refs WHERE reference IN ({ph}) AND referrer NOT IN ({ph})");
     let mut check_params = Vec::with_capacity(ids.len() * 2);
     check_params.extend_from_slice(ids);
     check_params.extend_from_slice(ids);
-    let ext_referrers: i64 = tx.query_row(&check_sql, params_from_iter(check_params), |r| {
-        r.get(0)
-    })?;
+    let ext_referrers: i64 =
+        tx.query_row(&check_sql, params_from_iter(check_params), |r| r.get(0))?;
     if ext_referrers > 0 {
         return Ok(false);
     }
 
+    assert_eq!(ext_referrers, 0);
     // Clear outgoing references first (handles self-references and internal SCC cycles).
     let del_refs_sql = format!("DELETE FROM Refs WHERE referrer IN ({ph})");
     tx.execute(&del_refs_sql, params_from_iter(ids.iter()))?;
@@ -782,39 +852,34 @@ fn delete_db_batch_if_unreferenced(
     Ok(true)
 }
 
-fn physical_size_or_nar(path: &Path, nar_size: Option<u64>) -> u64 {
+fn physical_size_or_nar(path: &Path, nar_size: Option<u64>) -> io::Result<u64> {
     if let Some(sz) = nar_size.filter(|&s| s > 0) {
-        return sz;
-    }
-    compute_disk_size(path)
-}
-
-fn compute_disk_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !meta.file_type().is_dir() {
-        return meta.len();
+        return Ok(sz);
     }
     let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+    let mut remaining = crate::limits::TREE_ITEMS - 1;
+    let mut stack = vec![(path.to_owned(), 0usize)];
+    while let Some((path, depth)) = stack.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if m.file_type().is_dir() {
-                stack.push(p);
-            } else {
-                total = total.saturating_add(m.len());
+        if meta.is_dir() {
+            if depth >= crate::limits::MAX_TREE_DEPTH {
+                return Err(io::Error::other("store tree depth limit exceeded"));
             }
+            for entry in fs::read_dir(path)? {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("store tree item limit exceeded"))?;
+                stack.push((entry?.path(), depth + 1));
+            }
+        } else {
+            total = total.saturating_add(meta.len());
         }
     }
-    total
+    Ok(total)
 }
 
 /// Safely remove a store object (file, symlink, or read-only canonicalized
@@ -825,30 +890,26 @@ pub fn remove_path_force(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if !meta.file_type().is_dir() {
-        if !meta.file_type().is_symlink() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
+    if !meta.is_dir() {
         return fs::remove_file(path);
     }
 
-    // Make directories writable before removing children so 0o555/0o444 store
-    // trees delete cleanly.
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                stack.push(p);
-            } else if !ft.is_symlink() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    // Only directories need write permission for unlink. Changing a file's
+    // mode would also mutate any live hardlinks to it.
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    let mut remaining = crate::limits::TREE_ITEMS - 1;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= crate::limits::MAX_TREE_DEPTH {
+            return Err(io::Error::other("cleanup depth limit exceeded"));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("cleanup item limit exceeded"))?;
+            if entry.file_type()?.is_dir() {
+                stack.push((entry.path(), depth + 1));
             }
         }
     }

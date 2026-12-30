@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_types)
+)]
+
 use nix_rs_core::{nar, StorePath};
 use nix_rs_store::cas::ABSOLUTE_MAX_CHUNK_SIZE;
 use nix_rs_store::{

@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_core::{nar, Hash, StorePath};
 use nix_rs_store::{unpack_nar, Deduplication, NarInfo};
 use std::ffi::OsStr;

@@ -191,7 +191,7 @@ pub fn follow_links_to_store_path(store_dir: &str, input: &Path) -> Result<Store
     };
 
     let mut cur = abs;
-    const MAX_HOPS: usize = 64;
+    use crate::limits::MAX_HOPS;
     for _ in 0..MAX_HOPS {
         if let Some(res) = extract_store_path(store_dir, &cur) {
             return res.map_err(|e| format!("invalid store path '{}': {e}", cur.display()));
@@ -245,6 +245,9 @@ pub fn follow_links_to_store_path(store_dir: &str, input: &Path) -> Result<Store
         }
     }
 
+    if let Some(res) = extract_store_path(store_dir, &cur) {
+        return res.map_err(|e| format!("invalid store path '{}': {e}", cur.display()));
+    }
     Err(format!(
         "too many levels of symbolic links while resolving '{}'",
         input.display()
@@ -257,6 +260,7 @@ pub fn follow_links_to_store_path(store_dir: &str, input: &Path) -> Result<Store
 /// `StorePath` order, performs post-order DFS over sorted `references`
 /// restricted to `infos`, skips self-references, and uses an explicit stack so
 /// deep dependency chains cannot overflow the OS stack.
+#[must_use]
 pub fn topo_sort_paths(infos: &BTreeMap<StorePath, ValidPathInfo>) -> Vec<StorePath> {
     let graph = StoreGraph::from_valid_path_infos(infos);
     graph
@@ -298,7 +302,7 @@ mod tests {
     use super::*;
 
     fn sp(hash_char: char, name: &str) -> StorePath {
-        let hash: String = std::iter::repeat(hash_char).take(32).collect();
+        let hash: String = std::iter::repeat_n(hash_char, 32).collect();
         StorePath::parse(&format!("/nix/store/{hash}-{name}")).unwrap()
     }
 
@@ -382,9 +386,18 @@ mod tests {
             a.clone(),
             dummy_info(a.clone(), 10, &[a.clone(), b.clone(), c.clone()]),
         );
-        graph.insert(b.clone(), dummy_info(b.clone(), 20, &[d.clone()]));
-        graph.insert(c.clone(), dummy_info(c.clone(), 30, &[d.clone()]));
-        graph.insert(d.clone(), dummy_info(d.clone(), 100, &[d.clone()]));
+        graph.insert(
+            b.clone(),
+            dummy_info(b.clone(), 20, std::slice::from_ref(&d)),
+        );
+        graph.insert(
+            c.clone(),
+            dummy_info(c.clone(), 30, std::slice::from_ref(&d)),
+        );
+        graph.insert(
+            d.clone(),
+            dummy_info(d.clone(), 100, std::slice::from_ref(&d)),
+        );
 
         // Sorted roots start at `a` ('0'), visit `b` -> `d`, then `c`, then `a`.
         assert_eq!(

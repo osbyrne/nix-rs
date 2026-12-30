@@ -23,7 +23,7 @@ const FILE_REF_SINGLE_CHUNK: u8 = 0x01;
 const FILE_REF_CHUNKED: u8 = 0x02;
 
 /// Maximum entry name or symlink target length, matching `nix_rs_core::nar`.
-pub const MAX_NAME_LEN: usize = 4096;
+pub const MAX_NAME_LEN: usize = crate::limits::CAS_NAME_LEN;
 
 /// Reference to a single content-addressed chunk blob.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -71,7 +71,7 @@ impl FileManifest {
         out.extend_from_slice(&MAGIC_FILE_MANIFEST);
         out.extend_from_slice(&self.total_size.to_le_bytes());
         out.extend_from_slice(self.content_digest.as_bytes());
-        out.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&wire_len(self.chunks.len()).to_le_bytes());
         for chunk in &self.chunks {
             out.extend_from_slice(chunk.digest.as_bytes());
             out.extend_from_slice(&chunk.size.to_le_bytes());
@@ -84,7 +84,10 @@ impl FileManifest {
         cur.expect_magic(&MAGIC_FILE_MANIFEST, "file manifest")?;
         let total_size = cur.read_u64()?;
         let content_digest = cur.read_digest()?;
-        let count = cur.read_u32()? as usize;
+        let count = cur.read_len()?;
+        if count > crate::limits::CAS_ENTRIES {
+            return Err(invalid("CAS entry limit exceeded"));
+        }
         // Sanity check remaining length before allocating.
         if count.saturating_mul(DIGEST_LEN + 4) > cur.remaining() {
             return Err(invalid("truncated file manifest chunk list"));
@@ -110,6 +113,9 @@ impl FileManifest {
 }
 
 fn validate_manifest(total_size: u64, chunks: &[ChunkRef]) -> io::Result<()> {
+    if chunks.len() > crate::limits::CAS_ENTRIES {
+        return Err(invalid("CAS chunk limit exceeded"));
+    }
     if chunks.is_empty() {
         return Err(invalid("file manifest must contain at least one chunk"));
     }
@@ -190,7 +196,7 @@ impl DirEntryKind {
             }
             Self::Symlink { target } => {
                 out.push(KIND_SYMLINK);
-                out.extend_from_slice(&(target.len() as u32).to_le_bytes());
+                out.extend_from_slice(&wire_len(target.len()).to_le_bytes());
                 out.extend_from_slice(target);
             }
             Self::Directory { digest } => {
@@ -220,7 +226,7 @@ impl DirEntryKind {
                 }
             }
             KIND_SYMLINK => {
-                let len = cur.read_u32()? as usize;
+                let len = cur.read_len()?;
                 if len > MAX_NAME_LEN {
                     return Err(invalid("oversized symlink target in CAS node"));
                 }
@@ -281,6 +287,11 @@ impl DirectoryNodeBuilder {
             .map_err(|_| invalid("CAS directory node name buffer exceeds 4 GiB"))?;
         let name_len = u32::try_from(name.len())
             .map_err(|_| invalid("oversized entry name in CAS directory node"))?;
+        if self.entries.len() >= crate::limits::CAS_ENTRIES
+            || name_start.checked_add(name_len).is_none()
+        {
+            return Err(invalid("CAS directory limit exceeded"));
+        }
         self.names.extend_from_slice(name);
         self.entries.push(CompactEntry {
             name_start,
@@ -312,8 +323,15 @@ impl DirectoryNode {
     /// Validate and construct a canonical `DirectoryNode`, sorting entries in
     /// NAR lexicographical byte order.
     pub fn from_entries(mut entries: Vec<DirEntry>) -> io::Result<Self> {
+        if entries.len() > crate::limits::CAS_ENTRIES {
+            return Err(invalid("CAS entry limit exceeded"));
+        }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let total_name_bytes: usize = entries.iter().map(|e| e.name.len()).sum();
+        let total_name_bytes = entries
+            .iter()
+            .try_fold(0usize, |n, e| n.checked_add(e.name.len()))
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| invalid("CAS name buffer exceeds u32"))?;
         let mut names = Vec::with_capacity(total_name_bytes);
         let mut compact: Vec<CompactEntry> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -398,9 +416,9 @@ impl DirectoryNode {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(12 + self.names.len() + self.entries.len() * 48);
         out.extend_from_slice(&MAGIC_DIRECTORY_NODE);
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&wire_len(self.entries.len()).to_le_bytes());
         for (name, kind) in self.iter() {
-            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(&wire_len(name.len()).to_le_bytes());
             out.extend_from_slice(name);
             kind.encode_into(&mut out);
         }
@@ -410,7 +428,10 @@ impl DirectoryNode {
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut cur = Cursor::new(bytes);
         cur.expect_magic(&MAGIC_DIRECTORY_NODE, "directory node")?;
-        let count = cur.read_u32()? as usize;
+        let count = cur.read_len()?;
+        if count > crate::limits::CAS_ENTRIES {
+            return Err(invalid("CAS entry limit exceeded"));
+        }
         // Each entry takes at least 4 (name_len) + 1 (min name) + 1 (kind_tag) bytes.
         if count.saturating_mul(6) > cur.remaining() {
             return Err(invalid("truncated directory node entry list"));
@@ -418,7 +439,7 @@ impl DirectoryNode {
         let est_name_bytes = count.saturating_mul(16).min(cur.remaining());
         let mut builder = DirectoryNodeBuilder::with_capacity(count, est_name_bytes);
         for _ in 0..count {
-            let name_len = cur.read_u32()? as usize;
+            let name_len = cur.read_len()?;
             if name_len > MAX_NAME_LEN {
                 return Err(invalid("oversized entry name in CAS directory node"));
             }
@@ -522,7 +543,7 @@ impl StoreObjectRoot {
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut cur = Cursor::new(bytes);
         cur.expect_magic(&MAGIC_STORE_ROOT, "store object root")?;
-        let nar_sha256: [u8; 32] = cur.read_bytes(32)?.try_into().unwrap();
+        let nar_sha256: [u8; 32] = cur.array()?;
         let nar_size = cur.read_u64()?;
         let root = DirEntryKind::decode_from(&mut cur)?;
         cur.expect_eof("store object root")?;
@@ -548,6 +569,13 @@ pub(crate) fn validate_entry_name(name: &[u8]) -> io::Result<()> {
         return Err(invalid("invalid CAS entry name"));
     }
     Ok(())
+}
+
+fn wire_len(len: usize) -> u32 {
+    let Ok(value) = u32::try_from(len) else {
+        panic!("CAS field exceeds the u32 wire format");
+    };
+    value
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -579,22 +607,30 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.read_bytes(N)?
+            .try_into()
+            .map_err(|_| invalid("invalid CAS field width"))
+    }
+
+    fn read_len(&mut self) -> io::Result<usize> {
+        usize::try_from(self.read_u32()?).map_err(|_| invalid("CAS length exceeds address space"))
+    }
+
     fn read_u8(&mut self) -> io::Result<u8> {
         Ok(self.read_bytes(1)?[0])
     }
 
     fn read_u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
     fn read_u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.array()?))
     }
 
     fn read_digest(&mut self) -> io::Result<Blake3Digest> {
-        Ok(Blake3Digest::from_bytes(
-            self.read_bytes(DIGEST_LEN)?.try_into().unwrap(),
-        ))
+        Ok(Blake3Digest::from_bytes(self.array()?))
     }
 
     fn expect_magic(&mut self, magic: &[u8; 8], label: &str) -> io::Result<()> {
@@ -710,7 +746,7 @@ mod tests {
         bad.extend_from_slice(&MAGIC_DIRECTORY_NODE);
         bad.extend_from_slice(&2u32.to_le_bytes());
         for name in [b"b", b"a"] {
-            bad.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bad.extend_from_slice(&wire_len(name.len()).to_le_bytes());
             bad.extend_from_slice(name);
             bad.push(KIND_SYMLINK);
             bad.extend_from_slice(&1u32.to_le_bytes());

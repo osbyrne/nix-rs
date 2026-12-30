@@ -71,7 +71,10 @@ impl WorkerVm<'_, '_> {
                 self.push_list(items);
             }
             (Update, Set(a), Set(b)) => {
-                self.push_frozen(self.set_attrs(a).merge(self.set_attrs(b)));
+                let (a,b) = (self.set_attrs(a), self.set_attrs(b));
+                if a.len() == 0 { self.stack.push(right); }
+                else if b.len() == 0 { self.stack.push(left); }
+                else { self.push_frozen(a.merge(b)); }
             }
             (Add, String(_), _) => {
                 self.stack.extend([left, right]);

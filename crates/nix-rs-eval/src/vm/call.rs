@@ -340,7 +340,7 @@ pub(super) struct ParallelFilterState {
 pub(super) struct ListToAttrsState {
     pub(super) list: ArenaId,
     pub(super) index: usize,
-    pub(super) attrs: AttrBuilder,
+    pub(super) attrs: Vec<(super::SymId, Value)>,
 }
 
 pub(super) struct ConcatListsState {
@@ -353,7 +353,7 @@ pub(super) struct RemoveAttrsState {
     pub(super) set: ArenaId,
     pub(super) list: ArenaId,
     pub(super) index: usize,
-    pub(super) remove: Vec<Arc<str>>,
+    pub(super) remove: Vec<super::SymId>,
 }
 
 pub(super) struct AppendContextState {
@@ -523,7 +523,7 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let set = self.pop().set()?;
-                let items = self.set_attrs(set).entries.iter().map(|(k,_)| Value::String(k.string())).collect();
+                let items = self.set_attrs(set).lexical().into_iter().map(|(k,_)| Value::symbol(*k)).collect();
                 self.push_list(items);
             }
             AttrValues => {
@@ -541,13 +541,13 @@ impl WorkerVm<'_, '_> {
                 let Kind::List(list) = self.pop().kind(&self.shared.heap) else {
                     return Err("expected a list".into());
                 };
-                let items = self.list_items(list).to_vec();
-                self.pre_force_parallel_values(&items, 64, BatchKind::ForceListToAttrs);
+                let items = self.list_items(list);
+                self.pre_force_parallel_values(items, 64, BatchKind::ForceListToAttrs);
                 let id = self.states.len();
                 self.states.push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
                     list,
                     index: 0,
-                    attrs: AttrBuilder::new(),
+                    attrs: Vec::with_capacity(items.len()),
                 }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ListToAttrsElem(id));
@@ -651,7 +651,7 @@ impl WorkerVm<'_, '_> {
                                 let entries = fs::read_dir(&path).map_err(|e| {
                                     format!("cannot read directory '{}': {e}", path.display())
                                 })?;
-                                let mut attrs = AttrBuilder::new();
+                                let mut attrs = Vec::new();
                                 for entry in entries {
                                     let entry = entry.map_err(|e| {
                                         format!("error reading '{}': {e}", path.display())
@@ -665,19 +665,11 @@ impl WorkerVm<'_, '_> {
                                     let ft = entry
                                         .file_type()
                                         .map_err(|e| format!("cannot stat '{name}': {e}"))?;
-                                    let kind = if ft.is_file() {
-                                        "regular"
-                                    } else if ft.is_dir() {
-                                        "directory"
-                                    } else if ft.is_symlink() {
-                                        "symlink"
-                                    } else {
-                                        "unknown"
-                                    };
-                                    let kind_id = self.shared.heap.intern(self.worker_id,kind).string();
-                                    attrs.insert(name.into(), Value::String(kind_id));
+                                    let kind = if ft.is_file() {0} else if ft.is_dir() {1} else if ft.is_symlink() {2} else {3};
+                                    attrs.push((self.shared.heap.intern(self.worker_id, &name), self.shared.file_types[kind]));
                                 }
-                                self.push_set(attrs);
+                                attrs.sort_unstable_by_key(|x| x.0);
+                                self.push_frozen(attrs.into_boxed_slice());
                             }
                             PathExists => {
                                 self.stack
@@ -1298,7 +1290,7 @@ impl WorkerVm<'_, '_> {
                 let f = self.pop();
                 let set = set_val.set()?;
                 let out = self.set_attrs(set).entries.iter().map(|&(k,v)| {
-                    (k, self.thunk(ThunkExpr::Apply2(f, Value::String(k.string()), v)))
+                    (k, self.thunk(ThunkExpr::Apply2(f, Value::symbol(k), v)))
                 }).collect();
                 self.push_frozen(out);
             }
@@ -2013,8 +2005,11 @@ impl WorkerVm<'_, '_> {
         let list = self.states[id].list_to_attrs().list;
         let index = self.states[id].list_to_attrs().index;
         if index >= self.list_items(list).len() {
-            let attrs = std::mem::take(&mut self.states[id].list_to_attrs().attrs);
-            self.push_set(attrs);
+            let mut attrs = std::mem::take(&mut self.states[id].list_to_attrs().attrs);
+            // Stable ordering retains the first occurrence of duplicate names.
+            attrs.sort_by_key(|x| x.0);
+            attrs.dedup_by_key(|x| x.0);
+            self.push_frozen(attrs.into_boxed_slice());
             return Ok(());
         }
         let elem = self.list_items(list)[index];
@@ -2031,10 +2026,10 @@ impl WorkerVm<'_, '_> {
         let set = self.pop().set()?;
         let attrs = self.set_attrs(set);
         let name = *attrs
-            .get("name")
+            .get_sym(self.shared.name_key)
             .ok_or("attribute 'name' missing in builtins.listToAttrs")?;
         let value = *attrs
-            .get("value")
+            .get_sym(self.shared.value_key)
             .ok_or("attribute 'value' missing in builtins.listToAttrs")?;
         self.stack.push(name);
         self.work.push(Task::ListToAttrsInsert(id, value));
@@ -2046,8 +2041,11 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let key_val = self.pop();
-        let key: Arc<str> = self.string_no_context(key_val)?.into();
-        self.states[id].list_to_attrs().attrs.entry(key).or_insert(value);
+        let key = match key_val.as_symbol() {
+            Some(key) => key,
+            None => self.shared.heap.intern(self.worker_id,self.string_no_context(key_val)?),
+        };
+        self.states[id].list_to_attrs().attrs.push((key,value));
         self.work.push(Task::ListToAttrsElem(id));
         Ok(())
     }
@@ -2090,17 +2088,15 @@ impl WorkerVm<'_, '_> {
                 return Ok(());
             }
             let val = self.pop();
-            let key: Arc<str> = self.string_no_context(val)?.into();
-            self.states[id].remove_attrs().remove.push(key);
+            if let Some(key) = self.shared.heap.find(self.string_no_context(val)?) { self.states[id].remove_attrs().remove.push(key); }
         }
         let index = self.states[id].remove_attrs().index;
         if index >= self.list_items(list).len() {
             let set = self.states[id].remove_attrs().set;
-            let mut attrs = self.set_attrs(set).to_builder();
-            for key in &self.states[id].remove_attrs().remove {
-                attrs.remove(key);
-            }
-            self.push_set(attrs);
+            let mut remove = std::mem::take(&mut self.states[id].remove_attrs().remove);
+            remove.sort_unstable();
+            let kept = self.set_attrs(set).entries.iter().copied().filter(|x| remove.binary_search(&x.0).is_err()).collect();
+            self.push_frozen(kept);
             return Ok(());
         }
         let next = self.list_items(list)[index];

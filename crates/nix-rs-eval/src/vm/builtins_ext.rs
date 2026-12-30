@@ -267,7 +267,7 @@ impl WorkerVm<'_, '_> {
                 program: program_id,
                 chunk: 0,
                 captures: ArenaId::from_shard0(0),
-                scope: Some(scope_set),
+                scope: std::num::NonZeroU64::new(scope_set.0+1),
             };
             self.enter(closure);
         } else {

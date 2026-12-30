@@ -1102,3 +1102,60 @@ fn file_import_scoped_import_and_nix_path_lookup() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boxed_boundaries_and_nan_payloads_are_distinct() {
+    let heap = SharedHeap::new(1);
+    for bits in [0_u64, 1, 1 << 63, f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(),
+                 0x7ff5_0000_0000_0001, 0xffff_ffff_ffff_ffff] {
+        let f = f64::from_bits(bits);
+        let cell = EvalCell::new(Value::Float(f));
+        let Kind::Float(decoded) = cell.read().unwrap().kind(&heap) else { panic!("tag collision") };
+        if f.is_nan() { assert!(decoded.is_nan()); }
+        else { assert_eq!(decoded.to_bits(), bits); }
+    }
+    assert_eq!(json("[ (140737488355327 + 1) (140737488355328 == 140737488355328) (0.0 == (-0.0)) ]"),
+               "[140737488355328,true,true]");
+    assert!(std::mem::size_of::<NixString>() <= 24);
+}
+
+#[test]
+fn concurrent_interning_canonicalizes_spelling_and_keeps_lexical_order() {
+    let heap = SharedHeap::new(8);
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8).map(|id| {
+            let (heap,barrier) = (&heap,&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                (0..256).map(|i| heap.intern(id,&format!("key{i}"))).collect::<Vec<_>>()
+            })
+        }).collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    });
+    let expr = r#"builtins.attrValues ({ z = 2; a = 1; q = 3; } // { z = 7; b = 4; })"#;
+    for n in [1,2,4,8] {
+        assert_eq!(eval_threads(expr, Output::Json, n).unwrap(), "[1,4,3,7]");
+    }
+}
+
+#[test]
+fn builtin_unwind_restores_locals_and_private_set_construction() {
+    let expr = r#"let f = x: builtins.tryEval (builtins.all (v:
+        (rec { ${throw "key"} = x; }).missing) [ 1 ]);
+        in { z = builtins.map (i: (f i).success) [ 1 2 ]; a = 3; }"#;
+    assert_eq!(json(expr), r#"{"a":3,"z":[false,false]}"#);
+    let expr = "let f = xs: if xs == [] then 42 else f (builtins.tail xs); in f (builtins.genList (x: x) 10000)";
+    assert_eq!(json(expr), "42");
+}
+
+#[test]
+fn string_fast_paths_keep_first_match_and_unicode_boundaries() {
+    let text = "abé".repeat(100);
+    let source = format!(r#"builtins.replaceStrings ["a" "ab" "é" "b" "d" "f" "g" "h"] ["X" "Z" "Y" "" "" "" "" ""] "{text}""#);
+    assert_eq!(eval(&source,Output::Raw).unwrap(), "XY".repeat(100));
+    assert_eq!(json(r#"builtins.replaceStrings [""] ["-"] "é""#), r#""-é-""#);
+    assert_eq!(json(r#"[ (builtins.match "(a|ab)" "ab") (builtins.split "(a|ab)" "ab") (builtins.match "(a|ab)" "c") ]"#),
+               r#"[["ab"],["",["a"],"b"],null]"#);
+}

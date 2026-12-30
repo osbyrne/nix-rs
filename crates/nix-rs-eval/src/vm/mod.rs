@@ -244,7 +244,7 @@ struct Closure {
     program: u32,
     chunk: u32,
     captures: ArenaId,
-    scope: Option<ArenaId>,
+    scope: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +456,9 @@ struct SharedState<'env> {
     nix_path: Vec<SearchPathEntry>,
     heap: SharedHeap,
     globals: ArenaId,
+    name_key: SymId,
+    value_key: SymId,
+    file_types: [Value;4],
     pool: WorkStealingPool,
 }
 
@@ -470,8 +473,6 @@ impl<'env> SharedState<'env> {
         for name in [
             "",
             "1",
-            "name",
-            "value",
             "outPath",
             "__toString",
             "null",
@@ -483,10 +484,6 @@ impl<'env> SharedState<'env> {
             "list",
             "set",
             "lambda",
-            "regular",
-            "directory",
-            "symlink",
-            "unknown",
         ] {
             heap.intern(0, name);
         }
@@ -531,6 +528,9 @@ impl<'env> SharedState<'env> {
             root_base_dir,
             impure: config.impure,
             nix_path: config.nix_path.clone(),
+            name_key: heap.intern(0,"name"),
+            value_key: heap.intern(0,"value"),
+            file_types: ["regular","directory","symlink","unknown"].map(|s| Value::symbol(heap.intern(0,s))),
             heap,
             globals,
             pool: WorkStealingPool::new(num_workers),
@@ -707,6 +707,8 @@ fn run_program_with_artifacts(
                 ));
             }
         }
+        debug_assert!(vm.locals.is_empty() && vm.states.is_empty());
+        debug_assert!(vm.set_marks.is_empty() && vm.fields.is_empty());
         if config.output == Output::Raw {
             return Ok(vm
                 .nix_string(vm.stack[0])
@@ -829,8 +831,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     fn finish_set(&mut self) {
         let start = self.set_marks.pop().unwrap();
-        let heap = &self.shared.heap;
-        self.fields[start..].sort_unstable_by(|a, b| heap.name(a.0).cmp(heap.name(b.0)));
+        self.fields[start..].sort_unstable_by_key(|x| x.0);
         let attrs = self.fields[start..].into();
         self.fields.truncate(start);
         self.pop();
@@ -1197,6 +1198,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Err(e)
         } else {
             let val = self.stack.pop().unwrap();
+            debug_assert_eq!(self.locals.len(), locals_base);
+            debug_assert_eq!(self.states.len(), state_depth);
+            debug_assert_eq!(self.set_marks.len(), sets_base);
+            debug_assert_eq!(self.fields.len(), fields_base);
             debug_assert_eq!(self.stack.len(), stack_base);
             debug_assert_eq!(self.owned_thunks.len(), owned_base);
             Ok(val)
@@ -1226,7 +1231,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .eval_value_to_whnf(item)
                     .map(|v| v.kind(&self.shared.heap))
                 {
-                    if let Some(&name_val) = self.set_attrs(set_id).get("name") {
+                    if let Some(&name_val) = self.set_attrs(set_id).get_sym(self.shared.name_key) {
                         let _ = self.eval_value_to_whnf(name_val);
                     }
                 }
@@ -1480,19 +1485,18 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
     }
 
-    fn lookup(&mut self, name_id: ArenaId, scope: Option<ArenaId>, chain: Value) -> Result<()> {
-        let key = self.string_entry(name_id).text.as_ref();
+    fn lookup(&mut self, key: SymId, scope: Option<ArenaId>, chain: Value) -> Result<()> {
         if let Some(scope_set) = scope {
-            if let Some(&value) = self.set_attrs(scope_set).get(key) {
+            if let Some(&value) = self.set_attrs(scope_set).get_sym(key) {
                 self.stack.push(value);
                 return Ok(());
             }
         }
-        if let Some(&value) = self.set_attrs(self.shared.globals).get(key) {
+        if let Some(&value) = self.set_attrs(self.shared.globals).get_sym(key) {
             self.stack.push(value);
             return Ok(());
         }
-        self.lookup_in_with(name_id, chain)
+        self.lookup_in_with(key.string(), chain)
     }
 
     fn lookup_in_with(&mut self, name_id: ArenaId, chain: Value) -> Result<()> {
@@ -1598,8 +1602,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     });
                 }
                 Text => {
-                    let sid = module.string_ids[op.arg() as usize].string();
-                    self.stack.push(Value::String(sid));
+                    self.stack.push(Value::symbol(module.string_ids[op.arg() as usize]));
                 }
                 Bool => self.stack.push(Value::Bool(op.arg() != 0)),
                 CurrentPosition => {
@@ -1668,9 +1671,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     } else {
                         Value::Null
                     };
-                    let name_id = module.string_ids[op.arg() as usize].string();
+                    let name_id = module.string_ids[op.arg() as usize];
                     let mark = self.work.len();
-                    self.lookup(name_id, frame.closure.scope, chain)?;
+                    self.lookup(name_id, frame.closure.scope.map(|id| ArenaId(id.get()-1)), chain)?;
                     if self.work.len() > mark {
                         self.work.insert(mark, Task::Run(frame));
                         return Ok(());

@@ -337,8 +337,8 @@ impl WorkerVm<'_, '_> {
                         }
                         return Ok(());
                     }
-                    let entries = attrs.entries;
-                    let values: Vec<Value> = entries.iter().map(|&(_, v)| v).collect();
+                    let entries = attrs.lexical();
+                    let values: Vec<Value> = entries.iter().map(|&&(_, v)| v).collect();
                     self.pre_force_render_children(&values, json);
 
                     self.work.push(Task::Emit("}"));
@@ -347,7 +347,7 @@ impl WorkerVm<'_, '_> {
                         .unwrap()
                         .text
                         .push_str(if json { "{" } else { "{ " });
-                    for (i, &(name, item)) in entries.iter().enumerate().rev() {
+                    for (i, &(name, item)) in entries.into_iter().enumerate().rev() {
                         if !json {
                             self.work.push(Task::Emit("; "));
                         }

@@ -54,6 +54,14 @@ impl Value {
     pub(super) fn String(id: ArenaId) -> Self {
         Self::tagged(0x7ff5, id.0)
     }
+    // A plain interned string can be reused as a key without hashing it
+    // again. The high payload bit lies outside the 40-bit arena handle.
+    pub(super) fn symbol(sym: super::SymId) -> Self {
+        Self::tagged(0x7ff5, (1 << 47) | sym.string().0)
+    }
+    pub(super) fn as_symbol(self) -> Option<super::SymId> {
+        (self.0 >> 47 == (0x7ff5 << 1 | 1)).then(|| super::SymId::new(ArenaId(self.0 & (MASK >> 1))))
+    }
     pub(super) fn Path(id: ArenaId) -> Self {
         Self::tagged(0x7ff6, id.0)
     }
@@ -106,7 +114,7 @@ impl Value {
             0x7ff2 => Kind::Bool(p != 0),
             0x7ff3 => Kind::Int((p << 16) as i64 >> 16),
             0x7ff4 => Kind::Int(*heap.integers.get(ArenaId(p))),
-            0x7ff5 => Kind::String(ArenaId(p)),
+            0x7ff5 => Kind::String(ArenaId(p & (MASK >> 1))),
             0x7ff6 => Kind::Path(ArenaId(p)),
             0x7ff7 => Kind::List(ArenaId(p)),
             0x7ff8 => Kind::Set(ArenaId(p)),

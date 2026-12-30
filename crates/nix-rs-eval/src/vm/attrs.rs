@@ -9,11 +9,11 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct SymId(u32);
 
 impl SymId {
-    fn new(id: ArenaId) -> Self {
+    pub(super) fn new(id: ArenaId) -> Self {
         assert!(id.index() < 1 << 26, "symbol index limit");
         Self((id.shard() as u32) << 26 | id.index() as u32)
     }
@@ -32,7 +32,7 @@ impl Interner {
     pub(super) fn new(workers: usize) -> Self {
         Self {
             hash: RandomState::new(),
-            buckets: (0..16384).map(|_| AtomicU64::new(0)).collect(),
+            buckets: (0..65536).map(|_| AtomicU64::new(0)).collect(),
             links: ShardedArena::new(workers),
         }
     }
@@ -88,9 +88,22 @@ impl SharedHeap {
         &self.strings.get(sym.string()).text
     }
     pub(super) fn freeze(&self, worker: usize, set: AttrBuilder) -> Attrs {
-        set.into_iter()
+        let mut entries: Vec<_> = set.into_iter()
             .map(|(name, v)| (self.intern_with(worker, &name, || name.clone()), v))
-            .collect()
+            .collect();
+        entries.sort_unstable_by_key(|x| x.0);
+        entries.into_boxed_slice()
+    }
+    pub(super) fn find(&self, name: &str) -> Option<SymId> {
+        let table = &self.symbols;
+        let bucket = &table.buckets[table.hash.hash_one(name) as usize & (table.buckets.len() - 1)];
+        let mut cur = bucket.load(Memory::Acquire);
+        while cur != 0 {
+            let &(sym,next) = table.links.get(ArenaId(cur-1));
+            if &**self.name(sym) == name { return Some(sym); }
+            cur = next;
+        }
+        None
     }
     pub(super) fn attrs(&self, id: ArenaId) -> AttrView<'_> {
         AttrView {
@@ -100,8 +113,8 @@ impl SharedHeap {
     }
 }
 
-/// Storage order is lexical, independent of symbol allocation races.
-/// This is also the traversal order for rendering and deterministic errors.
+/// Store in symbol order for fast lookup and merge. All observable traversals
+/// use lexical order, independent of symbol allocation races.
 #[derive(Clone, Copy)]
 pub(super) struct AttrView<'a> {
     heap: &'a SharedHeap,
@@ -113,34 +126,37 @@ impl<'a> AttrView<'a> {
         self.entries.len()
     }
     pub(super) fn get(self, name: &str) -> Option<&'a Value> {
-        let i = self
-            .entries
-            .binary_search_by(|&(s, _)| self.heap.name(s).as_ref().cmp(name))
-            .ok()?;
-        Some(&self.entries[i].1)
+        if self.len() <= 4 {
+            return self.entries.iter().find(|x| &**self.heap.name(x.0) == name).map(|x| &x.1);
+        }
+        self.get_sym(self.heap.find(name)?)
     }
     pub(super) fn get_sym(self, key: SymId) -> Option<&'a Value> {
         if self.len() <= 12 {
             self.entries.iter().find(|x| x.0 == key).map(|x| &x.1)
         } else {
-            self.get(self.heap.name(key))
+            let i = self.entries.binary_search_by_key(&key, |x| x.0).ok()?;
+            Some(&self.entries[i].1)
         }
     }
     pub(super) fn contains_key(self, name: &str) -> bool {
         self.get(name).is_some()
     }
+    pub(super) fn lexical(self) -> Vec<&'a (SymId, Value)> {
+        let mut out: Vec<_> = self.entries.iter().collect();
+        out.sort_unstable_by(|a,b| self.heap.name(a.0).cmp(self.heap.name(b.0)));
+        out
+    }
     pub(super) fn iter(
         self,
     ) -> impl DoubleEndedIterator<Item = (&'a Arc<str>, &'a Value)> + ExactSizeIterator {
-        self.entries
-            .iter()
-            .map(move |(k, v)| (self.heap.name(*k), v))
+        self.lexical().into_iter().map(move |(k, v)| (self.heap.name(*k), v))
     }
     pub(super) fn keys(self) -> impl DoubleEndedIterator<Item = &'a Arc<str>> {
         self.iter().map(|(k, _)| k)
     }
     pub(super) fn values(self) -> impl DoubleEndedIterator<Item = &'a Value> + ExactSizeIterator {
-        self.entries.iter().map(|(_, v)| v)
+        self.lexical().into_iter().map(|(_, v)| v)
     }
     pub(super) fn to_builder(self) -> AttrBuilder {
         self.iter().map(|(k, &v)| (k.clone(), v)).collect()
@@ -149,7 +165,7 @@ impl<'a> AttrView<'a> {
         let (mut a, mut b) = (self.entries, other.entries);
         let mut out = Vec::with_capacity(a.len() + b.len());
         while let (Some(x), Some(y)) = (a.first(), b.first()) {
-            match self.heap.name(x.0).cmp(self.heap.name(y.0)) {
+            match x.0.cmp(&y.0) {
                 Ordering::Less => {
                     out.push(*x);
                     a = &a[1..];

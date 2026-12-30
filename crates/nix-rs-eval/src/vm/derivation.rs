@@ -477,8 +477,8 @@ impl WorkerVm<'_, '_> {
         Ok(())
     }
 
-    fn load_drv(&self, path: &StorePath) -> std::result::Result<Derivation, String> {
-        if let Some(drv) = self.shared.heap.derivations.read().unwrap().get(path) {
+    fn load_drv(heap: &super::SharedHeap, path: &StorePath) -> std::result::Result<Derivation, String> {
+        if let Some(drv) = heap.derivations.read().unwrap().get(path) {
             return Ok(drv.clone());
         }
         let bytes = std::fs::read(path.as_str())
@@ -519,7 +519,7 @@ impl WorkerVm<'_, '_> {
                         if !visited.insert(p.clone()) {
                             continue;
                         }
-                        let sub = self.load_drv(&p)?;
+                        let sub = Self::load_drv(&self.shared.heap, &p)?;
                         drv.input_srcs.insert(p.clone());
                         drv.input_srcs.extend(sub.input_srcs.iter().cloned());
                         drv.input_drvs
@@ -577,7 +577,7 @@ impl WorkerVm<'_, '_> {
                 drv.outputs.insert(o.clone(), DrvOutput::Deferred);
                 drv.env.insert(o.as_bytes().to_vec(), Vec::new());
             }
-            let modulo = drv.hash_modulo(true, |p| self.load_drv(p))?;
+            let modulo = drv.hash_modulo_with_cache(true, &mut self.drv_hashes, |p| Self::load_drv(&self.shared.heap, p))?;
             let HashModulo::Regular(hash) = modulo else {
                 return Err("cannot compute output paths for deferred derivation".into());
             };

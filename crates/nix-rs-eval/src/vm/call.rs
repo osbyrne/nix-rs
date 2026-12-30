@@ -7,7 +7,7 @@ use super::{
         XmlEvent, ZipAttrsState,
     },
     context::{ContextElement, NixString, StringContext},
-    heap::{ArenaId, SharedHeap, ThunkExpr},
+    heap::{ArenaId, AtomicThunk, SharedHeap, ThunkExpr},
     pool::BatchKind,
     search_path::SearchPathEntry,
     version::{compare_versions, parse_drv_name, split_version},
@@ -1289,9 +1289,13 @@ impl WorkerVm<'_, '_> {
                 let set_val = self.pop();
                 let f = self.pop();
                 let set = set_val.set()?;
-                let out = self.set_attrs(set).entries.iter().map(|&(k,v)| {
-                    (k, self.thunk(ThunkExpr::Apply2(f, Value::symbol(k), v)))
-                }).collect();
+                let entries = self.set_attrs(set).entries;
+                let mut src = entries.iter();
+                let base = self.shared.heap.thunks.push_n(self.worker_id, entries.len(), || {
+                    let &(k,v) = src.next().unwrap();
+                    AtomicThunk::new(ThunkExpr::Apply2(f,Value::symbol(k),v))
+                });
+                let out = entries.iter().enumerate().map(|(i,&(k,_))| (k,Value::Thunk(base.offset(i)))).collect();
                 self.push_frozen(out);
             }
             IntersectAttrs => {
@@ -1543,10 +1547,11 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a function".into());
                 }
                 let src = self.list_items(id);
-                let mut items = Vec::with_capacity(src.len());
-                for &value in src {
-                    items.push(self.thunk(ThunkExpr::Apply(f, value)));
-                }
+                let mut values = src.iter();
+                let base = self.shared.heap.thunks.push_n(self.worker_id, src.len(), || {
+                    AtomicThunk::new(ThunkExpr::Apply(f, *values.next().unwrap()))
+                });
+                let items = (0..src.len()).map(|i| Value::Thunk(base.offset(i))).collect();
                 self.push_list(items);
             }
             GenList => {

@@ -362,6 +362,7 @@ enum Task {
     JoinSep(usize, ArenaId),
     JoinPath(usize, u32),
     Compare,
+    CompareSetType(ArenaId, ArenaId, bool),
     CompareOrder,
     Print(Value),
     Render,
@@ -542,6 +543,7 @@ struct WorkerVm<'scope, 'env> {
     worker_id: usize,
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
+    drv_hashes: nix_rs_core::derivation::HashModuloCache,
     regex_cache: [HashMap<String, CompiledRegex>; 2],
     locals: Vec<Value>,
     fields: Vec<(SymId, Value)>,
@@ -768,6 +770,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             worker_id,
             shared,
             scope,
+            drv_hashes: Default::default(),
             regex_cache: Default::default(),
             locals: Vec::new(),
             fields: Vec::new(),
@@ -1391,6 +1394,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::ToXmlStep(id) => return self.to_xml_step(id),
             Task::ToXmlValue(id) => return self.to_xml_value(id),
             _ if !self.ready(self.stack.len() - 1, task)? => {}
+            Task::CompareSetType(a,b,right) => return self.compare_set_type(a,b,right),
             Task::Memoize(id, slot) => {
                 // Force through chains of aliases before clearing a blackhole.
                 let result = self.pop();

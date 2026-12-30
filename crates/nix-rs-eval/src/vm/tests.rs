@@ -1159,3 +1159,14 @@ fn string_fast_paths_keep_first_match_and_unicode_boundaries() {
     assert_eq!(json(r#"[ (builtins.match "(a|ab)" "ab") (builtins.split "(a|ab)" "ab") (builtins.match "(a|ab)" "c") ]"#),
                r#"[["ab"],["",["a"],"b"],null]"#);
 }
+
+#[test]
+fn derivation_equality_forces_only_type_and_output_path() {
+    let source = r#"let d = { type = "deri" + "vation"; outPath = "x"; unused = throw "unused"; }; in [
+        (d == { type = "derivation"; outPath = "x"; })
+        (d == { type = "derivation"; outPath = "y"; })
+        ({type = "derivation"; a = 1;} == {type = "derivation"; b = 1;})
+        ({a = 1;} == {type = throw "lazy";})
+    ]"#;
+    assert_eq!(json(source), "[true,false,false,false]");
+}

@@ -189,26 +189,56 @@ impl WorkerVm<'_, '_> {
                 }
                 true
             }
-            (Set(i), Set(j))
-                if self.shared.heap.sets.get(i).iter().map(|x| x.0).eq(self
-                    .shared
-                    .heap
-                    .sets
-                    .get(j)
-                    .iter()
-                    .map(|x| x.0)) =>
-            {
-                test.enter(true, i, j)?;
-                let si = self.shared.heap.attrs(i);
-                let sj = self.shared.heap.attrs(j);
-                for (&x, &y) in si.values().zip(sj.values()).rev() {
-                    test.pending.push(Pair::Visit(x, y));
+            (Set(i), Set(j)) => {
+                if let Some(&ty) = self.shared.heap.attrs(i).get("type") {
+                    self.stack.push(ty);
+                    self.work.push(Task::CompareSetType(i,j,false));
+                    return Ok(());
                 }
-                true
+                return self.compare_sets(i, j, false);
             }
             (Closure(_) | Builtin(_) | Partial(..), _) => false,
             _ => ka == kb,
         };
+        self.finish_comparison(equal)
+    }
+
+    // Derivations compare by output path. Force the type fields in order,
+    // leaving unrelated metadata (including recursive passthru fields) lazy.
+    pub(super) fn compare_set_type(&mut self, a: ArenaId, b: ArenaId, right: bool) -> Result<()> {
+        let ty = self.pop();
+        let drv = matches!(ty.kind(&self.shared.heap), String(id) if &*self.string_entry(id).text == "derivation");
+        if drv && !right {
+            if let Some(&ty) = self.set_attrs(b).get("type") {
+                self.stack.push(ty);
+                self.work.push(Task::CompareSetType(a,b,true));
+                return Ok(());
+            }
+        }
+        self.compare_sets(a,b,drv && right)
+    }
+
+    fn compare_sets(&mut self, i: ArenaId, j: ArenaId, derivations: bool) -> Result<()> {
+        let si = self.set_attrs(i);
+        let sj = self.set_attrs(j);
+        let test = self.comparisons.last_mut().unwrap();
+        if let (true, Some(&x), Some(&y)) = (derivations, si.get("outPath"), sj.get("outPath")) {
+            test.enter(true,i,j)?;
+            test.pending.push(Pair::Visit(x,y));
+        } else {
+            if !si.entries.iter().map(|x| x.0).eq(sj.entries.iter().map(|x| x.0)) {
+                return self.finish_comparison(false);
+            }
+            test.enter(true, i, j)?;
+            for (&x, &y) in si.values().zip(sj.values()).rev() {
+                test.pending.push(Pair::Visit(x, y));
+            }
+        }
+        self.finish_comparison(true)
+    }
+
+    fn finish_comparison(&mut self, equal: bool) -> Result<()> {
+        let test = self.comparisons.last_mut().unwrap();
         if equal {
             while let Some(step) = test.pending.pop() {
                 match step {

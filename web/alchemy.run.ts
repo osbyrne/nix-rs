@@ -12,6 +12,7 @@ export default Alchemy.Stack(
     const stage = yield* Alchemy.Stage;
     const site = yield* Cloudflare.Website.StaticSite("Website", {
       name: stage === "prod" ? "nix-rs" : `nix-rs-${stage}`,
+      main: "./src/worker.ts",
       workersDev: stage !== "prod",
       routes:
         stage === "prod"
@@ -30,8 +31,9 @@ export default Alchemy.Stack(
         command: "bun run dev",
       },
       assets: {
-        htmlHandling: "auto-trailing-slash",
+        htmlHandling: "none",
         notFoundHandling: "none",
+        runWorkerFirst: true,
       },
     });
 

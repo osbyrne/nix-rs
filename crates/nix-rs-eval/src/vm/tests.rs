@@ -11,7 +11,8 @@ fn json(source: &str) -> String {
 
 #[test]
 fn compact_values_and_shared_thunks() {
-    assert!(std::mem::size_of::<Value>() <= 16);
+    assert_eq!(std::mem::size_of::<Value>(), 8);
+    assert_eq!(std::mem::size_of::<EvalCell>(), 8);
     // Recomputing x would allocate a different set and print it twice.
     let shared = "let x = { a = 1; }; in [ x x ]";
     assert_eq!(
@@ -464,13 +465,17 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
         assert_eq!(builtin as u8 as usize, idx);
         assert_eq!(Builtin::from_u8(idx as u8), builtin);
     }
+    let heap = SharedHeap::new(1, &[]);
+    for i in [i64::MIN, -(1<<47)-1, -(1<<47), (1<<47)-1, 1<<47, i64::MAX] {
+        assert_eq!(Value::integer(i, &heap, 0).kind(&heap), Kind::Int(i));
+    }
     let samples = [
         Value::Null,
         Value::Bool(false),
         Value::Bool(true),
-        Value::Int(i64::MIN),
-        Value::Int(0),
-        Value::Int(i64::MAX),
+        Value::integer(i64::MIN, &heap, 0),
+        Value::integer(0, &heap, 0),
+        Value::integer(i64::MAX, &heap, 0),
         Value::Float(-0.0),
         Value::Float(std::f64::consts::PI),
         Value::String(ArenaId::new(3, 42)),
@@ -485,8 +490,11 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
         Value::Partial(Builtin::Parallel, ArenaId::new(2, 333)),
     ];
     for v in samples {
-        let (tag, payload) = v.encode();
-        let decoded = Value::decode(tag, payload);
+        let cell = EvalCell::new(Value::EMPTY);
+        assert_eq!(cell.read(), None);
+        cell.write(v);
+        let decoded = cell.read().unwrap();
+        assert_eq!(decoded.kind(&heap), v.kind(&heap));
         assert_eq!(decoded, v);
     }
 }
@@ -495,16 +503,17 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
 fn atomic_thunk_state_machine_transitions() {
     use std::sync::{Arc, Barrier};
 
+    let heap = SharedHeap::new(1, &[]);
     // Uncontended: Unevaluated -> Pending -> Evaluated (no waiter notification needed)
     let t1 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
     assert!(t1.is_unevaluated());
     assert!(matches!(t1.try_claim(0), ClaimResult::Claimed(_)));
     assert!(!t1.is_unevaluated());
     assert_eq!(t1.owner(), 0);
-    assert!(!t1.finish_ok(Value::Int(42)));
+    assert!(!t1.finish_ok(Value::integer(42, &heap, 0)));
     assert!(matches!(
         t1.try_read_finished(),
-        Some(Ok(Value::Int(42)))
+        Some(Ok(v)) if v == Value::integer(42, &heap, 0)
     ));
 
     // Contended: Unevaluated -> Pending -> Awaited -> Evaluated (must notify waiters)
@@ -515,7 +524,7 @@ fn atomic_thunk_state_machine_transitions() {
     assert!(t2.finish_ok(Value::Bool(true)));
     assert!(matches!(
         t2.try_read_finished(),
-        Some(Ok(Value::Bool(true)))
+        Some(Ok(v)) if v == Value::Bool(true)
     ));
 
     // Contended failure: Unevaluated -> Pending -> Awaited -> Failed
@@ -552,22 +561,22 @@ fn atomic_thunk_state_machine_transitions() {
                     ClaimResult::Claimed(_) => {
                         winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(2));
-                        if thunk.finish_ok(Value::Int(999)) {
+                        if thunk.finish_ok(Value::integer(999, &heap, 0)) {
                             heap.notify_thunk(tid);
                         }
                     }
-                    ClaimResult::Evaluated(v) => assert_eq!(v, Value::Int(999)),
+                    ClaimResult::Evaluated(v) => assert_eq!(v, Value::integer(999, &heap, 0)),
                     ClaimResult::InProgress(_) => {
                         let stripe = heap.wait_stripe(tid);
                         let mut g = stripe.mutex.lock().unwrap();
                         loop {
                             if let Some(Ok(v)) = thunk.try_read_finished() {
-                                assert_eq!(v, Value::Int(999));
+                                assert_eq!(v, Value::integer(999, &heap, 0));
                                 break;
                             }
                             let _ = thunk.mark_awaited();
                             if let Some(Ok(v)) = thunk.try_read_finished() {
-                                assert_eq!(v, Value::Int(999));
+                                assert_eq!(v, Value::integer(999, &heap, 0));
                                 break;
                             }
                             g = stripe.cv.wait(g).unwrap();

@@ -1,3 +1,4 @@
+use super::Kind;
 use super::{
     builtins_ext::{
         AllAnyState, CatAttrsState, ClosurePhase, ConcatMapState, ConvertHashPhase,
@@ -289,8 +290,8 @@ pub(super) fn build_globals(
     globals.insert("__storeDir".into(), Value::String(store_dir));
     builtins.insert("nixVersion".into(), Value::String(nix_version));
     globals.insert("__nixVersion".into(), Value::String(nix_version));
-    builtins.insert("langVersion".into(), Value::Int(6));
-    globals.insert("__langVersion".into(), Value::Int(6));
+    builtins.insert("langVersion".into(), Value::integer(6, heap, 0));
+    globals.insert("__langVersion".into(), Value::integer(6, heap, 0));
     builtins.insert("nixPath".into(), nix_path_list);
     globals.insert("__nixPath".into(), nix_path_list);
     if let Some(sys) = current_system {
@@ -380,8 +381,8 @@ impl WorkerVm<'_, '_> {
         if !self.ready(n - 2, Task::Call)? {
             return Ok(());
         }
-        match self.stack[n - 2] {
-            Value::Closure(id) => {
+        match self.stack[n - 2].kind(&self.shared.heap) {
+            Kind::Closure(id) => {
                 let (closure, _) = *self.shared.heap.closures.get(id);
                 let is_pattern = matches!(
                     self.module(closure.program).program().chunks[closure.chunk as usize].kind,
@@ -393,8 +394,8 @@ impl WorkerVm<'_, '_> {
                 let arg = self.pop();
                 self.pop();
                 let base = self.enter(closure);
-                self.shared.heap.cells.get(base).write(arg);
-                let module = self.module(closure.program).clone();
+                self.locals[base] = arg;
+                let module = self.module(closure.program);
                 let chunk = &module.program().chunks[closure.chunk as usize];
                 if let ChunkKind::Pattern { ellipsis, .. } = chunk.kind {
                     let formals = chunk.formals(module.program());
@@ -403,11 +404,7 @@ impl WorkerVm<'_, '_> {
                     for (i, formal) in formals.iter().enumerate() {
                         let name = module.program().string(formal.name());
                         if let Some(value) = attrs.get(name) {
-                            self.shared
-                                .heap
-                                .cells
-                                .get(base.offset(1 + i))
-                                .write(*value);
+                            self.locals[base + 1 + i] = *value;
                             matched += 1;
                         } else if !formal.optional() {
                             return Err(format!("missing required argument '{name}'").into());
@@ -418,7 +415,7 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Set(id) => {
+            Kind::Set(id) => {
                 let functor = *self
                     .set_attrs(id)
                     .get("__functor")
@@ -429,7 +426,7 @@ impl WorkerVm<'_, '_> {
                 self.stack.extend([functor, set]);
                 self.work.push(Task::Call);
             }
-            Value::Builtin(b) => {
+            Kind::Builtin(b) => {
                 let arg = self.pop();
                 self.pop();
                 if b.arity() > 1 {
@@ -440,7 +437,7 @@ impl WorkerVm<'_, '_> {
                     self.work.push(Task::Builtin(b));
                 }
             }
-            Value::Partial(b, pid) => {
+            Kind::Partial(b, pid) => {
                 let arg = self.pop();
                 self.pop();
                 let prev = self.shared.heap.partials.get(pid);
@@ -461,9 +458,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn is_callable(&self, value: Value) -> bool {
-        match value {
-            Value::Closure(_) | Value::Builtin(_) | Value::Partial(..) => true,
-            Value::Set(id) => self.set_attrs(id).contains_key("__functor"),
+        match value.kind(&self.shared.heap) {
+            Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => true,
+            Kind::Set(id) => self.set_attrs(id).contains_key("__functor"),
             _ => false,
         }
     }
@@ -506,12 +503,12 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let Value::List(id) = self.pop() else {
+                let Kind::List(id) = self.pop().kind(&self.shared.heap) else {
                     return Err("expected a list".into());
                 };
                 let list = self.list_items(id);
                 match b {
-                    Length => self.stack.push(Value::Int(list.len() as i64)),
+                    Length => self.stack.push(self.int(list.len() as i64)),
                     Head => self.stack.push(*list.first().ok_or("head of empty list")?),
                     Tail => {
                         let tail = list.get(1..).ok_or("tail of empty list")?.to_vec();
@@ -545,7 +542,7 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let Value::List(list) = self.pop() else {
+                let Kind::List(list) = self.pop().kind(&self.shared.heap) else {
                     return Err("expected a list".into());
                 };
                 let items = self.list_items(list).to_vec();
@@ -563,7 +560,7 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let Value::List(list) = self.pop() else {
+                let Kind::List(list) = self.pop().kind(&self.shared.heap) else {
                     return Err("expected a list".into());
                 };
                 let items = self.list_items(list).to_vec();
@@ -629,8 +626,8 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                match self.stack[n - 1] {
-                    Value::Path(_) | Value::String(_) => {
+                match self.stack[n - 1].kind(&self.shared.heap) {
+                    Kind::Path(_) | Kind::String(_) => {
                         let arg = self.pop();
                         let path = self.value_to_fs_path(arg)?;
                         match b {
@@ -648,8 +645,8 @@ impl WorkerVm<'_, '_> {
                                 let text = String::from_utf8(bytes).map_err(|e| {
                                     format!("file '{}' is not valid UTF-8: {e}", path.display())
                                 })?;
-                                let ctx = match arg {
-                                    Value::String(id) => self.string_entry(id).context.clone(),
+                                let ctx = match arg.kind(&self.shared.heap) {
+                                    Kind::String(id) => self.string_entry(id).context.clone(),
                                     _ => StringContext::default(),
                                 };
                                 self.push_nix_string(NixString::with_context(text, ctx));
@@ -709,7 +706,7 @@ impl WorkerVm<'_, '_> {
                             _ => unreachable!(),
                         }
                     }
-                    Value::Set(_) => {
+                    Kind::Set(_) => {
                         self.work.push(Task::Builtin(b));
                         self.work.push(Task::CoercePath);
                     }
@@ -721,8 +718,8 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let val = self.pop();
-                match val {
-                    Value::Path(id) => {
+                match val.kind(&self.shared.heap) {
+                    Kind::Path(id) => {
                         let p = self.path_entry(id);
                         if b == BaseNameOf {
                             let name = p
@@ -735,7 +732,7 @@ impl WorkerVm<'_, '_> {
                             self.push_path(parent);
                         }
                     }
-                    Value::String(id) => {
+                    Kind::String(id) => {
                         let text = self.string_entry(id).text.clone();
                         let ctx = self.string_entry(id).context.clone();
                         let out = if b == BaseNameOf {
@@ -750,7 +747,7 @@ impl WorkerVm<'_, '_> {
                         };
                         self.push_nix_string(NixString::with_context(out, ctx));
                     }
-                    Value::Set(_) => {
+                    Kind::Set(_) => {
                         self.stack.push(val);
                         self.work.push(Task::Builtin(b));
                         self.work.push(Task::CoercePath);
@@ -825,8 +822,8 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let val = self.pop();
-                let has = match val {
-                    Value::String(id) => !self.string_entry(id).context.is_empty(),
+                let has = match val.kind(&self.shared.heap) {
+                    Kind::String(id) => !self.string_entry(id).context.is_empty(),
                     _ => false,
                 };
                 self.stack.push(Value::Bool(has));
@@ -835,17 +832,17 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let name = match self.pop() {
-                    Value::Null => "null",
-                    Value::Bool(_) => "bool",
-                    Value::Int(_) => "int",
-                    Value::Float(_) => "float",
-                    Value::String(_) => "string",
-                    Value::Path(_) => "path",
-                    Value::List(_) => "list",
-                    Value::Set(_) => "set",
-                    Value::Closure(_) | Value::Builtin(_) | Value::Partial(..) => "lambda",
-                    Value::Thunk(_) | Value::With(_) => unreachable!(),
+                let name = match self.pop().kind(&self.shared.heap) {
+                    Kind::Null => "null",
+                    Kind::Bool(_) => "bool",
+                    Kind::Int(_) => "int",
+                    Kind::Float(_) => "float",
+                    Kind::String(_) => "string",
+                    Kind::Path(_) => "path",
+                    Kind::List(_) => "list",
+                    Kind::Set(_) => "set",
+                    Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => "lambda",
+                    Kind::Thunk(_) | Kind::With(_) => unreachable!(),
                 };
                 self.push_string(name.into());
             }
@@ -856,17 +853,15 @@ impl WorkerVm<'_, '_> {
                 }
                 let v = self.pop();
                 let ok = match b {
-                    IsNull => matches!(v, Value::Null),
-                    IsBool => matches!(v, Value::Bool(_)),
-                    IsInt => matches!(v, Value::Int(_)),
-                    IsFloat => matches!(v, Value::Float(_)),
-                    IsString => matches!(v, Value::String(_)),
-                    IsPath => matches!(v, Value::Path(_)),
-                    IsList => matches!(v, Value::List(_)),
-                    IsAttrs => matches!(v, Value::Set(_)),
-                    IsFunction => matches!(
-                        v,
-                        Value::Closure(_) | Value::Builtin(_) | Value::Partial(..)
+                    IsNull => matches!(v.kind(&self.shared.heap), Kind::Null),
+                    IsBool => matches!(v.kind(&self.shared.heap), Kind::Bool(_)),
+                    IsInt => matches!(v.kind(&self.shared.heap), Kind::Int(_)),
+                    IsFloat => matches!(v.kind(&self.shared.heap), Kind::Float(_)),
+                    IsString => matches!(v.kind(&self.shared.heap), Kind::String(_)),
+                    IsPath => matches!(v.kind(&self.shared.heap), Kind::Path(_)),
+                    IsList => matches!(v.kind(&self.shared.heap), Kind::List(_)),
+                    IsAttrs => matches!(v.kind(&self.shared.heap), Kind::Set(_)),
+                    IsFunction => matches!(v.kind(&self.shared.heap), Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..)
                     ),
                     _ => unreachable!(),
                 };
@@ -880,18 +875,18 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                match self.stack[n - 1] {
-                    Value::String(id) => {
+                match self.stack[n - 1].kind(&self.shared.heap) {
+                    Kind::String(id) => {
                         self.pop();
                         let len = self.string_entry(id).text.len() as i64;
-                        self.stack.push(Value::Int(len));
+                        self.stack.push(self.int(len));
                     }
-                    Value::Path(id) => {
+                    Kind::Path(id) => {
                         self.pop();
                         let len = self.path_entry(id).to_string_lossy().len() as i64;
-                        self.stack.push(Value::Int(len));
+                        self.stack.push(self.int(len));
                     }
-                    Value::Set(_) => {
+                    Kind::Set(_) => {
                         self.work.push(Task::Builtin(b));
                         self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                     }
@@ -946,10 +941,10 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let val = self.pop();
-                match val {
-                    Value::Closure(cid) => {
+                match val.kind(&self.shared.heap) {
+                    Kind::Closure(cid) => {
                         let (closure, _) = *self.shared.heap.closures.get(cid);
-                        let module = self.module(closure.program).clone();
+                        let module = self.module(closure.program);
                         let mut attrs = Attrs::new();
                         let chunk = &module.program().chunks[closure.chunk as usize];
                         if matches!(chunk.kind, ChunkKind::Pattern { .. }) {
@@ -960,7 +955,7 @@ impl WorkerVm<'_, '_> {
                         }
                         self.push_set(attrs);
                     }
-                    Value::Builtin(_) | Value::Partial(..) => {
+                    Kind::Builtin(_) | Kind::Partial(..) => {
                         self.push_set(Attrs::new());
                     }
                     _ => return Err("'functionArgs' requires a function".into()),
@@ -998,9 +993,9 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let res = match self.pop() {
-                    Value::Int(i) => i,
-                    Value::Float(f) => {
+                let res = match self.pop().kind(&self.shared.heap) {
+                    Kind::Int(i) => i,
+                    Kind::Float(f) => {
                         if !f.is_finite() {
                             return Err("cannot convert non-finite float to integer".into());
                         }
@@ -1012,7 +1007,7 @@ impl WorkerVm<'_, '_> {
                     }
                     _ => return Err("expected a number".into()),
                 };
-                self.stack.push(Value::Int(res));
+                self.stack.push(self.int(res));
             }
             GetEnv => {
                 if !self.ready(n - 1, Task::Builtin(b))? {
@@ -1051,7 +1046,7 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                if matches!(self.stack[n - 1], Value::Set(_)) {
+                if matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::Set(_)) {
                     self.work.push(Task::Builtin(b));
                     self.work.push(Task::CoercePath);
                     return Ok(());
@@ -1081,7 +1076,7 @@ impl WorkerVm<'_, '_> {
                 let lookup_val = self.pop();
                 let list_val = self.pop();
                 let lookup = self.string_no_context(lookup_val)?.to_owned();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list as first argument to builtins.findFile".into());
                 };
                 if self.list_items(list).is_empty() {
@@ -1143,7 +1138,7 @@ impl WorkerVm<'_, '_> {
                 let v1_val = self.pop();
                 let v1 = self.string_no_context(v1_val)?.to_owned();
                 let v2 = self.string_no_context(v2_val)?.to_owned();
-                self.stack.push(Value::Int(compare_versions(&v1, &v2)));
+                self.stack.push(self.int(compare_versions(&v1, &v2)));
             }
             Trace | Warn => {
                 if !self.ready(n - 2, Task::Builtin(b))? {
@@ -1153,8 +1148,8 @@ impl WorkerVm<'_, '_> {
                 let msg = self.pop();
                 self.stack.push(ret);
                 let is_warn = b == Warn;
-                match msg {
-                    Value::String(sid) => {
+                match msg.kind(&self.shared.heap) {
+                    Kind::String(sid) => {
                         let text = &self.string_entry(sid).text;
                         if is_warn {
                             eprintln!("evaluation warning: {text}");
@@ -1162,10 +1157,10 @@ impl WorkerVm<'_, '_> {
                             eprintln!("trace: {text}");
                         }
                     }
-                    other => {
+                    _ => {
                         self.renders.push(RenderState::new(super::Output::Nix));
                         self.work.push(Task::FinishTrace(is_warn));
-                        self.stack.push(other);
+                        self.stack.push(msg);
                         self.work.push(Task::Render);
                     }
                 }
@@ -1181,7 +1176,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let target = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.elem".into());
                 };
                 if self.list_items(list).is_empty() {
@@ -1204,7 +1199,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let f = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.concatMap".into());
                 };
                 if self.list_items(list).is_empty() {
@@ -1228,7 +1223,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let pred = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.all/any".into());
                 };
                 let is_all = b == All;
@@ -1253,7 +1248,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let pred = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.partition".into());
                 };
                 let id = self.states.len();
@@ -1274,7 +1269,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let cmp = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.sort".into());
                 };
                 let items = self.list_items(list).to_vec();
@@ -1350,7 +1345,7 @@ impl WorkerVm<'_, '_> {
                 let list_val = self.pop();
                 let key_val = self.pop();
                 let key: Arc<str> = self.string_no_context(key_val)?.into();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.catAttrs".into());
                 };
                 let id = self.states.len();
@@ -1370,7 +1365,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let f = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.groupBy".into());
                 };
                 let id = self.states.len();
@@ -1390,7 +1385,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let f = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.zipAttrsWith".into());
                 };
                 let id = self.states.len();
@@ -1410,8 +1405,8 @@ impl WorkerVm<'_, '_> {
                 }
                 let right = self.pop();
                 let left = self.pop();
-                match (left, right) {
-                    (Value::Int(a), Value::Int(c)) => {
+                match (left.kind(&self.shared.heap), right.kind(&self.shared.heap)) {
+                    (Kind::Int(a), Kind::Int(c)) => {
                         if b == Div && c == 0 {
                             return Err("division by zero".into());
                         }
@@ -1422,17 +1417,17 @@ impl WorkerVm<'_, '_> {
                             Div => a.checked_div(c),
                             _ => unreachable!(),
                         };
-                        self.stack.push(Value::Int(res.ok_or("integer overflow")?));
+                        self.stack.push(self.int(res.ok_or("integer overflow")?));
                     }
-                    (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-                        let a = match left {
-                            Value::Int(i) => i as f64,
-                            Value::Float(f) => f,
+                    (Kind::Int(_) | Kind::Float(_), Kind::Int(_) | Kind::Float(_)) => {
+                        let a = match left.kind(&self.shared.heap) {
+                            Kind::Int(i) => i as f64,
+                            Kind::Float(f) => f,
                             _ => unreachable!(),
                         };
-                        let c = match right {
-                            Value::Int(i) => i as f64,
-                            Value::Float(f) => f,
+                        let c = match right.kind(&self.shared.heap) {
+                            Kind::Int(i) => i as f64,
+                            Kind::Float(f) => f,
                             _ => unreachable!(),
                         };
                         if b == Div && c == 0.0 {
@@ -1462,15 +1457,15 @@ impl WorkerVm<'_, '_> {
                 }
                 let right = self.pop();
                 let left = self.pop();
-                match (left, right) {
-                    (Value::Int(a), Value::Int(c)) => {
+                match (left.kind(&self.shared.heap), right.kind(&self.shared.heap)) {
+                    (Kind::Int(a), Kind::Int(c)) => {
                         let res = match b {
                             BitAnd => a & c,
                             BitOr => a | c,
                             BitXor => a ^ c,
                             _ => unreachable!(),
                         };
-                        self.stack.push(Value::Int(res));
+                        self.stack.push(self.int(res));
                     }
                     _ => return Err("expected an integer for bitwise operation".into()),
                 }
@@ -1508,18 +1503,18 @@ impl WorkerVm<'_, '_> {
                 }
                 let result = self.pop();
                 let list_val = self.pop();
-                let Value::List(list_id) = list_val else {
+                let Kind::List(list_id) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.parallel".into());
                 };
                 let mut work_items = Vec::new();
                 for &item in self.list_items(list_id) {
-                    if let Value::Thunk(tid) = item {
+                    if let Kind::Thunk(tid) = item.kind(&self.shared.heap) {
                         if self.shared.heap.thunks.get(tid).is_unevaluated() {
                             work_items.push(item);
                         }
                     }
                 }
-                if let Value::Thunk(tid) = result {
+                if let Kind::Thunk(tid) = result.kind(&self.shared.heap) {
                     if self.shared.heap.thunks.get(tid).is_unevaluated()
                         && !work_items.contains(&result)
                     {
@@ -1539,8 +1534,8 @@ impl WorkerVm<'_, '_> {
                 }
                 let idx = self.pop();
                 let list = self.pop();
-                match (list, idx) {
-                    (Value::List(id), Value::Int(i)) if i >= 0 => {
+                match (list.kind(&self.shared.heap), idx.kind(&self.shared.heap)) {
+                    (Kind::List(id), Kind::Int(i)) if i >= 0 => {
                         let item = *self
                             .list_items(id)
                             .get(i as usize)
@@ -1555,13 +1550,13 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let empty =
-                    matches!(self.stack[n - 1], Value::List(i) if self.list_items(i).is_empty());
+                    matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::List(i) if self.list_items(i).is_empty());
                 if !empty && !self.ready(n - 2, Task::Builtin(b))? {
                     return Ok(());
                 }
                 let arg = self.pop();
                 let f = self.pop();
-                let Value::List(id) = arg else {
+                let Kind::List(id) = arg.kind(&self.shared.heap) else {
                     return Err("invalid arguments to builtins.map".into());
                 };
                 if !empty && !self.is_callable(f) {
@@ -1583,7 +1578,7 @@ impl WorkerVm<'_, '_> {
                 if !self.is_callable(f) {
                     return Err("expected a function".into());
                 }
-                let Value::Int(count) = arg else {
+                let Kind::Int(count) = arg.kind(&self.shared.heap) else {
                     return Err("invalid arguments to builtins.genList".into());
                 };
                 let count = usize::try_from(count).map_err(|_| "negative list length")?;
@@ -1593,7 +1588,7 @@ impl WorkerVm<'_, '_> {
                 let mut items = Vec::new();
                 items.try_reserve(count).map_err(|_| "list too large")?;
                 for i in 0..count {
-                    items.push(self.thunk(ThunkExpr::Apply(f, Value::Int(i as i64))));
+                    items.push(self.thunk(ThunkExpr::Apply(f, self.int(i as i64))));
                 }
                 self.push_list(items);
             }
@@ -1603,7 +1598,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let arg = self.pop();
                 let pred = self.pop();
-                let Value::List(list) = arg else {
+                let Kind::List(list) = arg.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.filter".into());
                 };
                 let len = self.list_items(list).len();
@@ -1656,7 +1651,7 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                if matches!(self.stack[n - 1], Value::Set(_)) {
+                if matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::Set(_)) {
                     self.work.push(Task::Builtin(b));
                     self.work.push(Task::CoercePath);
                     return Ok(());
@@ -1706,7 +1701,7 @@ impl WorkerVm<'_, '_> {
                 let list_val = self.pop();
                 let set_val = self.pop();
                 let set = set_val.set()?;
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.removeAttrs".into());
                 };
                 let id = self.states.len();
@@ -1725,10 +1720,10 @@ impl WorkerVm<'_, '_> {
                 }
                 let list_val = self.pop();
                 let sep_val = self.pop();
-                let Value::String(sep_id) = sep_val else {
+                let Kind::String(sep_id) = sep_val.kind(&self.shared.heap) else {
                     return Err("expected a string separator in builtins.concatStringsSep".into());
                 };
-                let Value::List(list_id) = list_val else {
+                let Kind::List(list_id) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.concatStringsSep".into());
                 };
                 let items = self.list_items(list_id).to_vec();
@@ -1779,7 +1774,7 @@ impl WorkerVm<'_, '_> {
                 }
                 let ctx_val = self.pop();
                 let str_val = self.pop();
-                let Value::String(base_str) = str_val else {
+                let Kind::String(base_str) = str_val.kind(&self.shared.heap) else {
                     return Err("expected a string in builtins.appendContext".into());
                 };
                 let ctx_set = ctx_val.set()?;
@@ -1814,7 +1809,7 @@ impl WorkerVm<'_, '_> {
                 {
                     return Ok(());
                 }
-                if matches!(self.stack[n - 1], Value::Set(_)) {
+                if matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::Set(_)) {
                     self.work.push(Task::Builtin(b));
                     self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                     return Ok(());
@@ -1822,21 +1817,21 @@ impl WorkerVm<'_, '_> {
                 let str_val = self.pop();
                 let len_val = self.pop();
                 let start_val = self.pop();
-                let Value::Int(start) = start_val else {
+                let Kind::Int(start) = start_val.kind(&self.shared.heap) else {
                     return Err("expected an integer start in builtins.substring".into());
                 };
-                let Value::Int(len) = len_val else {
+                let Kind::Int(len) = len_val.kind(&self.shared.heap) else {
                     return Err("expected an integer length in builtins.substring".into());
                 };
                 if start < 0 {
                     return Err("negative start position in builtins.substring".into());
                 }
-                let (text, ctx) = match str_val {
-                    Value::String(id) => {
+                let (text, ctx) = match str_val.kind(&self.shared.heap) {
+                    Kind::String(id) => {
                         let ns = self.string_entry(id);
                         (ns.text.to_string(), ns.context.clone())
                     }
-                    Value::Path(id) => (
+                    Kind::Path(id) => (
                         self.path_entry(id).to_string_lossy().into_owned(),
                         StringContext::default(),
                     ),
@@ -1865,10 +1860,10 @@ impl WorkerVm<'_, '_> {
                 let target = self.pop();
                 let to_val = self.pop();
                 let from_val = self.pop();
-                let Value::List(from_list) = from_val else {
+                let Kind::List(from_list) = from_val.kind(&self.shared.heap) else {
                     return Err("expected a list as first argument to builtins.replaceStrings".into());
                 };
-                let Value::List(to_list) = to_val else {
+                let Kind::List(to_list) = to_val.kind(&self.shared.heap) else {
                     return Err("expected a list as second argument to builtins.replaceStrings".into());
                 };
                 let from_len = self.list_items(from_list).len();
@@ -1906,7 +1901,7 @@ impl WorkerVm<'_, '_> {
                 let list_val = self.pop();
                 let nul = self.pop();
                 let op = self.pop();
-                let Value::List(list) = list_val else {
+                let Kind::List(list) = list_val.kind(&self.shared.heap) else {
                     return Err("expected a list in builtins.foldl'".into());
                 };
                 self.stack.push(nul);
@@ -1998,7 +1993,7 @@ impl WorkerVm<'_, '_> {
             let check = self.states[id].parallel_filters().checks[cur];
             self.states[id].parallel_filters().index = cur + 1;
             // Fast path: check is already evaluated on the parallel pool.
-            if let Value::Thunk(tid) = check {
+            if let Kind::Thunk(tid) = check.kind(&self.shared.heap) {
                 if let Some(done) = self.shared.heap.thunks.get(tid).try_read_finished() {
                     match done {
                         Ok(val) => {
@@ -2080,7 +2075,7 @@ impl WorkerVm<'_, '_> {
             if !self.ready(self.stack.len() - 1, Task::ConcatListsStep(id))? {
                 return Ok(());
             }
-            let Value::List(sub) = self.pop() else {
+            let Kind::List(sub) = self.pop().kind(&self.shared.heap) else {
                 return Err("expected a list element in builtins.concatLists".into());
             };
             let elems = self.list_items(sub).to_vec();
@@ -2178,7 +2173,7 @@ impl WorkerVm<'_, '_> {
                 self.append_context_check_outputs(id);
             }
             AppendSubPhase::CheckOutputsList => {
-                let Value::List(list_id) = val else {
+                let Kind::List(list_id) = val.kind(&self.shared.heap) else {
                     return Err("expected a list for 'outputs' in builtins.appendContext".into());
                 };
                 self.states[id].append_contexts().outputs_list = Some((list_id, 0));
@@ -2249,10 +2244,10 @@ impl WorkerVm<'_, '_> {
                 serde_json::Value::Bool(b) => Some(Value::Bool(b)),
                 serde_json::Value::Number(n) => {
                     if let Some(i) = n.as_i64() {
-                        Some(Value::Int(i))
+                        Some(self.int(i))
                     } else if let Some(u) = n.as_u64() {
                         if let Ok(i) = i64::try_from(u) {
-                            Some(Value::Int(i))
+                            Some(self.int(i))
                         } else {
                             Some(Value::Float(u as f64))
                         }

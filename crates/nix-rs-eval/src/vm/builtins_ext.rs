@@ -5,6 +5,7 @@
 //! `any`, `partition`, `sort`, `groupBy`, `catAttrs`, `zipAttrsWith`,
 //! `genericClosure`, `convertHash`, `toXML`, etc.
 
+use super::Kind;
 use super::{
     call::Builtin,
     context::{clean_path, NixString, StringContext},
@@ -250,23 +251,22 @@ impl WorkerVm<'_, '_> {
                     &base_dir,
                     &program,
                 );
-                let module = Arc::new(Module {
+                let module = Module {
                     program: ProgramStorage::Owned(program),
                     base_dir,
                     source_name,
                     is_file: true,
                     string_ids,
                     path_constants,
-                });
+                };
 
                 let mut cache = self.shared.import_cache.lock().unwrap();
                 if let Some(&existing) = cache.modules_by_path.get(&canon) {
                     existing
                 } else {
-                    let mut mods = self.shared.modules.write().unwrap();
-                    let id = mods.len() as u32;
-                    mods.push(module);
-                    drop(mods);
+                    // The import cache mutex serializes all writers of shard 0.
+                    let slot = self.shared.modules.push(0, module);
+                    let id = u32::try_from(slot.index() + 1).expect("module limit");
                     cache.modules_by_path.insert(canon.clone(), id);
                     id
                 }
@@ -411,7 +411,7 @@ impl WorkerVm<'_, '_> {
             if !self.ready(self.stack.len() - 1, Task::ConcatMapStep(id))? {
                 return Ok(());
             }
-            let Value::List(sub) = self.pop() else {
+            let Kind::List(sub) = self.pop().kind(&self.shared.heap) else {
                 return Err("expected a list from function in builtins.concatMap".into());
             };
             let elems = self.list_items(sub).to_vec();
@@ -720,7 +720,7 @@ impl WorkerVm<'_, '_> {
                     if !self.ready(self.stack.len() - 1, Task::GenericClosureStep(id))? {
                         return Ok(());
                     }
-                    let Value::List(list_id) = self.pop() else {
+                    let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
                         return Err(
                             "attribute 'startSet' of builtins.genericClosure must be a list".into(),
                         );
@@ -761,9 +761,9 @@ impl WorkerVm<'_, '_> {
                         return Ok(());
                     }
                     let key = self.pop();
-                    let already_seen = match key {
-                        Value::Int(i) => !self.states[id].generic_closures().seen_ints.insert(i),
-                        Value::String(sid) => {
+                    let already_seen = match key.kind(&self.shared.heap) {
+                        Kind::Int(i) => !self.states[id].generic_closures().seen_ints.insert(i),
+                        Kind::String(sid) => {
                             let s = self.string_entry(sid).text.clone();
                             !self.states[id].generic_closures().seen_strings.insert(s)
                         }
@@ -830,7 +830,7 @@ impl WorkerVm<'_, '_> {
                     if !self.ready(self.stack.len() - 1, Task::GenericClosureStep(id))? {
                         return Ok(());
                     }
-                    let Value::List(list_id) = self.pop() else {
+                    let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
                         return Err(
                             "operator of builtins.genericClosure must return a list".into(),
                         );
@@ -874,9 +874,9 @@ impl WorkerVm<'_, '_> {
                 self.work.push(Task::FindFileStep(id));
             }
             FindFilePhase::GotPath => {
-                let path_str = match val {
-                    Value::String(sid) => self.string_entry(sid).text.to_string(),
-                    Value::Path(pid) => self.path_entry(pid).to_string_lossy().into_owned(),
+                let path_str = match val.kind(&self.shared.heap) {
+                    Kind::String(sid) => self.string_entry(sid).text.to_string(),
+                    Kind::Path(pid) => self.path_entry(pid).to_string_lossy().into_owned(),
                     _ => return Err("attribute 'path' in builtins.findFile must be a string or path".into()),
                 };
                 let entry = SearchPathEntry {
@@ -1002,24 +1002,24 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let val = self.pop();
-        match val {
-            Value::Null => self.states[id].to_xmls().out.push_str("<null />"),
-            Value::Bool(b) => {
+        match val.kind(&self.shared.heap) {
+            Kind::Null => self.states[id].to_xmls().out.push_str("<null />"),
+            Kind::Bool(b) => {
                 self.states[id].to_xmls().out.push_str(if b {
                     "<bool value=\"true\" />"
                 } else {
                     "<bool value=\"false\" />"
                 });
             }
-            Value::Int(i) => {
+            Kind::Int(i) => {
                 use std::fmt::Write;
                 write!(self.states[id].to_xmls().out, "<int value=\"{i}\" />").unwrap();
             }
-            Value::Float(f) => {
+            Kind::Float(f) => {
                 use std::fmt::Write;
                 write!(self.states[id].to_xmls().out, "<float value=\"{f}\" />").unwrap();
             }
-            Value::String(sid) => {
+            Kind::String(sid) => {
                 let s = self.string_entry(sid).clone();
                 self.states[id].to_xmls().context.extend_from(&s.context);
                 let out = &mut self.states[id].to_xmls().out;
@@ -1027,14 +1027,14 @@ impl WorkerVm<'_, '_> {
                 xml_escape(out, &s.text);
                 out.push_str("\" />");
             }
-            Value::Path(pid) => {
+            Kind::Path(pid) => {
                 let p = self.path_entry(pid).to_string_lossy().into_owned();
                 let out = &mut self.states[id].to_xmls().out;
                 out.push_str("<path value=\"");
                 xml_escape(out, &p);
                 out.push_str("\" />");
             }
-            Value::List(lid) => {
+            Kind::List(lid) => {
                 if !self.states[id].to_xmls().seen.insert((false, lid)) {
                     self.states[id].to_xmls().out.push_str("<repeated />");
                 } else {
@@ -1048,7 +1048,7 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Set(sid) => {
+            Kind::Set(sid) => {
                 if !self.states[id].to_xmls().seen.insert((true, sid)) {
                     self.states[id].to_xmls().out.push_str("<repeated />");
                 } else {
@@ -1073,10 +1073,10 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Closure(_) | Value::Builtin(_) | Value::Partial(..) => {
+            Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => {
                 self.states[id].to_xmls().out.push_str("<function />");
             }
-            Value::Thunk(_) | Value::With(_) => unreachable!(),
+            Kind::Thunk(_) | Kind::With(_) => unreachable!(),
         }
         self.work.push(Task::ToXmlStep(id));
         Ok(())
@@ -1097,7 +1097,7 @@ impl WorkerVm<'_, '_> {
         while let Some(node) = current.take() {
             let converted = match node {
                 TomlValue::Bool(b) => Some(Value::Bool(b)),
-                TomlValue::Int(i) => Some(Value::Int(i)),
+                TomlValue::Int(i) => Some(self.int(i)),
                 TomlValue::Float(f) => Some(Value::Float(f)),
                 TomlValue::String(s) => {
                     if s.contains('\0') {

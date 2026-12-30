@@ -219,7 +219,7 @@ impl WorkerVm<'_, '_> {
         };
         let file = source.root.join(&source.dir).join("flake.nix");
         let mut data = Attrs::new();
-        data.insert("id".into(), Value::Int(id as i64));
+        data.insert("id".into(), self.int(id as i64));
         data.insert("file".into(), self.from_json_value(json!(file))?);
         data.insert("dir".into(), self.from_json_value(json!(source.dir))?);
         data.insert("info".into(), Value::Set(self.alloc_set(info)));

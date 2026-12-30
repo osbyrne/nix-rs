@@ -1,6 +1,7 @@
 //! Native `derivationStrict` and `derivation` instantiation producing
 //! bit-for-bit identical `.drv` ATerms, `.drv` paths, and output store paths.
 
+use super::Kind;
 use super::{
     call::Builtin,
     context::{ContextElement, NixString, StringContext},
@@ -182,7 +183,7 @@ impl WorkerVm<'_, '_> {
                     self.drv_check_args(id)?;
                     return Ok(());
                 }
-                let Value::List(list_id) = val else {
+                let Kind::List(list_id) = val.kind(&self.shared.heap) else {
                     return Err("attribute 'outputs' must be a list".into());
                 };
                 self.states[id].drv_builds().pending_list = Some((list_id, 0));
@@ -206,7 +207,7 @@ impl WorkerVm<'_, '_> {
                     self.drv_check_output_hash(id)?;
                     return Ok(());
                 }
-                let Value::List(list_id) = val else {
+                let Kind::List(list_id) = val.kind(&self.shared.heap) else {
                     return Err("attribute 'args' must be a list".into());
                 };
                 self.states[id].drv_builds().pending_list = Some((list_id, 0));
@@ -662,7 +663,7 @@ impl WorkerVm<'_, '_> {
         }
         let val = self.pop();
         if self.states[id].drv_wrappers().list.is_none() {
-            let Value::List(list_id) = val else {
+            let Kind::List(list_id) = val.kind(&self.shared.heap) else {
                 return Err("attribute 'outputs' must be a list".into());
             };
             self.states[id].drv_wrappers().list = Some((list_id, 0));

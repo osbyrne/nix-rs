@@ -24,11 +24,11 @@ pub(super) const STATE_AWAITED: u8 = 2;
 pub(super) const STATE_EVALUATED: u8 = 3;
 pub(super) const STATE_FAILED: u8 = 4;
 
-const INDEX_BITS: u32 = 40;
+const INDEX_BITS: u32 = 34;
 const INDEX_MASK: u64 = (1u64 << INDEX_BITS) - 1;
 
 /// Compact handle into a [ShardedArena]: top bits store the owning shard,
-/// bottom 40 bits store the monotonic per-shard index.
+/// bottom 34 bits store the monotonic per-shard index.
 /// Shard 0 indices equal their raw integer value, preserving direct lookup
 /// for pre-loaded `Program::strings` symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +38,7 @@ impl ArenaId {
     #[inline]
     pub(super) const fn new(shard: usize, index: usize) -> Self {
         debug_assert!(shard < MAX_WORKERS);
-        debug_assert!((index as u64) <= INDEX_MASK);
+        assert!((index as u64) <= INDEX_MASK);
         Self(((shard as u64) << INDEX_BITS) | (index as u64))
     }
 
@@ -322,67 +322,18 @@ impl SetSlot {
     }
 }
 
-/// Lock-free atomic cell holding `Option<Value>` using an even/odd version
-/// seqlock over two `AtomicU64` words (100% safe Rust, zero data races).
-///
-/// `ver_tag` layout:
-/// - `0` => uninitialized (`None`)
-/// - bits 16..64 => monotonic version counter (odd while writing, even when stable)
-/// - bits 0..16 => encoded `Value` tag (plus `Builtin` discriminant for `Partial`)
-pub(super) struct EvalCell {
-    ver_tag: AtomicU64,
-    payload: AtomicU64,
-}
+/// Single-writer local promoted on first capture. The reserved empty tag
+/// distinguishes a forward reference from every valid value, including +0.
+pub(super) struct EvalCell(AtomicU64);
 
 impl EvalCell {
-    #[inline]
-    pub(super) fn empty() -> Self {
-        Self {
-            ver_tag: AtomicU64::new(0),
-            payload: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
+    pub(super) fn new(value: Value) -> Self { Self(AtomicU64::new(value.0)) }
     pub(super) fn read(&self) -> Option<Value> {
-        loop {
-            let vt1 = self.ver_tag.load(Ordering::Acquire);
-            if vt1 == 0 {
-                return None;
-            }
-            if ((vt1 >> 16) & 1) != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let payload = self.payload.load(Ordering::Acquire);
-            let vt2 = self.ver_tag.load(Ordering::Acquire);
-            if vt1 == vt2 {
-                return Some(Value::decode((vt1 & 0xFFFF) as u16, payload));
-            }
-        }
+        let v = Value(self.0.load(Ordering::Acquire));
+        (v != Value::EMPTY).then_some(v)
     }
-
-    /// Write a value into the cell. Local frame cells are written only by the
-    /// thread executing that frame (`call`, `Init`, `InitDefault`), so plain
-    /// Release stores suffice while keeping concurrent reads 100% atomic.
-    #[inline]
     pub(super) fn write(&self, value: Value) {
-        let (tag, payload) = value.encode();
-        let old = self.ver_tag.load(Ordering::Relaxed);
-        let writing_ver = (old >> 16) + 1; // odd
-        self.ver_tag.store(writing_ver << 16, Ordering::Release);
-        self.payload.store(payload, Ordering::Release);
-        let done_ver = writing_ver + 1; // even
-        self.ver_tag
-            .store((done_ver << 16) | (tag as u64), Ordering::Release);
-    }
-
-    #[inline]
-    pub(super) fn write_if_empty(&self, value: Value) {
-        if self.ver_tag.load(Ordering::Relaxed) != 0 {
-            return;
-        }
-        self.write(value);
+        self.0.store(value.0, Ordering::Release);
     }
 }
 
@@ -739,6 +690,7 @@ impl WaitGraph {
 /// Shared concurrent heap owned by one `evaluate()` call and accessed lock-free
 /// by all workers in the thread pool.
 pub(super) struct SharedHeap {
+    pub(super) integers: ShardedArena<i64>,
     pub(super) cells: ShardedArena<EvalCell>,
     pub(super) captures: ShardedArena<ArenaId>,
     pub(super) closures: ShardedArena<(Closure, u32)>,
@@ -765,6 +717,7 @@ impl SharedHeap {
         }
         let wait_stripes = (0..NUM_WAIT_STRIPES).map(|_| WaitStripe::new()).collect();
         Self {
+            integers: ShardedArena::new(num_workers),
             cells: ShardedArena::new(num_workers),
             captures: ShardedArena::new(num_workers),
             closures: ShardedArena::new(num_workers),

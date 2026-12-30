@@ -265,9 +265,9 @@ impl Source {
     fn lock_source(&self, result: &mut Value, trees: Trees) -> io::Result<()> {
         let mut fingerprint = None;
         if self.git {
-            let git = git::revision(&self.root)?;
+            let mut git = git::revision(&self.root)?;
             let prefix = if trees == Trees::Stock { "" } else { "git:" };
-            fingerprint = Some(format!("{prefix}{}", git.fingerprint));
+            fingerprint = Some(format!("{prefix}{}", git.fingerprint(&self.root)?));
             result["lastModified"] = json!(git.modified);
             result["locked"]["lastModified"] = json!(git.modified);
             if let Some(rev) = git.rev {
@@ -334,7 +334,7 @@ fn path_hash(root: &Path) -> io::Result<(Hash, i64)> {
             fs::read_dir(dir)?
                 .map(|e| {
                     let entry = e?;
-                    mtime = mtime.max(entry.metadata()?.mtime());
+                    mtime = mtime.max(entry.path().symlink_metadata()?.mtime());
                     Ok(entry.file_name())
                 })
                 .collect()

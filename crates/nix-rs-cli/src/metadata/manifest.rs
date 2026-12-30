@@ -1,74 +1,69 @@
 //! Read only literal flake declarations. Outputs are parsed, never evaluated.
 
+use nix_rs_eval::{
+    ast::{Ast, Attr, Binding, Expr, NodeId},
+    parse, Fragment,
+};
 use nix_rs_fetcher::lock::LockFile;
-use rnix::ast::{self, Expr, HasEntry, InterpolPart};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-fn literal(s: ast::Str) -> Result<String, String> {
-    s.normalized_parts()
-        .into_iter()
+fn literal(ast: &Ast<'_>, id: NodeId) -> Result<String, String> {
+    if !matches!(ast[id].expr, Expr::String { .. }) {
+        return Err("expected a literal string".into());
+    }
+    ast.fragments(id)
+        .unwrap()
         .map(|part| match part {
-            InterpolPart::Literal(text) => Ok(text),
-            InterpolPart::Interpolation(_) => {
+            Fragment::Text(text) => Ok(text),
+            Fragment::Interpolation(_) => {
                 Err("interpolated flake attributes require evaluation".into())
             }
         })
         .collect()
 }
 
-fn keys(entry: &ast::AttrpathValue) -> Result<Vec<String>, String> {
-    entry
-        .attrpath()
-        .ok_or("missing attribute name")?
-        .attrs()
-        .map(|attr| match attr {
-            ast::Attr::Ident(id) => Ok(id.to_string()),
-            ast::Attr::Str(s) => literal(s),
-            ast::Attr::Dynamic(_) => Err("dynamic flake attribute requires evaluation".into()),
+fn assignment(ast: &Ast<'_>, binding: Binding) -> Result<(Vec<String>, NodeId), String> {
+    let Binding::Assign { path, value } = binding else {
+        return Err("inherited flake attributes require evaluation".into());
+    };
+    let keys = ast[path]
+        .iter()
+        .map(|attr| match *attr {
+            Attr::Ident(span) => Ok(ast[span].to_owned()),
+            Attr::Quoted(id) => literal(ast, id),
+            Attr::Dynamic { .. } => Err("dynamic flake attribute requires evaluation".into()),
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok((keys, value))
 }
 
 pub fn description(text: &str, locks: &LockFile) -> Result<Option<String>, String> {
-    let root = rnix::Root::parse(text).ok().map_err(|e| e.to_string())?;
-    let Some(Expr::AttrSet(set)) = root.expr() else {
+    let ast = parse(text).map_err(|e| e.to_string())?;
+    let Expr::Set { bindings, .. } = ast[ast.root].expr else {
         return Err("expected a literal flake attribute set".into());
     };
     let mut description = None;
     let mut outputs = false;
     let mut inputs = BTreeSet::new();
-    if set.inherits().next().is_some() {
-        return Err("inherited flake attributes require evaluation".into());
-    }
-    for entry in set.attrpath_values() {
-        let path = keys(&entry)?;
-        let value = entry.value().ok_or("missing flake attribute value")?;
+    for &entry in &ast[bindings] {
+        let (path, value) = assignment(&ast, entry)?;
         match path[0].as_str() {
-            "description" if description.is_none() => {
-                let Expr::Str(s) = value else {
-                    return Err("expected a literal flake description".into());
-                };
-                description = Some(literal(s)?);
+            "description" if path.len() == 1 && description.is_none() => {
+                description = Some(literal(&ast, value)?);
             }
-            "outputs" if !outputs => {
-                let Expr::Lambda(lambda) = value else {
+            "outputs" if path.len() == 1 && !outputs => {
+                let Expr::Lambda { param, .. } = ast[value].expr else {
                     return Err("expected an outputs function".into());
                 };
-                if let Some(ast::Param::Pattern(pattern)) = lambda.param() {
-                    for entry in pattern.pat_entries() {
-                        let name = entry
-                            .ident()
-                            .ok_or("missing outputs parameter")?
-                            .to_string();
-                        if name != "self" {
-                            inputs.insert(name);
-                        }
+                if let Some(pattern) = param.as_pattern() {
+                    for formal in &ast[ast[pattern].formals] {
+                        inputs.insert(ast[formal.name].to_owned());
                     }
                 }
                 outputs = true;
             }
-            "inputs" => check_inputs(&path[1..], value, &mut inputs, locks)?,
+            "inputs" => check_inputs(&ast, &path[1..], value, &mut inputs, locks)?,
             "nixConfig" => {}
             key => return Err(format!("unexpected or duplicate flake attribute '{key}'")),
         }
@@ -89,27 +84,21 @@ pub fn description(text: &str, locks: &LockFile) -> Result<Option<String>, Strin
 // Dotted attributes and nested sets describe the same input. Inspect the
 // root declarations only, without fetching or evaluating child flakes.
 fn check_inputs(
+    ast: &Ast<'_>,
     path: &[String],
-    value: Expr,
+    value: NodeId,
     names: &mut BTreeSet<String>,
     locks: &LockFile,
 ) -> Result<(), String> {
     if path.len() < 2 {
-        let Expr::AttrSet(ref set) = value else {
+        let Expr::Set { bindings, .. } = ast[value].expr else {
             return Err("expected literal flake inputs".into());
         };
-        if set.inherits().next().is_some() {
-            return Err("inherited inputs require evaluation".into());
-        }
-        for entry in set.attrpath_values() {
+        for &entry in &ast[bindings] {
+            let (keys, child_value) = assignment(ast, entry)?;
             let mut child = path.to_vec();
-            child.extend(keys(&entry)?);
-            check_inputs(
-                &child,
-                entry.value().ok_or("missing input attribute")?,
-                names,
-                locks,
-            )?;
+            child.extend(keys);
+            check_inputs(ast, &child, child_value, names, locks)?;
         }
     }
     let Some(input) = path.first() else {
@@ -128,20 +117,14 @@ fn check_inputs(
     };
     match path[1].as_str() {
         "follows" => {
-            let Expr::Str(s) = value else {
-                return Err("expected a literal follows path".into());
-            };
-            let target = literal(s)?;
+            let target = literal(ast, value)?;
             let parts: Vec<_> = target.split('/').filter(|p| !p.is_empty()).collect();
             if edge != Some(serde_json::json!(parts)) {
                 return Err(stale());
             }
         }
         "url" => {
-            let Expr::Str(s) = value else {
-                return Err("expected a literal input URL".into());
-            };
-            let url = literal(s)?;
+            let url = literal(ast, value)?;
             let node = edge.as_ref().and_then(Value::as_str).ok_or_else(stale)?;
             let original = locks
                 .node(node)
@@ -158,7 +141,7 @@ fn check_inputs(
                 .and_then(|node| node.get("flake"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if value.to_string() != expected.to_string() {
+            if ast[ast[value].span] != expected.to_string() {
                 return Err(stale());
             }
         }

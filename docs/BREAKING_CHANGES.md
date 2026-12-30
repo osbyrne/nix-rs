@@ -8,6 +8,26 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Hardened and accelerated `nix-rs-store::cas` (`StreamingChunker`, `DirectoryNode`, FastCDC warmup, strict `sync_from` / zstd bounds)
+
+Previously in `nix-rs-store::cas`:
+- `cas::blake3` implemented a pure-scalar BLAKE3 hasher.
+- `StreamingChunker::next_chunk(&mut self, out: &mut Vec<u8>) -> io::Result<bool>` copied each chunk into a caller-supplied `Vec<u8>` and called `copy_within` on every chunk.
+- `DirectoryNode` exposed `pub entries: Vec<DirEntry>` with one heap-allocated `Vec<u8>` per entry name.
+- FastCDC warmed up its Gear fingerprint over `GEAR_WARMUP_BYTES = 48` bytes before `min_size` (leaving the top 16 masked bits under-mixed on early cut bytes).
+- `ChunkStore::sync_from` did not verify fetched chunk lengths against `ChunkRef::size` or verify reconstructed `nar_sha256` / `nar_size` before indexing `by-nar`, and `ChunkStore::get_chunk` did not cap zstd decompressed output size.
+
+New behavior:
+- `cas::blake3` now wraps the official SIMD-accelerated `blake3` crate while keeping `nix-rs-store` at `#![forbid(unsafe_code)]`.
+- `StreamingChunker` is now a zero-copy `2 * max_size` sliding-window reader whose `next_chunk(&mut self) -> io::Result<Option<&[u8]>>` borrows each chunk directly from the window without per-chunk copies or allocations.
+- `DirectoryNode` packs all entry names into a single contiguous byte buffer and replaces the public `entries` field with zero-copy accessors: `len()`, `is_empty()`, `entry(index)`, `get(name)`, `iter()` (`DirectoryEntries`), `IntoIterator` for `&DirectoryNode`, and `to_entries()`.
+- `GEAR_WARMUP_BYTES` is now `64`, which changes FastCDC chunk boundaries for newly ingested multi-chunk files (on-disk Merkle wire format and NAR reconstruction remain 100% compatible).
+- `ChunkStore::sync_from` rejects mismatched chunk/manifest sizes and verifies the full reconstructed canonical NAR (`nar_sha256`, `nar_size`, and manifest content digests) before publishing the root or updating `by-nar`; `ChunkStore::get_chunk` caps zstd decompression at `ABSOLUTE_MAX_CHUNK_SIZE` (16 MiB) with `window_log_max(24)`.
+
+Migration notes:
+- Replace `let mut buf = Vec::new(); while chunker.next_chunk(&mut buf)? { ... }` with `while let Some(chunk) = chunker.next_chunk()? { ... }`.
+- Replace direct field access `dir.entries` with `dir.iter()`, `dir.len()`, `dir.entry(i)`, `dir.get(name)`, or `dir.to_entries()`.
+
 ### Hardened `nix-rs-store` types, unified `StoreLayout`/`StoreDbWriter`, and strict cache/serve security
 
 Previously in `nix-rs-store`:

@@ -1,12 +1,14 @@
-//! Parsing and detached Ed25519 verification of Nix binary cache metadata.
+//! Parsing, URL validation, and detached Ed25519 verification of Nix binary
+//! cache metadata.
 
-use crate::{ContentAddress, StoreHash};
+use crate::ContentAddress;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use nix_rs_core::StorePath;
+use hyper::Uri;
+use nix_rs_core::{Hash, StorePath};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Default trusted-public-keys entry from the Nix configuration manual.
 pub const NIXOS_CACHE_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -97,7 +99,7 @@ impl SecretKey {
 /// Compute the canonical Nix `ValidPathInfo::fingerprint` string.
 pub fn compute_fingerprint(
     path: &StorePath,
-    nar_hash: &StoreHash,
+    nar_hash: &Hash,
     nar_size: u64,
     references: &BTreeSet<StorePath>,
 ) -> String {
@@ -121,12 +123,12 @@ pub fn compute_fingerprint(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NarInfo {
     pub path: StorePath,
-    pub nar_hash: StoreHash,
+    pub nar_hash: Hash,
     pub nar_size: u64,
     pub references: BTreeSet<StorePath>,
     pub url: String,
     pub compression: String,
-    pub file_hash: Option<StoreHash>,
+    pub file_hash: Option<Hash>,
     pub file_size: Option<u64>,
     pub deriver: Option<StorePath>,
     pub ca: Option<ContentAddress>,
@@ -138,6 +140,23 @@ impl NarInfo {
     /// Compute the canonical Nix fingerprint string for this `NarInfo`.
     pub fn fingerprint(&self) -> String {
         compute_fingerprint(&self.path, &self.nar_hash, self.nar_size, &self.references)
+    }
+
+    /// Validate that an unsigned `NarInfo.url` is a safe relative path inside a
+    /// `file://` binary cache directory.
+    ///
+    /// Rejects empty strings, NUL bytes, absolute paths (`/…`), URL schemes
+    /// (`://`), backslashes, and any `..` traversal component.
+    pub fn validate_file_cache_url(&self) -> Result<PathBuf, String> {
+        validate_file_cache_rel_url(&self.url)
+    }
+
+    /// Resolve and validate an unsigned `NarInfo.url` against an HTTP(S)
+    /// `substituter_base` URL, rejecting SSRF targets (non-same-origin URLs,
+    /// non-HTTP(S) schemes, credentials/`@`, protocol-relative `//`, fragments,
+    /// NUL/control characters, and `..` path traversal).
+    pub fn resolve_http_url(&self, substituter_base: &str) -> Result<Uri, String> {
+        resolve_same_origin_http_url(substituter_base, &self.url)
     }
 
     /// Format this record as canonical Nix `.narinfo` text.
@@ -171,7 +190,7 @@ impl NarInfo {
             out.push_str(&format!("Deriver: {}\n", drv.base_name()));
         }
         if let Some(ca) = &self.ca {
-            out.push_str(&format!("CA: {}\n", ca.as_raw()));
+            out.push_str(&format!("CA: {ca}\n"));
         }
         let mut emitted = BTreeSet::new();
         if !self.signature.is_empty() && emitted.insert(self.signature.as_str()) {
@@ -247,7 +266,7 @@ impl NarInfo {
             .split_ascii_whitespace()
             .map(parse_base)
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let nar_hash = StoreHash::parse(required("NarHash")?)?;
+        let nar_hash = Hash::parse_nix(None, required("NarHash")?)?;
         let nar_size = required("NarSize")?
             .parse::<u64>()
             .map_err(|_| "invalid NarSize")?;
@@ -288,7 +307,7 @@ impl NarInfo {
             compression: fields.get("Compression").copied().unwrap_or("bzip2").into(),
             file_hash: fields
                 .get("FileHash")
-                .map(|v| StoreHash::parse(v))
+                .map(|v| Hash::parse_nix(None, v))
                 .transpose()?,
             file_size: fields
                 .get("FileSize")
@@ -307,6 +326,159 @@ impl NarInfo {
             signature,
         })
     }
+}
+
+/// Validate a relative `NarInfo.url` for a `file://` binary cache.
+pub(crate) fn validate_file_cache_rel_url(url: &str) -> Result<PathBuf, String> {
+    if url.is_empty() {
+        return Err("invalid narinfo URL: empty path".into());
+    }
+    if url.contains('\0') {
+        return Err("invalid narinfo URL: contains NUL byte".into());
+    }
+    if url.starts_with('/') || url.starts_with('\\') {
+        return Err(format!(
+            "invalid file cache narinfo URL '{url}': absolute path rejected"
+        ));
+    }
+    if url.contains("://") || url.contains('\\') {
+        return Err(format!(
+            "invalid file cache narinfo URL '{url}': scheme or backslash rejected"
+        ));
+    }
+
+    let mut clean = PathBuf::new();
+    let mut has_normal = false;
+    for comp in Path::new(url).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(format!("invalid file cache narinfo URL '{url}'"));
+                }
+                has_normal = true;
+                clean.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid file cache narinfo URL '{url}': path traversal rejected"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("invalid file cache narinfo URL '{url}'"));
+    }
+    Ok(clean)
+}
+
+fn origin_of_uri(uri: &Uri) -> Result<(&str, String, u16), String> {
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| format!("URI '{uri}' missing scheme"))?;
+    let default_port = match scheme {
+        "http" => 80u16,
+        "https" => 443u16,
+        other => {
+            return Err(format!(
+                "unsupported URI scheme '{other}' in '{uri}' (expected http or https)"
+            ));
+        }
+    };
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("URI '{uri}' missing authority"))?;
+    if authority.as_str().contains('@') {
+        return Err(format!("URI '{uri}' must not contain credentials"));
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("URI '{uri}' missing host"))?
+        .to_ascii_lowercase();
+    let port = uri.port_u16().unwrap_or(default_port);
+    Ok((scheme, host, port))
+}
+
+fn path_has_dotdot(path: &str) -> bool {
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    path_only.split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    })
+}
+
+/// Resolve an untrusted `NarInfo.url` against `substituter_base` and enforce
+/// strict same-origin and path-traversal invariants.
+pub(crate) fn resolve_same_origin_http_url(
+    substituter_base: &str,
+    nar_url: &str,
+) -> Result<Uri, String> {
+    if nar_url.is_empty() {
+        return Err("invalid narinfo URL: empty".into());
+    }
+    if nar_url
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(format!(
+            "invalid narinfo URL '{nar_url}': control byte, NUL, or backslash rejected"
+        ));
+    }
+    if nar_url.contains('#') {
+        return Err(format!(
+            "invalid narinfo URL '{nar_url}': fragment rejected"
+        ));
+    }
+    if nar_url.starts_with("//") {
+        return Err(format!(
+            "invalid narinfo URL '{nar_url}': protocol-relative URL rejected"
+        ));
+    }
+
+    let base_trimmed = substituter_base.trim_end_matches('/');
+    let base_uri: Uri = base_trimmed
+        .parse()
+        .map_err(|e| format!("invalid substituter base URL '{substituter_base}': {e}"))?;
+    let base_origin = origin_of_uri(&base_uri)?;
+
+    // Determine whether `nar_url` contains a scheme (`<scheme>:` before any `/` or `?`).
+    let first_delim = nar_url.find(['/', '?', ':']);
+    let has_scheme = matches!(first_delim.map(|i| nar_url.as_bytes()[i]), Some(b':'));
+
+    let resolved_str = if has_scheme {
+        nar_url.to_owned()
+    } else {
+        if path_has_dotdot(nar_url) {
+            return Err(format!(
+                "invalid narinfo URL '{nar_url}': path traversal rejected"
+            ));
+        }
+        format!("{base_trimmed}/{}", nar_url.trim_start_matches('/'))
+    };
+
+    let resolved_uri: Uri = resolved_str
+        .parse()
+        .map_err(|e| format!("invalid NAR URL '{resolved_str}': {e}"))?;
+    let resolved_origin = origin_of_uri(&resolved_uri)?;
+    if resolved_origin != base_origin {
+        return Err(format!(
+            "rejected non-same-origin narinfo URL '{nar_url}' (expected {}://{}:{}, got {}://{}:{})",
+            base_origin.0,
+            base_origin.1,
+            base_origin.2,
+            resolved_origin.0,
+            resolved_origin.1,
+            resolved_origin.2
+        ));
+    }
+    if path_has_dotdot(resolved_uri.path()) {
+        return Err(format!(
+            "invalid narinfo URL '{nar_url}': path traversal rejected"
+        ));
+    }
+    Ok(resolved_uri)
 }
 
 #[cfg(test)]
@@ -366,5 +538,70 @@ mod tests {
         }
         assert!(TrustedKey::parse("test:AA==").is_err());
         assert!(TrustedKey::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn validates_file_and_http_narinfo_urls_against_traversal_and_ssrf() {
+        // Safe file:// relative URLs
+        assert_eq!(
+            validate_file_cache_rel_url("nar/abc123.nar.zst").unwrap(),
+            PathBuf::from("nar/abc123.nar.zst")
+        );
+
+        // Malicious file:// URLs
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../secret.nar",
+            "nar/../../etc/passwd",
+            "nar/abc\0def.nar",
+            "file:///etc/passwd",
+            "http://evil.example/nar/a",
+            "nar\\..\\secret",
+        ] {
+            assert!(
+                validate_file_cache_rel_url(bad).is_err(),
+                "file cache URL should be rejected: {bad:?}"
+            );
+        }
+
+        // Safe HTTP(S) same-origin URLs
+        assert_eq!(
+            resolve_same_origin_http_url("https://cache.nixos.org", "nar/abc.nar.zst")
+                .unwrap()
+                .to_string(),
+            "https://cache.nixos.org/nar/abc.nar.zst"
+        );
+        assert_eq!(
+            resolve_same_origin_http_url(
+                "https://cache.nixos.org",
+                "https://cache.nixos.org:443/nar/abc.nar.zst"
+            )
+            .unwrap()
+            .to_string(),
+            "https://cache.nixos.org:443/nar/abc.nar.zst"
+        );
+
+        // Malicious SSRF / cross-origin / traversal HTTP URLs
+        for bad in [
+            "",
+            "http://cache.nixos.org/nar/abc.nar.zst", // scheme downgrade
+            "https://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/admin",
+            "https://cache.nixos.org:8443/nar/abc.nar.zst", // different port
+            "https://user:pass@cache.nixos.org/nar/abc.nar.zst",
+            "//evil.example/nar/abc.nar.zst",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+            "nar/../../admin",
+            "nar/%2e%2e/admin",
+            "nar/abc\0def",
+            "nar/abc#frag",
+        ] {
+            assert!(
+                resolve_same_origin_http_url("https://cache.nixos.org", bad).is_err(),
+                "HTTP URL should be rejected: {bad:?}"
+            );
+        }
     }
 }

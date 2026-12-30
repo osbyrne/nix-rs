@@ -16,15 +16,17 @@ use hyper_util::{
 use lru::LruCache;
 use nix_rs_core::StorePath;
 use std::{
-    collections::{HashSet, VecDeque},
+    borrow::Borrow,
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     io::{self, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::Semaphore,
+    sync::{mpsc, watch, Semaphore},
     time::{timeout, Instant},
 };
 
@@ -81,11 +83,79 @@ struct Entry {
     info: Option<Arc<NarInfo>>,
 }
 
+/// Zero-allocation composite lookup trait so `LruCache::get` and `HashMap::get`
+/// can probe `(substituter_index, path.as_str())` without cloning `StorePath`.
+trait CacheKeyRef {
+    fn key_parts(&self) -> (usize, &str);
+}
+
+impl PartialEq for dyn CacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn CacheKeyRef + '_ {}
+
+impl Hash for dyn CacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct CacheKey(usize, StorePath);
+
+impl CacheKeyRef for CacheKey {
+    #[inline]
+    fn key_parts(&self) -> (usize, &str) {
+        (self.0, self.1.as_str())
+    }
+}
+
+struct CacheKeyLookup<'a>(usize, &'a str);
+
+impl CacheKeyRef for CacheKeyLookup<'_> {
+    #[inline]
+    fn key_parts(&self) -> (usize, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn CacheKeyRef + 'a) {
+        self
+    }
+}
+
+type InflightResult = Result<Option<Arc<NarInfo>>, String>;
+type InflightMap = HashMap<CacheKey, watch::Receiver<Option<InflightResult>>>;
+
+/// Cancellation-safe singleflight guard: removes the key from `inflight` if the
+/// leader task completes or is dropped/cancelled mid-flight.
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<InflightMap>,
+    key: Option<CacheKey>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
 pub struct NarInfoClient {
     config: NarInfoConfig,
     http: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
     permits: Semaphore,
-    cache: Mutex<LruCache<(usize, StorePath), Entry>>,
+    cache: Mutex<LruCache<CacheKey, Entry>>,
+    inflight: Mutex<InflightMap>,
 }
 
 impl NarInfoClient {
@@ -133,6 +203,7 @@ impl NarInfoClient {
             cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(config.cache_capacity.max(1)).unwrap(),
             )),
+            inflight: Mutex::new(HashMap::new()),
             config,
         })
     }
@@ -168,39 +239,100 @@ impl NarInfoClient {
         }
     }
 
-    async fn query(&self, index: usize, path: &StorePath) -> Result<Option<Arc<NarInfo>>, String> {
-        let key = (index, path.clone());
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(entry) = cache.get(&key) {
-                if entry.inserted.elapsed() < self.ttl(entry.info.is_some()) {
-                    return Ok(entry.info.clone());
+    fn lookup_cached(&self, index: usize, path: &StorePath) -> Option<Option<Arc<NarInfo>>> {
+        let lookup = CacheKeyLookup(index, path.as_str());
+        let lookup_ref: &dyn CacheKeyRef = &lookup;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(lookup_ref) {
+            if entry.inserted.elapsed() < self.ttl(entry.info.is_some()) {
+                return Some(entry.info.clone());
+            }
+            cache.pop(lookup_ref);
+        }
+        None
+    }
+
+    async fn query(&self, index: usize, path: &StorePath) -> InflightResult {
+        loop {
+            if let Some(cached) = self.lookup_cached(index, path) {
+                return Ok(cached);
+            }
+
+            // Singleflight coalescing: join an identical in-flight query if one
+            // is already active, or become the leader for `(index, path)`.
+            enum Role {
+                Leader(watch::Sender<Option<InflightResult>>, CacheKey),
+                Follower(watch::Receiver<Option<InflightResult>>),
+            }
+
+            let role = {
+                let lookup = CacheKeyLookup(index, path.as_str());
+                let lookup_ref: &dyn CacheKeyRef = &lookup;
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                // Double-check cache under lock ordering to avoid races after leader finish.
+                if let Some(cached) = self.lookup_cached(index, path) {
+                    return Ok(cached);
                 }
-                cache.pop(&key);
+                if let Some(rx) = inflight.get(lookup_ref) {
+                    Role::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    let key = CacheKey(index, path.clone());
+                    inflight.insert(key.clone(), rx);
+                    Role::Leader(tx, key)
+                }
+            };
+
+            match role {
+                Role::Follower(mut rx) => {
+                    if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                    }
+                    // Leader was cancelled/dropped before delivering a result; retry.
+                    continue;
+                }
+                Role::Leader(tx, key) => {
+                    let _guard = InflightGuard {
+                        inflight: &self.inflight,
+                        key: Some(key.clone()),
+                    };
+                    let base = &self.config.substituters[index];
+                    let res = match format!("{base}/{}.narinfo", path.hash_part()).parse::<Uri>() {
+                        Err(e) => Err(e.to_string()),
+                        Ok(uri) => {
+                            let _permit = self
+                                .permits
+                                .acquire()
+                                .await
+                                .expect("client never closes permits");
+                            match timeout(self.config.request_timeout, self.fetch(uri, path)).await
+                            {
+                                Ok(inner) => inner,
+                                Err(_) => Err("narinfo request timed out".into()),
+                            }
+                        }
+                    };
+                    if let Ok(ref info) = res {
+                        if self.config.cache_capacity != 0 && !self.ttl(info.is_some()).is_zero() {
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .put(
+                                    key,
+                                    Entry {
+                                        inserted: Instant::now(),
+                                        info: info.clone(),
+                                    },
+                                );
+                        }
+                    }
+                    let _ = tx.send(Some(res.clone()));
+                    return res;
+                }
             }
         }
-        let base = &self.config.substituters[index];
-        let uri = format!("{base}/{}.narinfo", path.hash_part())
-            .parse::<Uri>()
-            .map_err(|e| e.to_string())?;
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .expect("client never closes permits");
-        let info = timeout(self.config.request_timeout, self.fetch(uri, path))
-            .await
-            .map_err(|_| "narinfo request timed out")??;
-        if self.config.cache_capacity != 0 && !self.ttl(info.is_some()).is_zero() {
-            self.cache.lock().unwrap().put(
-                key,
-                Entry {
-                    inserted: Instant::now(),
-                    info: info.clone(),
-                },
-            );
-        }
-        Ok(info)
     }
 
     async fn fetch(&self, uri: Uri, path: &StorePath) -> Result<Option<Arc<NarInfo>>, String> {
@@ -227,29 +359,43 @@ impl NarInfoClient {
     /// Download a verified NAR from `hit.substituter` and stream it directly
     /// into `unpack_nar` inside `target_store_dir`, verifying transport and
     /// signed NAR hashes on the fly without intermediate temp files.
+    ///
+    /// Enforces same-origin URL validation against `hit.substituter` to prevent
+    /// SSRF via unsigned `NarInfo.url`, and uses an async bounded Tokio channel
+    /// so slow unpackers never block or starve `current_thread` Tokio runtimes.
     pub async fn download_and_unpack(
         &self,
         hit: &NarInfoHit,
         target_store_dir: &Path,
         dedup: Deduplication,
     ) -> Result<PathBuf, String> {
+        self.download_and_unpack_with(hit, target_store_dir, dedup, |reader, info, dir, dedup| {
+            unpack_nar(reader, info, dir, dedup)
+        })
+        .await
+    }
+
+    pub(crate) async fn download_and_unpack_with<F>(
+        &self,
+        hit: &NarInfoHit,
+        target_store_dir: &Path,
+        dedup: Deduplication,
+        unpack_fn: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnOnce(Box<dyn Read + Send>, &NarInfo, &Path, Deduplication) -> io::Result<PathBuf>
+            + Send
+            + 'static,
+    {
         let dest = target_store_dir.join(hit.info.path.base_name());
         if std::fs::symlink_metadata(&dest).is_ok() {
             return Ok(dest);
         }
-        let url_str = if hit.info.url.starts_with("http://") || hit.info.url.starts_with("https://")
-        {
-            hit.info.url.clone()
-        } else {
-            format!(
-                "{}/{}",
-                hit.substituter.trim_end_matches('/'),
-                hit.info.url.trim_start_matches('/')
-            )
-        };
-        let uri = url_str
-            .parse::<Uri>()
-            .map_err(|e| format!("invalid NAR URL '{url_str}': {e}"))?;
+
+        // Validate unsigned `NarInfo.url` against SSRF / cross-origin / traversal attacks.
+        let uri = hit.info.resolve_http_url(&hit.substituter)?;
+        let url_str = uri.to_string();
+
         let _permit = self
             .permits
             .acquire()
@@ -266,16 +412,19 @@ impl NarInfoClient {
             ));
         }
 
-        let (tx, rx) = mpsc::sync_channel::<Result<Bytes, String>>(8);
+        // Use async `tokio::sync::mpsc::channel` (`.await` on producer,
+        // `blocking_recv` in blocking unpacker) so unpack backpressure NEVER
+        // blocks a single-threaded Tokio runtime.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(8);
         let info = Arc::clone(&hit.info);
         let store_dir = target_store_dir.to_path_buf();
         let unpack_task = tokio::task::spawn_blocking(move || {
-            let reader = ChannelReader {
+            let reader = Box::new(ChannelReader {
                 rx,
                 buf: Bytes::new(),
                 pos: 0,
-            };
-            unpack_nar(reader, &info, &store_dir, dedup)
+            });
+            unpack_fn(reader, &info, &store_dir, dedup)
         });
 
         let mut body = response.into_body();
@@ -284,20 +433,20 @@ impl NarInfoClient {
             match timeout(self.config.request_timeout, body.frame()).await {
                 Err(_) => {
                     let msg = format!("timed out streaming NAR '{url_str}'");
-                    let _ = tx.send(Err(msg.clone()));
+                    let _ = tx.send(Err(msg.clone())).await;
                     send_err = Some(msg);
                     break;
                 }
                 Ok(None) => break,
                 Ok(Some(Err(e))) => {
                     let msg = format!("reading NAR stream '{url_str}': {e}");
-                    let _ = tx.send(Err(msg.clone()));
+                    let _ = tx.send(Err(msg.clone())).await;
                     send_err = Some(msg);
                     break;
                 }
                 Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
-                        if !data.is_empty() && tx.send(Ok(data)).is_err() {
+                        if !data.is_empty() && tx.send(Ok(data)).await.is_err() {
                             break;
                         }
                     }
@@ -390,13 +539,13 @@ struct ChannelReader {
 impl Read for ChannelReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(Ok(chunk)) => {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
                     self.buf = chunk;
                     self.pos = 0;
                 }
-                Ok(Err(msg)) => return Err(io::Error::other(msg)),
-                Err(_) => return Ok(0),
+                Some(Err(msg)) => return Err(io::Error::other(msg)),
+                None => return Ok(0),
             }
         }
         let avail = &self.buf[self.pos..];

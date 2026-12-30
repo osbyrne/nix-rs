@@ -1,20 +1,26 @@
-//! Native Nix store garbage collection: GC root discovery, transitive live
-//! closure marking, reverse-topological deletion with SQLite referential
-//! integrity checks, and safe physical tree removal.
+//! Native Nix store garbage collection: advisory exclusive `gc.lock`, GC root
+//! discovery, CSR `StoreGraph` transitive live marking, single-pass Tarjan SCC
+//! reverse-topological decomposition, crash-safe `.trash/` move-before-commit,
+//! batched SQLite deletions, and safe physical tree removal.
 
-use crate::{
-    topo_sort_paths, LocalStoreReader, StoreConfig, StoreError, StoreHash, StoreResult,
-    ValidPathInfo, DEFAULT_STATE_DIR,
-};
-use nix_rs_core::{StorePath, DEFAULT_STORE_DIR};
+use crate::graph::{PathId, StoreGraph};
+use crate::layout::{detect_external_refs_table, StoreLayout};
+use crate::util::{lexical_normalize, sql_placeholders};
+use crate::{LocalStoreReader, StoreConfig, StoreError, StoreResult};
+use nix_rs_core::StorePath;
 use rusqlite::{params_from_iter, Connection, TransactionBehavior};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+/// Maximum dead paths deleted per SQLite transaction. Kept <= 250 so the
+/// `reference IN (?,...) AND referrer NOT IN (?,...)` guard stays well below
+/// SQLite's bind-parameter limit (999).
+const GC_DB_BATCH_SIZE: usize = 250;
 
 /// Configuration for running garbage collection on a local Nix store.
 #[derive(Clone, Debug)]
@@ -23,7 +29,7 @@ pub struct GcConfig {
     pub store_dir: String,
     /// Physical filesystem directory holding store objects.
     pub physical_store_dir: PathBuf,
-    /// Store state directory holding `db/db.sqlite`, `gcroots/`, `profiles/`, `temproots/`.
+    /// Store state directory holding `db/db.sqlite`, `gc.lock`, `gcroots/`, `profiles/`, `temproots/`.
     pub state_dir: PathBuf,
     /// Optional additional GC root files, symlinks, or directories to protect.
     pub extra_roots: Vec<PathBuf>,
@@ -49,19 +55,20 @@ impl GcConfig {
     /// Build configuration from `NIX_STORE_DIR` / `NIX_STATE_DIR` environment
     /// variables (defaulting to `/nix/store` and `/nix/var/nix`).
     pub fn from_env() -> Self {
-        let store_dir = env::var("NIX_STORE_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_STORE_DIR.to_owned());
-        let state_dir = env::var_os("NIX_STATE_DIR")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR));
-        let physical_store_dir = PathBuf::from(&store_dir);
+        Self::from_layout(StoreLayout::from_env())
+    }
+
+    /// Build configuration for a local chroot store rooted at `root`.
+    pub fn with_root(root: &Path, store_dir: Option<String>) -> Self {
+        Self::from_layout(StoreLayout::with_root(root, store_dir))
+    }
+
+    /// Build configuration from a unified [`StoreLayout`].
+    pub fn from_layout(layout: StoreLayout) -> Self {
         Self {
-            store_dir,
-            physical_store_dir,
-            state_dir,
+            store_dir: layout.store_dir,
+            physical_store_dir: layout.physical_store_dir,
+            state_dir: layout.state_dir,
             extra_roots: Vec::new(),
             dry_run: false,
             max_freed: None,
@@ -71,21 +78,13 @@ impl GcConfig {
         }
     }
 
-    /// Build configuration for a local chroot store rooted at `root`.
-    pub fn with_root(root: &Path, store_dir: Option<String>) -> Self {
-        let store_dir = store_dir.unwrap_or_else(|| DEFAULT_STORE_DIR.to_owned());
-        let rel_store = store_dir.trim_start_matches('/');
-        Self {
-            physical_store_dir: root.join(rel_store),
-            state_dir: root.join("nix/var/nix"),
-            store_dir,
-            extra_roots: Vec::new(),
-            dry_run: false,
-            max_freed: None,
-            keep_derivations: false,
-            keep_outputs: false,
-            prune_dead_auto_roots: true,
-        }
+    /// Derive the [`StoreLayout`] corresponding to this GC configuration.
+    pub fn layout(&self) -> StoreLayout {
+        StoreLayout::new(
+            self.store_dir.clone(),
+            self.physical_store_dir.clone(),
+            self.state_dir.clone(),
+        )
     }
 
     /// Path to the store's SQLite database.
@@ -115,9 +114,7 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
     if s.is_empty() {
         return Err("empty size value".into());
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_part, unit_part) = s.split_at(split);
     if num_part.is_empty() {
         return Err(format!("invalid size '{raw}'"));
@@ -145,9 +142,7 @@ pub fn discover_gc_roots(config: &GcConfig) -> StoreResult<BTreeSet<StorePath>> 
     Ok(roots)
 }
 
-fn discover_roots_internal(
-    config: &GcConfig,
-) -> StoreResult<(BTreeSet<StorePath>, Vec<PathBuf>)> {
+fn discover_roots_internal(config: &GcConfig) -> StoreResult<(BTreeSet<StorePath>, Vec<PathBuf>)> {
     let mut roots = BTreeSet::new();
     let mut dead_auto_links = Vec::new();
 
@@ -172,7 +167,13 @@ fn discover_roots_internal(
 
     let profiles_dir = config.state_dir.join("profiles");
     if profiles_dir.is_dir() {
-        scan_root_tree(&profiles_dir, None, &matcher, &mut roots, &mut dead_auto_links)?;
+        scan_root_tree(
+            &profiles_dir,
+            None,
+            &matcher,
+            &mut roots,
+            &mut dead_auto_links,
+        )?;
     }
 
     let temproots_dir = config.state_dir.join("temproots");
@@ -234,28 +235,6 @@ fn extract_under_prefix(store_dir: &str, prefix: &Path, candidate: &Path) -> Opt
         return None;
     }
     StorePath::parse_in(store_dir, &format!("{store_dir}/{base}")).ok()
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if out.file_name().is_some() {
-                    out.pop();
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else {
-        out
-    }
 }
 
 fn resolve_symlink_to_store_path(
@@ -383,11 +362,17 @@ fn scan_temproots(
 /// Run garbage collection on the configured local Nix store.
 ///
 /// Guarantees:
+/// - Acquires an exclusive advisory `flock` on `<state_dir>/gc.lock` during
+///   non-dry-run collection so concurrent `copy`/`realize`/`import_paths`
+///   writers cannot race with GC.
 /// - Never deletes any discovered live GC root or any path in its transitive
 ///   `Refs` closure.
-/// - Deletes dead registered paths in reverse topological order (dependents
-///   before dependencies) and verifies zero live SQLite `Refs` point to a path
-///   before removing it.
+/// - Uses a compact CSR [`StoreGraph`] with single-pass iterative Tarjan SCC
+///   decomposition in reverse-topological order (dependents before
+///   dependencies).
+/// - Crash-safe deletion: moves dead paths into `<physical_store_dir>/.trash/`
+///   before committing batched SQLite deletions (restoring from `.trash` if the
+///   commit fails), then unlinks trashed entries after commit.
 /// - In `dry_run` mode, opens SQLite read-only and never modifies files or rows.
 pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
     if config.dry_run && config.max_freed.is_some() {
@@ -396,85 +381,49 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
         ));
     }
 
+    let layout = config.layout();
+    let _gc_lock = if config.dry_run {
+        None
+    } else {
+        Some(layout.lock_exclusive()?)
+    };
+
     let (roots, dead_auto_links) = discover_roots_internal(config)?;
     let db_path = config.db_path();
 
-    // Load the complete path/reference graph from SQLite (or empty if DB absent).
-    let (all_infos, id_by_path) = if db_path.exists() {
+    // Load the store graph directly into CSR layout (`PathId(u32)`).
+    let (graph, mut rw_conn, has_external_refs) = if db_path.exists() {
         if config.dry_run {
             let reader = LocalStoreReader::open(StoreConfig::new(&config.store_dir, &db_path))?;
-            let infos = reader.query_all_valid_path_infos()?;
-            (infos, HashMap::new())
+            let g = reader.load_graph()?;
+            (g, None, false)
         } else {
             let conn = open_rw_connection(&db_path)?;
-            load_graph_rw(&conn, &config.store_dir)?
+            let has_ext = detect_external_refs_table(&conn)?;
+            let g = StoreGraph::load_from_sqlite(&conn, &config.store_dir)?;
+            (g, Some(conn), has_ext)
         }
     } else {
-        (BTreeMap::new(), HashMap::new())
+        (StoreGraph::empty(), None, false)
     };
 
-    // Build reverse-deriver index if keep_outputs is enabled.
-    let mut outputs_by_deriver: HashMap<StorePath, Vec<StorePath>> = HashMap::new();
-    if config.keep_outputs {
-        for info in all_infos.values() {
-            if let Some(drv) = &info.deriver {
-                outputs_by_deriver
-                    .entry(drv.clone())
-                    .or_default()
-                    .push(info.path.clone());
-            }
+    // Map discovered roots into `PathId`s and mark the transitive live closure in O(|V|+|E|).
+    let root_ids: Vec<PathId> = roots.iter().filter_map(|r| graph.find(r)).collect();
+    let live_mask = graph.mark_live(&root_ids, config.keep_derivations, config.keep_outputs);
+
+    // Build `live_paths` report set (all live DB paths plus any root absent from DB).
+    let mut live_paths: BTreeSet<StorePath> = roots.clone();
+    for (idx, &is_live) in live_mask.iter().enumerate() {
+        if is_live {
+            live_paths.insert(graph.path(PathId(idx as u32)).clone());
         }
     }
 
-    // Mark phase: compute full transitive live set starting from all GC roots.
-    let mut live: BTreeSet<StorePath> = BTreeSet::new();
-    let mut queue: VecDeque<StorePath> = VecDeque::new();
-    for root in &roots {
-        if live.insert(root.clone()) {
-            queue.push_back(root.clone());
-        }
-    }
+    // Single-pass Tarjan SCC decomposition of dead nodes in reverse-topological order.
+    let dead_mask: Vec<bool> = live_mask.iter().map(|&l| !l).collect();
+    let dead_sccs = graph.reverse_topo_sccs(&dead_mask);
 
-    while let Some(sp) = queue.pop_front() {
-        if let Some(info) = all_infos.get(&sp) {
-            for r in &info.references {
-                if live.insert(r.clone()) {
-                    queue.push_back(r.clone());
-                }
-            }
-            if config.keep_derivations {
-                if let Some(drv) = &info.deriver {
-                    if live.insert(drv.clone()) {
-                        queue.push_back(drv.clone());
-                    }
-                }
-            }
-            if config.keep_outputs {
-                if let Some(outs) = outputs_by_deriver.get(&sp) {
-                    for out in outs {
-                        if live.insert(out.clone()) {
-                            queue.push_back(out.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Build dead registered subgraph and sort in reverse topological order
-    // (dependents before dependencies) so SQLite `ON DELETE RESTRICT` holds.
-    let mut dead_infos: BTreeMap<StorePath, ValidPathInfo> = BTreeMap::new();
-    for (sp, info) in &all_infos {
-        if !live.contains(sp) {
-            dead_infos.insert(sp.clone(), info.clone());
-        }
-    }
-
-    // Group dead paths into strongly connected components so mutual cycles in
-    // dead subgraphs are deleted atomically while preserving reverse-topo order.
-    let dead_batches = reverse_topo_sccs(&dead_infos);
-
-    // Also discover orphaned unregistered store paths in `physical_store_dir`.
+    // Discover orphaned unregistered store paths in `physical_store_dir`.
     let mut unregistered_dead: Vec<StorePath> = Vec::new();
     if config.physical_store_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&config.physical_store_dir) {
@@ -490,7 +439,7 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
                 else {
                     continue;
                 };
-                if !live.contains(&sp) && !all_infos.contains_key(&sp) {
+                if !live_paths.contains(&sp) && graph.find(&sp).is_none() {
                     unregistered_dead.push(sp);
                 }
             }
@@ -500,19 +449,20 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
 
     let mut report = GcReport {
         roots,
-        live_paths: live.clone(),
+        live_paths,
         deleted_paths: Vec::new(),
         bytes_freed: 0,
         dry_run: config.dry_run,
     };
 
     if config.dry_run {
-        for batch in dead_batches {
-            for sp in batch {
+        for scc in dead_sccs {
+            for pid in scc {
+                let sp = graph.path(pid);
                 let phys = config.physical_store_dir.join(sp.base_name());
-                let size = physical_size_or_nar(&phys, dead_infos.get(&sp).map(|i| i.nar_size));
+                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
                 report.bytes_freed = report.bytes_freed.saturating_add(size);
-                report.deleted_paths.push(sp);
+                report.deleted_paths.push(sp.clone());
             }
         }
         for sp in unregistered_dead {
@@ -524,15 +474,18 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
         return Ok(report);
     }
 
-    let mut conn = if db_path.exists() {
-        Some(open_rw_connection(&db_path)?)
-    } else {
-        None
-    };
+    // Prepare crash-safe trash directory and sweep any leftover entries from a prior crash.
+    let trash_dir = layout.trash_dir();
+    if trash_dir.exists() {
+        sweep_trash_dir(&trash_dir);
+    }
 
     let mut reached_max = false;
 
-    for batch in dead_batches {
+    // Group dead SCCs into SQLite deletion batches (never splitting an SCC and
+    // preserving reverse-topological order so dependents precede dependencies).
+    let mut scc_idx = 0usize;
+    while scc_idx < dead_sccs.len() {
         if let Some(limit) = config.max_freed {
             if report.bytes_freed >= limit {
                 reached_max = true;
@@ -540,28 +493,131 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
             }
         }
 
-        // Double-check invariant: NEVER delete anything in `live`.
-        if batch.iter().any(|sp| report.live_paths.contains(sp)) {
-            continue;
-        }
+        // Accumulate consecutive SCCs into a single DB batch.
+        let mut batch_sccs: Vec<&[PathId]> = Vec::new();
+        let mut batch_len = 0usize;
+        let mut projected_bytes = report.bytes_freed;
 
-        if let Some(conn) = conn.as_mut() {
-            let ids: Vec<i64> = batch
+        while scc_idx < dead_sccs.len() {
+            let scc = &dead_sccs[scc_idx];
+            if batch_len > 0 && batch_len + scc.len() > GC_DB_BATCH_SIZE {
+                break;
+            }
+            if let Some(limit) = config.max_freed {
+                if batch_len > 0 && projected_bytes >= limit {
+                    break;
+                }
+            }
+            // Double-check invariant: NEVER delete anything in `live_paths`.
+            if scc
                 .iter()
-                .filter_map(|sp| id_by_path.get(sp).copied())
-                .collect();
-            if !ids.is_empty() && !delete_db_batch_if_unreferenced(conn, &ids)? {
-                // A live or remaining referrer still points to this batch; skip safely.
+                .any(|&pid| report.live_paths.contains(graph.path(pid)))
+            {
+                scc_idx += 1;
                 continue;
+            }
+            for &pid in scc {
+                let sp = graph.path(pid);
+                let phys = config.physical_store_dir.join(sp.base_name());
+                let sz = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
+                projected_bytes = projected_bytes.saturating_add(sz);
+            }
+            batch_sccs.push(scc.as_slice());
+            batch_len += scc.len();
+            scc_idx += 1;
+
+            if let Some(limit) = config.max_freed {
+                if projected_bytes >= limit {
+                    break;
+                }
             }
         }
 
-        for sp in batch {
-            let phys = config.physical_store_dir.join(sp.base_name());
-            let size = physical_size_or_nar(&phys, dead_infos.get(&sp).map(|i| i.nar_size));
-            remove_path_force(&phys)?;
-            report.bytes_freed = report.bytes_freed.saturating_add(size);
-            report.deleted_paths.push(sp);
+        if batch_sccs.is_empty() {
+            continue;
+        }
+
+        let flat_pids: Vec<PathId> = batch_sccs.iter().flat_map(|s| s.iter().copied()).collect();
+        let db_ids: Vec<i64> = flat_pids.iter().map(|&pid| graph.db_id(pid)).collect();
+
+        // Try deleting the entire chunk in a single atomic transaction; if an
+        // unexpected external referrer blocks the whole chunk, fall back to
+        // individual SCCs within the chunk so unreferenced SCCs still succeed.
+        let deletable_pids = if let Some(conn) = rw_conn.as_mut() {
+            if check_db_batch_unreferenced(conn, &db_ids)? {
+                vec![flat_pids]
+            } else {
+                // Fall back to per-SCC checks within this chunk.
+                let mut ok_groups = Vec::new();
+                for scc in batch_sccs {
+                    let scc_ids: Vec<i64> = scc.iter().map(|&pid| graph.db_id(pid)).collect();
+                    if check_db_batch_unreferenced(conn, &scc_ids)? {
+                        ok_groups.push(scc.to_vec());
+                    }
+                }
+                ok_groups
+            }
+        } else {
+            vec![flat_pids]
+        };
+
+        for group in deletable_pids {
+            if group.is_empty() {
+                continue;
+            }
+            // Compute sizes before moving to trash.
+            let mut items: Vec<(PathId, StorePath, PathBuf, PathBuf, u64)> =
+                Vec::with_capacity(group.len());
+            for pid in group {
+                let sp = graph.path(pid).clone();
+                let phys = config.physical_store_dir.join(sp.base_name());
+                let trashed = trash_dir.join(sp.base_name());
+                let size = physical_size_or_nar(&phys, Some(graph.nar_size(pid)));
+                items.push((pid, sp, phys, trashed, size));
+            }
+
+            // Step 1: Atomically move dead paths into `.trash/` BEFORE DB commit.
+            ensure_trash_dir(&trash_dir)?;
+            let mut moved: Vec<(PathBuf, PathBuf, Option<u32>)> = Vec::with_capacity(items.len());
+            let mut move_err: Option<io::Error> = None;
+            for (_, _, phys, trashed, _) in &items {
+                match move_to_trash(phys, trashed) {
+                    Ok(Some(orig_mode)) => moved.push((phys.clone(), trashed.clone(), orig_mode)),
+                    Ok(None) => {} // already absent on disk
+                    Err(e) => {
+                        move_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = move_err {
+                rollback_from_trash(&moved);
+                return Err(StoreError::Io(err));
+            }
+
+            // Step 2: Commit batched SQLite deletion. If commit fails or an
+            // external referrer appeared, restore moved paths from `.trash/`.
+            if let Some(conn) = rw_conn.as_mut() {
+                let ids: Vec<i64> = items.iter().map(|(pid, _, _, _, _)| graph.db_id(*pid)).collect();
+                match delete_db_batch_if_unreferenced(conn, &ids, has_external_refs) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        rollback_from_trash(&moved);
+                        continue;
+                    }
+                    Err(err) => {
+                        rollback_from_trash(&moved);
+                        return Err(err);
+                    }
+                }
+            }
+
+            // Step 3: DB commit succeeded — permanently unlink trashed paths.
+            for (_, sp, _, trashed, size) in items {
+                remove_path_force(&trashed)?;
+                report.bytes_freed = report.bytes_freed.saturating_add(size);
+                report.deleted_paths.push(sp);
+            }
         }
     }
 
@@ -577,11 +633,18 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
             }
             let phys = config.physical_store_dir.join(sp.base_name());
             let size = physical_size_or_nar(&phys, None);
-            remove_path_force(&phys)?;
+            ensure_trash_dir(&trash_dir)?;
+            let trashed = trash_dir.join(sp.base_name());
+            if move_to_trash(&phys, &trashed)?.is_some() {
+                remove_path_force(&trashed)?;
+            }
             report.bytes_freed = report.bytes_freed.saturating_add(size);
             report.deleted_paths.push(sp);
         }
     }
+
+    // Remove `.trash/` directory if empty.
+    let _ = fs::remove_dir(&trash_dir);
 
     if config.prune_dead_auto_roots {
         for link in dead_auto_links {
@@ -592,6 +655,69 @@ pub fn collect_garbage(config: &GcConfig) -> StoreResult<GcReport> {
     Ok(report)
 }
 
+fn ensure_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    if !trash_dir.is_dir() {
+        fs::create_dir_all(trash_dir)?;
+        let _ = fs::set_permissions(trash_dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Atomically move `phys` into `trashed` (`<store>/.trash/<base>`).
+/// Returns `Ok(None)` if `phys` was already absent, or `Ok(Some(orig_dir_mode))`
+/// if moved (with `Some(mode)` recording the original directory mode when a
+/// read-only directory was temporarily made writable for cross-parent `rename`).
+fn move_to_trash(phys: &Path, trashed: &Path) -> io::Result<Option<Option<u32>>> {
+    let meta = match fs::symlink_metadata(phys) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if fs::symlink_metadata(trashed).is_ok() {
+        remove_path_force(trashed)?;
+    }
+    let orig_dir_mode = if meta.file_type().is_dir() {
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o200 == 0 {
+            fs::set_permissions(phys, fs::Permissions::from_mode(mode | 0o700))?;
+            Some(mode)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match fs::rename(phys, trashed) {
+        Ok(()) => Ok(Some(orig_dir_mode)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            if let Some(mode) = orig_dir_mode {
+                let _ = fs::set_permissions(phys, fs::Permissions::from_mode(mode));
+            }
+            Err(e)
+        }
+    }
+}
+
+fn rollback_from_trash(moved: &[(PathBuf, PathBuf, Option<u32>)]) {
+    for (orig, trashed, orig_dir_mode) in moved.iter().rev() {
+        if fs::rename(trashed, orig).is_ok() {
+            if let Some(mode) = orig_dir_mode {
+                let _ = fs::set_permissions(orig, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+}
+
+fn sweep_trash_dir(trash_dir: &Path) {
+    let Ok(entries) = fs::read_dir(trash_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let _ = remove_path_force(&entry.path());
+    }
+}
+
 fn open_rw_connection(db_path: &Path) -> StoreResult<Connection> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -599,93 +725,32 @@ fn open_rw_connection(db_path: &Path) -> StoreResult<Connection> {
     Ok(conn)
 }
 
-fn load_graph_rw(
-    conn: &Connection,
-    store_dir: &str,
-) -> StoreResult<(BTreeMap<StorePath, ValidPathInfo>, HashMap<StorePath, i64>)> {
-    let mut stmt = conn.prepare(
-        "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca \
-         FROM ValidPaths",
-    )?;
-    let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::new();
-    let mut id_by_path: HashMap<StorePath, i64> = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let path_str: String = row.get(1)?;
-        let path = StorePath::parse_in(store_dir, &path_str)?;
-        let hash_str: String = row.get(2)?;
-        let nar_hash = StoreHash::parse(&hash_str).map_err(StoreError::InvalidData)?;
-        let registration_time: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
-        let deriver_raw: Option<String> = row.get(4)?;
-        let deriver = match deriver_raw.as_deref() {
-            Some(s) if !s.is_empty() => Some(StorePath::parse_in(store_dir, s)?),
-            _ => None,
-        };
-        let nar_size: u64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u64;
-        let ultimate: bool = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
-        let sigs_raw: Option<String> = row.get(7)?;
-        let signatures: BTreeSet<String> = sigs_raw
-            .as_deref()
-            .map(|s| s.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default();
-        let ca_raw: Option<String> = row.get(8)?;
-        let ca = match ca_raw.as_deref() {
-            Some(s) if !s.is_empty() => {
-                Some(crate::ContentAddress::parse(s).map_err(StoreError::InvalidData)?)
-            }
-            _ => None,
-        };
-
-        id_by_path.insert(path.clone(), id);
-        by_id.insert(
-            id,
-            ValidPathInfo {
-                path,
-                nar_hash,
-                nar_size,
-                registration_time,
-                deriver,
-                references: BTreeSet::new(),
-                ultimate,
-                signatures,
-                ca,
-                provenance: None,
-                has_provenance_field: false,
-            },
-        );
+fn check_db_batch_unreferenced(conn: &Connection, ids: &[i64]) -> StoreResult<bool> {
+    if ids.is_empty() {
+        return Ok(true);
     }
-    drop(rows);
-    drop(stmt);
-
-    let id_to_path: HashMap<i64, StorePath> = by_id
-        .iter()
-        .map(|(&id, info)| (id, info.path.clone()))
-        .collect();
-    let mut ref_stmt = conn.prepare("SELECT referrer, reference FROM Refs")?;
-    let mut ref_rows = ref_stmt.query([])?;
-    while let Some(row) = ref_rows.next()? {
-        let referrer: i64 = row.get(0)?;
-        let reference: i64 = row.get(1)?;
-        if let Some(ref_path) = id_to_path.get(&reference) {
-            if let Some(info) = by_id.get_mut(&referrer) {
-                info.references.insert(ref_path.clone());
-            }
-        }
-    }
-
-    let infos = by_id
-        .into_values()
-        .map(|info| (info.path.clone(), info))
-        .collect();
-    Ok((infos, id_by_path))
+    let ph = sql_placeholders(ids.len());
+    let check_sql = format!(
+        "SELECT COUNT(*) FROM Refs WHERE reference IN ({ph}) AND referrer NOT IN ({ph})"
+    );
+    let mut check_params = Vec::with_capacity(ids.len() * 2);
+    check_params.extend_from_slice(ids);
+    check_params.extend_from_slice(ids);
+    let ext_referrers: i64 = conn.query_row(&check_sql, params_from_iter(check_params), |r| {
+        r.get(0)
+    })?;
+    Ok(ext_referrers == 0)
 }
 
-/// Atomically delete `ids` from `Refs` and `ValidPaths` ONLY IF zero referrers
-/// outside `ids` reference any id in `ids`.
-fn delete_db_batch_if_unreferenced(conn: &mut Connection, ids: &[i64]) -> StoreResult<bool> {
+/// Atomically delete `ids` from `Refs`, `ExternalRefs` (when present), and
+/// `ValidPaths` ONLY IF zero referrers outside `ids` reference any id in `ids`.
+fn delete_db_batch_if_unreferenced(
+    conn: &mut Connection,
+    ids: &[i64],
+    has_external_refs: bool,
+) -> StoreResult<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let ph = placeholders(ids.len());
+    let ph = sql_placeholders(ids.len());
 
     // Safety guard: verify no external referrer points to any path in `ids`.
     let check_sql = format!(
@@ -705,13 +770,7 @@ fn delete_db_batch_if_unreferenced(conn: &mut Connection, ids: &[i64]) -> StoreR
     let del_refs_sql = format!("DELETE FROM Refs WHERE referrer IN ({ph})");
     tx.execute(&del_refs_sql, params_from_iter(ids.iter()))?;
 
-    // Clear auxiliary ExternalRefs table if present.
-    let has_ext: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ExternalRefs'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_ext > 0 {
+    if has_external_refs {
         let del_ext_sql = format!("DELETE FROM ExternalRefs WHERE referrer IN ({ph})");
         tx.execute(&del_ext_sql, params_from_iter(ids.iter()))?;
     }
@@ -721,114 +780,6 @@ fn delete_db_batch_if_unreferenced(conn: &mut Connection, ids: &[i64]) -> StoreR
 
     tx.commit()?;
     Ok(true)
-}
-
-fn placeholders(n: usize) -> String {
-    let mut s = String::with_capacity(n.saturating_mul(2));
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('?');
-    }
-    s
-}
-
-/// Compute strongly connected components of `dead_infos` in reverse-topological
-/// order (dependent components BEFORE dependency components).
-///
-/// For acyclic graphs (the common case), every batch has length 1 and matches
-/// `topo_sort_paths(dead_infos).into_iter().rev()`.
-fn reverse_topo_sccs(dead_infos: &BTreeMap<StorePath, ValidPathInfo>) -> Vec<Vec<StorePath>> {
-    if dead_infos.is_empty() {
-        return Vec::new();
-    }
-    let paths: Vec<StorePath> = dead_infos.keys().cloned().collect();
-    let idx_by_path: HashMap<&StorePath, usize> =
-        paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
-    let n = paths.len();
-
-    let adj: Vec<Vec<usize>> = paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            dead_infos[p]
-                .references
-                .iter()
-                .filter_map(|r| idx_by_path.get(r).copied())
-                .filter(|&j| j != i)
-                .collect()
-        })
-        .collect();
-
-    // Iterative Tarjan's SCC algorithm: Tarjan emits SCCs in reverse
-    // post-order of dependencies (sinks/dependencies first, roots/dependents last),
-    // so reversing the SCC list gives dependents BEFORE dependencies!
-    let mut index_counter = 0usize;
-    let mut indices = vec![usize::MAX; n];
-    let mut lowlink = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack = Vec::new();
-    let mut sccs: Vec<Vec<StorePath>> = Vec::new();
-
-    for start in 0..n {
-        if indices[start] != usize::MAX {
-            continue;
-        }
-        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
-        indices[start] = index_counter;
-        lowlink[start] = index_counter;
-        index_counter += 1;
-        tarjan_stack.push(start);
-        on_stack[start] = true;
-
-        while let Some((u, edge_idx)) = call_stack.last_mut() {
-            let u = *u;
-            if *edge_idx < adj[u].len() {
-                let v = adj[u][*edge_idx];
-                *edge_idx += 1;
-                if indices[v] == usize::MAX {
-                    indices[v] = index_counter;
-                    lowlink[v] = index_counter;
-                    index_counter += 1;
-                    tarjan_stack.push(v);
-                    on_stack[v] = true;
-                    call_stack.push((v, 0));
-                } else if on_stack[v] {
-                    lowlink[u] = lowlink[u].min(indices[v]);
-                }
-            } else {
-                call_stack.pop();
-                if let Some(&(parent, _)) = call_stack.last() {
-                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
-                }
-                if lowlink[u] == indices[u] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = tarjan_stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(paths[w].clone());
-                        if w == u {
-                            break;
-                        }
-                    }
-                    comp.sort();
-                    sccs.push(comp);
-                }
-            }
-        }
-    }
-
-    // If all SCCs are singletons, align exact order with reverse `topo_sort_paths`.
-    if sccs.iter().all(|c| c.len() == 1) {
-        return topo_sort_paths(dead_infos)
-            .into_iter()
-            .rev()
-            .map(|p| vec![p])
-            .collect();
-    }
-
-    sccs.reverse();
-    sccs
 }
 
 fn physical_size_or_nar(path: &Path, nar_size: Option<u64>) -> u64 {

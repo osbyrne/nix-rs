@@ -1,4 +1,4 @@
-use super::{Deduplication, BLOCK};
+use super::{BufPool, Deduplication, BLOCK};
 use lru::LruCache;
 use ring::digest::{self, Context, SHA256};
 use std::fs::{self, File, Permissions};
@@ -23,9 +23,17 @@ impl FileJob {
         executable: bool,
         size: u64,
         contents: &mut dyn Read,
+        pool: &BufPool,
     ) -> io::Result<()> {
-        let mut first = vec![0; size.min(BLOCK as u64) as usize];
-        contents.read_exact(&mut first)?;
+        let first_len = size.min(BLOCK as u64) as usize;
+        let mut first = if first_len == 0 {
+            Vec::new()
+        } else {
+            pool.take(first_len)
+        };
+        if first_len > 0 {
+            contents.read_exact(&mut first)?;
+        }
         let mut remaining = size - first.len() as u64;
         // Identical files always reach the same worker. This hash is only
         // for routing. Sharing requires a full SHA-256 and matching mode.
@@ -48,7 +56,8 @@ impl FileJob {
         writer.send(job).map_err(|_| io::ErrorKind::BrokenPipe)?;
         if let Some(tx) = tx {
             while remaining > 0 {
-                let mut chunk = vec![0; remaining.min(BLOCK as u64) as usize];
+                let take_len = remaining.min(BLOCK as u64) as usize;
+                let mut chunk = pool.take(take_len);
                 contents.read_exact(&mut chunk)?;
                 remaining -= chunk.len() as u64;
                 tx.send(chunk).map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -69,12 +78,38 @@ fn write_file(path: &Path, executable: bool, bytes: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
+/// Returns true if an error from `Deduplication::Reflink` indicates the
+/// underlying filesystem does not support reflinks/clones, allowing the worker
+/// to permanently disable further reflink probes for the remainder of the import.
+fn is_reflink_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    if let Some(raw) = err.raw_os_error() {
+        let errno = rustix::io::Errno::from_raw_os_error(raw);
+        if matches!(
+            errno,
+            rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NOTTY
+                | rustix::io::Errno::XDEV
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOSYS
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn write_files(
     jobs: Receiver<FileJob>,
     dedup: Deduplication,
     scratch: &Path,
+    pool: &BufPool,
 ) -> io::Result<()> {
     let mut seen = LruCache::<([u8; 32], bool), PathBuf>::new(NonZeroUsize::new(4096).unwrap());
+    let mut reflink_supported = true;
+
     for FileJob {
         path,
         executable,
@@ -82,10 +117,18 @@ pub(super) fn write_files(
         rest,
     } in jobs
     {
-        if dedup == Deduplication::None {
+        let effective_dedup = if dedup == Deduplication::Reflink && !reflink_supported {
+            Deduplication::None
+        } else {
+            dedup
+        };
+
+        if effective_dedup == Deduplication::None {
             let mut file = write_file(&path, executable, &first)?;
+            pool.recycle(first);
             for chunk in rest.into_iter().flatten() {
                 file.write_all(&chunk)?;
+                pool.recycle(chunk);
             }
             continue;
         }
@@ -97,19 +140,34 @@ pub(super) fn write_files(
             let mut file = write_file(&path, executable, &first)?;
             let mut hash = Context::new(&SHA256);
             hash.update(&first);
+            pool.recycle(first);
             for chunk in chunks {
                 file.write_all(&chunk)?;
                 hash.update(&chunk);
+                pool.recycle(chunk);
             }
             hash.finish()
         } else {
-            digest::digest(&SHA256, &first)
-        };
-        let key = (hash.as_ref().try_into().unwrap(), executable);
-        let Some(source) = seen.get(&key) else {
-            if !streamed {
+            let h = digest::digest(&SHA256, &first);
+            let key = (h.as_ref().try_into().unwrap(), executable);
+            let Some(source) = seen.get(&key) else {
+                write_file(&path, executable, &first)?;
+                pool.recycle(first);
+                seen.put(key, path);
+                continue;
+            };
+            if let Err(err) = effective_dedup.try_share(source, &path) {
+                if effective_dedup == Deduplication::Reflink && is_reflink_unsupported(&err) {
+                    reflink_supported = false;
+                }
                 write_file(&path, executable, &first)?;
             }
+            pool.recycle(first);
+            continue;
+        };
+
+        let key = (hash.as_ref().try_into().unwrap(), executable);
+        let Some(source) = seen.get(&key) else {
             seen.put(key, path);
             continue;
         };
@@ -117,11 +175,14 @@ pub(super) fn write_files(
         if streamed {
             // clonefile requires a nonexistent destination. Keep the streamed
             // file as the fallback rather than deleting and re-copying it.
-            if dedup.try_share(source, scratch).is_ok() {
-                fs::rename(scratch, &path)?;
+            match effective_dedup.try_share(source, scratch) {
+                Ok(()) => fs::rename(scratch, &path)?,
+                Err(err) => {
+                    if effective_dedup == Deduplication::Reflink && is_reflink_unsupported(&err) {
+                        reflink_supported = false;
+                    }
+                }
             }
-        } else if dedup.try_share(source, &path).is_err() {
-            write_file(&path, executable, &first)?;
         }
     }
     Ok(())
@@ -137,6 +198,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let scratch = dir.path().join("busy");
         fs::write(&scratch, "occupied")?;
+        let pool = BufPool::new();
         let (tx, rx) = sync_channel(2);
         let bytes = vec![42; BLOCK + 1];
         for name in ["first", "second"] {
@@ -146,10 +208,11 @@ mod tests {
                 true,
                 bytes.len() as u64,
                 &mut bytes.as_slice(),
+                &pool,
             )?;
         }
         drop(tx);
-        write_files(rx, Deduplication::Reflink, &scratch)?;
+        write_files(rx, Deduplication::Reflink, &scratch, &pool)?;
         let second = dir.path().join("second");
         assert_eq!(fs::read(&second)?, bytes);
         assert_eq!(second.metadata()?.mode() & 0o777, 0o555);

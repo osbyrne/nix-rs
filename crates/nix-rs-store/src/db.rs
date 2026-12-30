@@ -12,8 +12,10 @@
 //! - Pools idle connections in a `Mutex<Vec<Connection>>` while performing all
 //!   connection opens and SQL queries completely outside the pool lock.
 
-use crate::path_info::{ContentAddress, StoreHash, ValidPathInfo};
-use nix_rs_core::{StorePath, StorePathError, DEFAULT_STORE_DIR};
+use crate::graph::StoreGraph;
+use crate::path_info::{ContentAddress, ValidPathInfo};
+use crate::util::sql_placeholders;
+use nix_rs_core::{Hash, StorePath, StorePathError, DEFAULT_STORE_DIR};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, Row, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -201,7 +203,9 @@ fn configure_connection(conn: &Connection, busy_timeout: Duration) -> rusqlite::
     Ok(())
 }
 
-fn open_readonly_connection(config: &StoreConfig) -> StoreResult<Connection> {
+/// Returns `(connection, is_immutable)`. Connections opened with `immutable=1`
+/// must NEVER be pooled because SQLite assumes the file cannot change on disk.
+fn open_readonly_connection(config: &StoreConfig) -> StoreResult<(Connection, bool)> {
     if !config.db_path.exists() {
         return Err(StoreError::DbNotFound(config.db_path.clone()));
     }
@@ -216,7 +220,7 @@ fn open_readonly_connection(config: &StoreConfig) -> StoreResult<Connection> {
             configure_connection(&conn, config.busy_timeout)?;
             // Probe that the DB is readable (e.g. WAL -shm mapping works).
             match conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(())) {
-                Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(conn),
+                Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok((conn, false)),
                 Err(e)
                     if matches!(
                         e.sqlite_error_code(),
@@ -224,12 +228,12 @@ fn open_readonly_connection(config: &StoreConfig) -> StoreResult<Connection> {
                     ) && wal_file_is_empty_or_absent(&config.db_path) =>
                 {
                     // Read-only directory without a `-shm` file and no pending
-                    // WAL frames: safe to fall back to `immutable=1`.
+                    // WAL frames: safe for a single unpooled `immutable=1` read.
                     drop(conn);
                     let imm_uri = format!("file:{encoded}?mode=ro&immutable=1");
                     let imm = Connection::open_with_flags(&imm_uri, flags)?;
                     configure_connection(&imm, config.busy_timeout)?;
-                    Ok(imm)
+                    Ok((imm, true))
                 }
                 Err(e) => Err(StoreError::Sqlite(e)),
             }
@@ -243,7 +247,7 @@ fn open_readonly_connection(config: &StoreConfig) -> StoreResult<Connection> {
             let imm_uri = format!("file:{encoded}?mode=ro&immutable=1");
             let imm = Connection::open_with_flags(&imm_uri, flags)?;
             configure_connection(&imm, config.busy_timeout)?;
-            Ok(imm)
+            Ok((imm, true))
         }
         Err(e) => Err(StoreError::Sqlite(e)),
     }
@@ -311,25 +315,32 @@ impl LocalStoreReader {
         self.busy_retries.load(Ordering::Relaxed)
     }
 
-    fn checkout(&self) -> StoreResult<Connection> {
+    fn checkout(&self) -> StoreResult<(Connection, bool)> {
         let pooled = {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             guard.pop()
         };
         match pooled {
-            Some(conn) => Ok(conn),
+            Some(conn) => Ok((conn, false)),
             None => self.retry_op(|| open_readonly_connection(&self.config)),
         }
     }
 
-    fn checkin(&self, conn: Connection) {
-        if self.config.max_idle_connections == 0 {
+    fn checkin(&self, conn: Connection, is_immutable: bool) {
+        if is_immutable || self.config.max_idle_connections == 0 {
+            // Never pool `immutable=1` connections: SQLite skips change detection
+            // on immutable connections, so pooling them causes stale reads.
             return;
         }
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < self.config.max_idle_connections {
             guard.push(conn);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_connection_count(&self) -> usize {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     fn retry_op<T>(&self, mut op: impl FnMut() -> StoreResult<T>) -> StoreResult<T> {
@@ -355,10 +366,10 @@ impl LocalStoreReader {
         let policy = self.config.retry_policy;
         let mut attempt = 0u32;
         loop {
-            let mut conn = self.checkout()?;
+            let (mut conn, is_immutable) = self.checkout()?;
             match f(&mut conn) {
                 Ok(val) => {
-                    self.checkin(conn);
+                    self.checkin(conn, is_immutable);
                     return Ok(val);
                 }
                 Err(err) if err.is_busy() && attempt < policy.max_retries => {
@@ -372,7 +383,7 @@ impl LocalStoreReader {
                 Err(err) => {
                     // Only return to pool if not in an active transaction.
                     if conn.is_autocommit() {
-                        self.checkin(conn);
+                        self.checkin(conn, is_immutable);
                     }
                     return Err(err);
                 }
@@ -457,7 +468,7 @@ impl LocalStoreReader {
             let mut by_id: HashMap<i64, ValidPathInfo> = HashMap::with_capacity(paths.len());
 
             for chunk in paths.chunks(SQL_CHUNK_SIZE) {
-                let placeholders = placeholders(chunk.len());
+                let placeholders = sql_placeholders(chunk.len());
                 let sql = format!("SELECT {select} FROM ValidPaths WHERE path IN ({placeholders})");
                 let mut stmt = tx.prepare(&sql)?;
                 let mut rows = stmt.query(params_from_iter(chunk.iter().map(StorePath::as_str)))?;
@@ -470,7 +481,7 @@ impl LocalStoreReader {
             if !by_id.is_empty() {
                 let ids: Vec<i64> = by_id.keys().copied().collect();
                 for chunk in ids.chunks(SQL_CHUNK_SIZE) {
-                    let placeholders = placeholders(chunk.len());
+                    let placeholders = sql_placeholders(chunk.len());
                     let sql = format!(
                         "SELECT r.referrer, v.path FROM Refs r \
                          JOIN ValidPaths v ON r.reference = v.id \
@@ -513,7 +524,7 @@ impl LocalStoreReader {
             let mut edges: Vec<(i64, i64)> = Vec::new();
 
             for chunk in roots.chunks(SQL_CHUNK_SIZE) {
-                let ph = placeholders(chunk.len());
+                let ph = sql_placeholders(chunk.len());
                 let nodes_sql = format!(
                     "WITH RECURSIVE closure(id) AS (\
                          SELECT id FROM ValidPaths WHERE path IN ({ph}) \
@@ -533,7 +544,7 @@ impl LocalStoreReader {
             if !by_id.is_empty() {
                 let ids: Vec<i64> = by_id.keys().copied().collect();
                 for chunk in ids.chunks(SQL_CHUNK_SIZE) {
-                    let ph = placeholders(chunk.len());
+                    let ph = sql_placeholders(chunk.len());
                     let edges_sql = format!(
                         "SELECT referrer, reference FROM Refs WHERE referrer IN ({ph})"
                     );
@@ -609,6 +620,16 @@ impl LocalStoreReader {
             Ok(by_id.into_values().map(|i| (i.path.clone(), i)).collect())
         })
     }
+
+    /// Load the complete store reference graph directly into a compact CSR
+    /// [`StoreGraph`] inside a single read-only transaction.
+    pub fn load_graph(&self) -> StoreResult<StoreGraph> {
+        let store_dir = self.config.store_dir.clone();
+        self.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            StoreGraph::load_from_sqlite(&tx, &store_dir)
+        })
+    }
 }
 
 fn valid_paths_select_cols(alias: &str, has_provenance: bool) -> String {
@@ -627,17 +648,6 @@ fn valid_paths_select_cols(alias: &str, has_provenance: bool) -> String {
     }
 }
 
-fn placeholders(n: usize) -> String {
-    let mut s = String::with_capacity(n.saturating_mul(2));
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('?');
-    }
-    s
-}
-
 fn parse_valid_path_row(
     row: &Row<'_>,
     store_dir: &str,
@@ -648,7 +658,7 @@ fn parse_valid_path_row(
     let path = StorePath::parse_in(store_dir, &path_str)?;
 
     let hash_str: String = row.get(2)?;
-    let nar_hash = StoreHash::parse(&hash_str).map_err(StoreError::InvalidData)?;
+    let nar_hash = Hash::parse_nix(None, &hash_str).map_err(StoreError::InvalidData)?;
 
     let registration_time: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
 
@@ -696,4 +706,56 @@ fn parse_valid_path_row(
             has_provenance_field: has_provenance,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StoreDbWriter;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn immutable_fallback_connections_are_never_pooled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("ro-db");
+        let db_path = db_dir.join("db.sqlite");
+        {
+            let writer = StoreDbWriter::open(&db_path).unwrap();
+            // Switch to DELETE journal mode and checkpoint so no -wal/-shm exists.
+            writer
+                .connection()
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        // Normal writable dir pools the read-only connection.
+        {
+            let reader = LocalStoreReader::open(StoreConfig::new("/nix/store", &db_path)).unwrap();
+            let _ = reader.query_all_valid_paths().unwrap();
+            assert_eq!(reader.idle_connection_count(), 1);
+        }
+        // Switch back to WAL, checkpoint & remove -shm/-wal, then make directory read-only
+        // so opening `?mode=ro` fails with READONLY/CANTOPEN and falls back to `immutable=1`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = fs::remove_file(db_dir.join("db.sqlite-shm"));
+        let _ = fs::remove_file(db_dir.join("db.sqlite-wal"));
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let reader = LocalStoreReader::open(StoreConfig::new("/nix/store", &db_path)).unwrap();
+        let _ = reader.query_all_valid_paths().unwrap();
+        // If running as non-root, the read-only dir forces `immutable=1` which MUST NOT be pooled.
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert_eq!(
+                reader.idle_connection_count(),
+                0,
+                "immutable=1 connections must never be pooled"
+            );
+        }
+
+        // Restore permissions for TempDir cleanup.
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }

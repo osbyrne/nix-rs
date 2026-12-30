@@ -1,17 +1,18 @@
 //! Native Nix `nix-store --serve` wire protocol client and server for SSH store
-//! copy (`ssh://` / `ssh-ng://`).
+//! copy (`ssh://` / `ssh-ng://`) and the local `nix-rs daemon`.
 //!
 //! Speaks the standard Nix serve binary protocol (`SERVE_MAGIC_1 = 0x390c9deb`,
 //! `SERVE_MAGIC_2 = 0x5452eecb`, protocol version `0x0206`) over any `Read + Write`
-//! byte stream (such as an `ssh` subprocess or an in-memory pipe in tests).
+//! byte stream (such as an `ssh` subprocess, a Unix socket, or an in-memory pipe).
 
-use crate::{ContentAddress, LocalStoreReader, StoreConfig, StoreHash, ValidPathInfo};
+use crate::gc::remove_path_force;
+use crate::layout::{StoreDbWriter, StoreLayout};
+use crate::util::{publish_noclobber, verify_on_disk_nar, Sha256BoundedReader, Sha256Writer};
+use crate::{ContentAddress, LocalStoreReader, ValidPathInfo};
 use nix_rs_core::{
     nar::{self, Event as NarEvent},
     Hash, StorePath, DEFAULT_STORE_DIR,
 };
-use ring::digest::{Context, SHA256};
-use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
@@ -20,7 +21,6 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SERVE_MAGIC_1: u64 = 0x390c_9deb;
 pub const SERVE_MAGIC_2: u64 = 0x5452_eecb;
@@ -37,6 +37,43 @@ const CMD_QUERY_CLOSURE: u64 = 7;
 // response omits registration time, ultimate and provenance.
 const CMD_STORE_DIR: u64 = 0x5253_0001;
 const CMD_FULL_INFOS: u64 = 0x5253_0002;
+
+const ZERO_PAD: [u8; 8] = [0u8; 8];
+const NAR_COPY_BUF: usize = 64 * 1024;
+
+/// Security and resource bounds enforced when decoding untrusted wire frames
+/// and NAR payloads on `ssh_serve` and `nix-rs daemon` sessions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServeLimits {
+    /// Maximum number of elements allowed in a single wire string set.
+    pub max_string_set_count: usize,
+    /// Maximum cumulative payload bytes allowed across all strings in one set.
+    pub max_string_set_bytes: usize,
+    /// Maximum byte length of a single wire string (outside NAR streams).
+    pub max_string_bytes: usize,
+    /// Maximum uncompressed NAR payload size accepted per store object.
+    pub max_nar_bytes: u64,
+    /// Maximum directory nesting depth inside an imported/dumped NAR.
+    pub max_nar_depth: usize,
+    /// Maximum total filesystem nodes (dirs + files + symlinks) inside a NAR.
+    pub max_nar_items: usize,
+    /// Maximum store paths accepted in a single `CMD_IMPORT_PATHS` request.
+    pub max_import_paths: usize,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            max_string_set_count: 100_000,
+            max_string_set_bytes: 32 * 1024 * 1024,
+            max_string_bytes: 1024 * 1024,
+            max_nar_bytes: 8 * 1024 * 1024 * 1024, // 8 GiB
+            max_nar_depth: 512,
+            max_nar_items: 1_000_000,
+            max_import_paths: 100_000,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum PathQuery {
@@ -59,8 +96,6 @@ impl PathQuery {
         .map_err(|e| e.to_string())
     }
 }
-
-const ZERO_PAD: [u8; 8] = [0u8; 8];
 
 /// Options for spawning an SSH transport session to a remote Nix store.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,11 +212,21 @@ pub struct ServeClient<R: Read, W: Write> {
     reader: R,
     writer: W,
     server_version: u64,
+    limits: ServeLimits,
 }
 
 impl<R: Read, W: Write> ServeClient<R, W> {
-    /// Perform the Nix serve protocol handshake.
-    pub fn handshake(mut reader: R, mut writer: W) -> Result<Self, String> {
+    /// Perform the Nix serve protocol handshake with default wire limits.
+    pub fn handshake(reader: R, writer: W) -> Result<Self, String> {
+        Self::handshake_with_limits(reader, writer, ServeLimits::default())
+    }
+
+    /// Perform the Nix serve protocol handshake with explicit wire limits.
+    pub fn handshake_with_limits(
+        mut reader: R,
+        mut writer: W,
+        limits: ServeLimits,
+    ) -> Result<Self, String> {
         write_u64(&mut writer, SERVE_MAGIC_1)?;
         write_u64(&mut writer, SERVE_PROTOCOL_VERSION)?;
         writer
@@ -204,6 +249,7 @@ impl<R: Read, W: Write> ServeClient<R, W> {
             reader,
             writer,
             server_version,
+            limits,
         })
     }
 
@@ -224,7 +270,7 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         write_string_set(&mut self.writer, paths.iter().map(StorePath::as_str))?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
-        let raw = read_string_set(&mut self.reader)?;
+        let raw = read_string_set(&mut self.reader, &self.limits)?;
         raw.into_iter()
             .map(|s| StorePath::parse_in(store_dir, &s).map_err(|e| e.to_string()))
             .collect()
@@ -247,7 +293,7 @@ impl<R: Read, W: Write> ServeClient<R, W> {
     pub fn daemon_store_dir(&mut self) -> Result<String, String> {
         write_u64(&mut self.writer, CMD_STORE_DIR)?;
         self.writer.flush().map_err(|e| e.to_string())?;
-        read_str(&mut self.reader)
+        read_bounded_str(&mut self.reader, 4096)
     }
 
     /// Fetch metadata in one consistent snapshot, including fields omitted
@@ -278,19 +324,26 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         full: bool,
     ) -> Result<BTreeMap<StorePath, ValidPathInfo>, String> {
         let mut infos = BTreeMap::new();
+        let limits = self.limits;
         loop {
-            let path_str = read_str(&mut self.reader)?;
+            let path_str = read_bounded_str(&mut self.reader, 4096)?;
             if path_str.is_empty() {
                 break;
             }
+            if infos.len() >= limits.max_string_set_count {
+                return Err(format!(
+                    "serve response exceeded max path info count ({})",
+                    limits.max_string_set_count
+                ));
+            }
             let path = StorePath::parse_in(store_dir, &path_str).map_err(|e| e.to_string())?;
-            let deriver_str = read_str(&mut self.reader)?;
+            let deriver_str = read_bounded_str(&mut self.reader, 4096)?;
             let deriver = if deriver_str.is_empty() {
                 None
             } else {
                 Some(StorePath::parse_in(store_dir, &deriver_str).map_err(|e| e.to_string())?)
             };
-            let refs_raw = read_string_set(&mut self.reader)?;
+            let refs_raw = read_string_set(&mut self.reader, &limits)?;
             let mut references = BTreeSet::new();
             for r in refs_raw {
                 references.insert(StorePath::parse_in(store_dir, &r).map_err(|e| e.to_string())?);
@@ -299,27 +352,25 @@ impl<R: Read, W: Write> ServeClient<R, W> {
             let nar_size = read_u64(&mut self.reader)?;
 
             let (nar_hash, ca, signatures) = if self.server_version >= 0x0204 {
-                let hash_str = read_str(&mut self.reader)?;
+                let hash_str = read_bounded_str(&mut self.reader, 512)?;
                 let nar_hash = if hash_str.is_empty() {
-                    StoreHash::new("sha256", vec![0u8; 32])?
+                    Hash::Sha256([0u8; 32])
                 } else {
-                    StoreHash::parse(&hash_str)?
+                    Hash::parse_nix(None, &hash_str)?
                 };
-                let ca_str = read_str(&mut self.reader)?;
+                let ca_str = read_bounded_str(&mut self.reader, 512)?;
                 let ca = if ca_str.is_empty() {
                     None
                 } else {
                     Some(ContentAddress::parse(&ca_str)?)
                 };
                 let sigs: BTreeSet<String> =
-                    read_string_set(&mut self.reader)?.into_iter().collect();
+                    read_string_set(&mut self.reader, &limits)?
+                        .into_iter()
+                        .collect();
                 (nar_hash, ca, sigs)
             } else {
-                (
-                    StoreHash::new("sha256", vec![0u8; 32])?,
-                    None,
-                    BTreeSet::new(),
-                )
+                (Hash::Sha256([0u8; 32]), None, BTreeSet::new())
             };
 
             let mut info = ValidPathInfo {
@@ -340,7 +391,8 @@ impl<R: Read, W: Write> ServeClient<R, W> {
                 info.ultimate = read_u64(&mut self.reader)? != 0;
                 info.has_provenance_field = read_u64(&mut self.reader)? != 0;
                 if info.has_provenance_field && read_u64(&mut self.reader)? != 0 {
-                    info.provenance = Some(read_str(&mut self.reader)?);
+                    info.provenance =
+                        Some(read_bounded_str(&mut self.reader, limits.max_string_bytes)?);
                 }
             }
             infos.insert(info.path.clone(), info);
@@ -359,7 +411,7 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         write_string_set(&mut self.writer, roots.iter().map(StorePath::as_str))?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
-        let raw = read_string_set(&mut self.reader)?;
+        let raw = read_string_set(&mut self.reader, &self.limits)?;
         raw.into_iter()
             .map(|s| StorePath::parse_in(store_dir, &s).map_err(|e| e.to_string()))
             .collect()
@@ -371,21 +423,30 @@ impl<R: Read, W: Write> ServeClient<R, W> {
         &mut self,
         path: &StorePath,
         sink: &mut dyn Write,
-    ) -> Result<(StoreHash, u64), String> {
+    ) -> Result<(Hash, u64), String> {
         write_u64(&mut self.writer, CMD_DUMP_STORE_PATH)?;
         write_str(&mut self.writer, path.as_str())?;
         self.writer.flush().map_err(|e| e.to_string())?;
 
-        let mut hasher = HashingWriter {
-            inner: sink,
-            hash: Context::new(&SHA256),
-            bytes: 0,
-        };
-        copy_single_nar(&mut self.reader, &mut hasher)
+        let mut hasher = Sha256Writer::new(sink);
+        copy_single_nar(&mut self.reader, &mut hasher, &self.limits)
             .map_err(|e| format!("streaming NAR for '{path}': {e}"))?;
-        let digest = hasher.hash.finish();
-        let hash = StoreHash::new("sha256", digest.as_ref().to_vec())?;
-        Ok((hash, hasher.bytes))
+        Ok(hasher.finish())
+    }
+
+    /// Stream a single store object's NAR directly onto disk at `dest_root`
+    /// via `nar::decode_one` in O(1) RAM (no full-NAR buffering), returning
+    /// `(sha256_hash, nar_size)` without reading past the NAR boundary.
+    pub fn dump_store_path_into_dir(
+        &mut self,
+        path: &StorePath,
+        dest_root: &Path,
+    ) -> Result<(Hash, u64), String> {
+        write_u64(&mut self.writer, CMD_DUMP_STORE_PATH)?;
+        write_str(&mut self.writer, path.as_str())?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+
+        decode_nar_and_hash_with_limits(&mut self.reader, dest_root, &self.limits)
     }
 
     /// Push a sequence of store objects to the remote store via `CMD_IMPORT_PATHS`.
@@ -435,16 +496,28 @@ pub fn serve_local_store(
     writer: &mut impl Write,
 ) -> Result<(), String> {
     let store = ServeStore::open(root, store_dir, allow_write)?;
-    serve_session(&store, allow_write, reader, writer)
+    serve_session_with_limits(&store, allow_write, &ServeLimits::default(), reader, writer)
+}
+
+/// Serve a local Nix store with custom wire/NAR limits (useful for tests and hardened daemons).
+pub fn serve_local_store_with_limits(
+    root: Option<&Path>,
+    store_dir: &str,
+    allow_write: bool,
+    limits: &ServeLimits,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let store = ServeStore::open(root, store_dir, allow_write)?;
+    serve_session_with_limits(&store, allow_write, limits, reader, writer)
 }
 
 /// Shared between socket sessions. SQLite reads use the existing independent
 /// connection pool. Only the publication phase of imports holds the writer.
 pub(crate) struct ServeStore {
-    config: StoreConfig,
-    physical: PathBuf,
+    layout: StoreLayout,
     db: OnceLock<LocalStoreReader>,
-    writer: Option<Mutex<Connection>>,
+    writer: Option<Mutex<StoreDbWriter>>,
 }
 
 impl ServeStore {
@@ -461,23 +534,24 @@ impl ServeStore {
         {
             return Err("expected a canonical absolute store directory".into());
         }
-        let physical = match root {
-            Some(root) => root.join(store_dir.trim_start_matches('/')),
-            None => PathBuf::from(store_dir),
-        };
-        let config = match root {
-            Some(root) => StoreConfig::with_root(root, Some(store_dir.to_owned())),
-            None => StoreConfig::new(store_dir, StoreConfig::from_env().db_path),
+        let layout = match root {
+            Some(root) => StoreLayout::with_root(root, Some(store_dir.to_owned())),
+            None => {
+                let mut l = StoreLayout::from_env();
+                l.store_dir = store_dir.to_owned();
+                l.physical_store_dir = PathBuf::from(store_dir);
+                l
+            }
         };
         let writer = if write {
-            fs::create_dir_all(&physical).map_err(|e| format!("creating store directory: {e}"))?;
-            Some(Mutex::new(open_or_init_store_db(&config.db_path)?))
+            fs::create_dir_all(&layout.physical_store_dir)
+                .map_err(|e| format!("creating store directory: {e}"))?;
+            Some(Mutex::new(layout.open_writer().map_err(|e| e.to_string())?))
         } else {
             None
         };
         let store = Self {
-            config,
-            physical,
+            layout,
             db: OnceLock::new(),
             writer,
         };
@@ -490,26 +564,27 @@ impl ServeStore {
     fn reader(&self) -> Result<Option<&LocalStoreReader>, String> {
         if self.db.get().is_none()
             && self
-                .config
-                .db_path
+                .layout
+                .db_path()
                 .try_exists()
                 .map_err(|e| e.to_string())?
         {
-            let reader = LocalStoreReader::open(self.config.clone()).map_err(|e| e.to_string())?;
+            let reader = self.layout.open_reader().map_err(|e| e.to_string())?;
             let _ = self.db.set(reader);
         }
         Ok(self.db.get())
     }
 }
 
-pub(crate) fn serve_session(
+pub(crate) fn serve_session_with_limits(
     store: &ServeStore,
     allow_write: bool,
+    limits: &ServeLimits,
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<(), String> {
-    let store_dir = store.config.store_dir.as_str();
-    let physical_store_dir = &store.physical;
+    let store_dir = store.layout.store_dir.as_str();
+    let physical_store_dir = &store.layout.physical_store_dir;
     let magic = read_u64(reader)?;
     if magic != SERVE_MAGIC_1 {
         return Err(format!("invalid client serve magic 0x{magic:x}"));
@@ -530,7 +605,7 @@ pub(crate) fn serve_session(
             CMD_QUERY_VALID_PATHS => {
                 let _lock = read_u64(reader)?;
                 let _substitute = read_u64(reader)?;
-                let requested = read_paths(reader)?;
+                let requested = read_paths(reader, limits)?;
                 let parsed: Vec<StorePath> = requested
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
@@ -561,7 +636,7 @@ pub(crate) fn serve_session(
                     2 => PathQuery::All,
                     _ => return Err("unknown metadata query".into()),
                 };
-                let requested = read_paths(reader)?;
+                let requested = read_paths(reader, limits)?;
                 let parsed: Vec<StorePath> = requested
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
@@ -583,7 +658,8 @@ pub(crate) fn serve_session(
                                     info.nar_hash.to_base32()
                                 ),
                             )?;
-                            write_str(writer, info.ca.as_ref().map_or("", ContentAddress::as_raw))?;
+                            let ca_str = info.ca.map(|c| c.to_nix_string()).unwrap_or_default();
+                            write_str(writer, &ca_str)?;
                             write_string_set(writer, info.signatures.iter().map(String::as_str))?;
                         }
                         if full {
@@ -626,30 +702,47 @@ pub(crate) fn serve_session(
                     if more == 0 {
                         break;
                     }
+                    if imported.len() >= limits.max_import_paths {
+                        cleanup_staged_dirs(&mut staged);
+                        return Err(format!(
+                            "importPaths exceeded maximum path count ({})",
+                            limits.max_import_paths
+                        ));
+                    }
                     let stage = tempfile::Builder::new()
                         .prefix(".nix-rs-serve-imp-")
                         .tempdir_in(physical_store_dir)
                         .map_err(|e| format!("creating staging dir: {e}"))?;
                     let staged_root = stage.path().join("root");
 
-                    let (nar_hash, nar_size) = decode_nar_and_hash(reader, &staged_root)?;
+                    let (nar_hash, nar_size) =
+                        match decode_nar_and_hash_with_limits(reader, &staged_root, limits) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = remove_path_force(&staged_root);
+                                cleanup_staged_dirs(&mut staged);
+                                return Err(e);
+                            }
+                        };
 
                     let magic = read_u64(reader)?;
                     if magic != EXPORT_MAGIC {
+                        let _ = remove_path_force(&staged_root);
+                        cleanup_staged_dirs(&mut staged);
                         return Err(format!(
                             "invalid export magic 0x{magic:x} (expected 0x{EXPORT_MAGIC:x})"
                         ));
                     }
-                    let path_str = read_str(reader)?;
+                    let path_str = read_bounded_str(reader, 4096)?;
                     let sp =
                         StorePath::parse_in(store_dir, &path_str).map_err(|e| e.to_string())?;
-                    let refs_raw = read_string_set(reader)?;
+                    let refs_raw = read_string_set(reader, limits)?;
                     let mut references = BTreeSet::new();
                     for r in refs_raw {
                         references
                             .insert(StorePath::parse_in(store_dir, &r).map_err(|e| e.to_string())?);
                     }
-                    let deriver_str = read_str(reader)?;
+                    let deriver_str = read_bounded_str(reader, 4096)?;
                     let deriver = if deriver_str.is_empty() {
                         None
                     } else {
@@ -660,7 +753,7 @@ pub(crate) fn serve_session(
                     };
                     let has_sig = read_u64(reader)?;
                     if has_sig != 0 {
-                        let _legacy_sig = read_str(reader)?;
+                        let _legacy_sig = read_bounded_str(reader, limits.max_string_bytes)?;
                     }
 
                     staged.push(stage);
@@ -680,41 +773,42 @@ pub(crate) fn serve_session(
                 }
 
                 if !imported.is_empty() {
-                    // No socket I/O while holding the single writer lock.
-                    let mut conn = db.lock().map_err(|_| "store writer poisoned")?;
+                    // Hold shared `gc.lock` and writer lock during publication + DB commit.
+                    let _gc_lock = store.layout.lock_shared().map_err(|e| e.to_string())?;
+                    let mut db_writer = db.lock().map_err(|_| "store writer poisoned")?;
                     for (stage, info) in staged.iter().zip(&imported) {
                         let dest = physical_store_dir.join(info.path.base_name());
-                        match fs::symlink_metadata(&dest) {
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                                fs::rename(stage.path().join("root"), &dest)
-                                    .map_err(|e| format!("publishing '{}': {e}", dest.display()))?;
+                        let staged_root = stage.path().join("root");
+                        match publish_noclobber(&staged_root, &dest) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // Destination already existed: verify its NAR hash before accepting!
+                                let _ = remove_path_force(&staged_root);
+                                verify_on_disk_nar(
+                                    &dest,
+                                    Some(info.nar_hash),
+                                    Some(info.nar_size),
+                                )?;
                             }
-                            Err(e) => return Err(e.to_string()),
-                            Ok(_) => {
-                                let mut hash = HashingWriter {
-                                    inner: &mut io::sink(),
-                                    hash: Context::new(&SHA256),
-                                    bytes: 0,
-                                };
-                                nar::encode(&dest, &mut hash).map_err(|e| e.to_string())?;
-                                if hash.hash.finish().as_ref() != info.nar_hash.as_bytes() {
-                                    return Err(format!(
-                                        "conflicting contents for '{}'",
-                                        info.path
-                                    ));
-                                }
+                            Err(e) => {
+                                let _ = remove_path_force(&staged_root);
+                                cleanup_staged_dirs(&mut staged);
+                                return Err(format!("publishing '{}': {e}", dest.display()));
                             }
                         }
                     }
-                    register_valid_paths_in_sqlite(&mut conn, &imported)?;
+                    db_writer
+                        .register_valid_paths(&imported)
+                        .map_err(|e| e.to_string())?;
                 }
+                cleanup_staged_dirs(&mut staged);
 
                 write_u64(writer, 1)?;
                 writer.flush().map_err(|e| e.to_string())?;
             }
             CMD_QUERY_CLOSURE => {
                 let _include_outputs = read_u64(reader)?;
-                let roots_raw = read_paths(reader)?;
+                let roots_raw = read_paths(reader, limits)?;
                 let roots: Vec<StorePath> = roots_raw
                     .iter()
                     .filter_map(|s| StorePath::parse_in(store_dir, s).ok())
@@ -738,197 +832,49 @@ pub(crate) fn serve_session(
     Ok(())
 }
 
-/// Open or create a Nix-compatible SQLite store database at `db_path`.
-pub(crate) fn open_or_init_store_db(db_path: &Path) -> Result<Connection, String> {
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("creating db directory '{}': {e}", parent.display()))?;
+fn cleanup_staged_dirs(staged: &mut Vec<tempfile::TempDir>) {
+    for dir in staged.drain(..) {
+        let root = dir.path().join("root");
+        let _ = remove_path_force(&root);
     }
-    let conn = Connection::open(db_path)
-        .map_err(|e| format!("opening SQLite db '{}': {e}", db_path.display()))?;
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| format!("setting busy_timeout: {e}"))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS ValidPaths (
-             id               integer primary key autoincrement not null,
-             path             text unique not null,
-             hash             text not null,
-             registrationTime integer not null,
-             deriver          text,
-             narSize          integer,
-             ultimate         integer,
-             sigs             text,
-             ca               text
-         );
-         CREATE TABLE IF NOT EXISTS Refs (
-             referrer  integer not null,
-             reference integer not null,
-             primary key (referrer, reference),
-             foreign key (referrer) references ValidPaths(id) on delete cascade,
-             foreign key (reference) references ValidPaths(id) on delete restrict
-         );
-         CREATE INDEX IF NOT EXISTS IndexReferrer on Refs(referrer);
-         CREATE INDEX IF NOT EXISTS IndexReference on Refs(reference);
-         CREATE TABLE IF NOT EXISTS ExternalRefs (
-             referrer       integer not null,
-             reference_path text not null,
-             primary key (referrer, reference_path),
-             foreign key (referrer) references ValidPaths(id) on delete cascade
-         );",
-    )
-    .map_err(|e| format!("initializing SQLite store schema: {e}"))?;
-    Ok(conn)
 }
 
-/// Register a batch of `ValidPathInfo` records atomically in SQLite (two-pass
-/// so forward references and self-references resolve cleanly).
-pub(crate) fn register_valid_paths_in_sqlite(
-    conn: &mut Connection,
-    entries: &[ValidPathInfo],
-) -> Result<(), String> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("starting SQLite transaction: {e}"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    let mut ids = Vec::with_capacity(entries.len());
-    for info in entries {
-        let hash_field = format!("{}:{}", info.nar_hash.algorithm(), info.nar_hash.to_hex());
-        let deriver_field = info.deriver.as_ref().map(|d| d.as_str().to_owned());
-        let reg_time = if info.registration_time > 0 {
-            info.registration_time
-        } else {
-            now
-        };
-        let sigs_field = if info.signatures.is_empty() {
-            None
-        } else {
-            Some(
-                info.signatures
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        };
-        let ca_field = info.ca.as_ref().map(|c| c.as_raw().to_owned());
-        let ultimate_int: i64 = i64::from(info.ultimate);
-
-        tx.execute(
-            "INSERT INTO ValidPaths
-                (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(path) DO UPDATE SET
-                hash = excluded.hash,
-                registrationTime = excluded.registrationTime,
-                deriver = COALESCE(excluded.deriver, ValidPaths.deriver),
-                narSize = excluded.narSize,
-                ultimate = MAX(ValidPaths.ultimate, excluded.ultimate),
-                sigs = COALESCE(excluded.sigs, ValidPaths.sigs),
-                ca = COALESCE(excluded.ca, ValidPaths.ca)",
-            params![
-                info.path.as_str(),
-                hash_field,
-                reg_time,
-                deriver_field,
-                info.nar_size as i64,
-                ultimate_int,
-                sigs_field,
-                ca_field,
-            ],
-        )
-        .map_err(|e| format!("inserting ValidPaths '{}': {e}", info.path))?;
-
-        let id: i64 = tx
-            .query_row(
-                "SELECT id FROM ValidPaths WHERE path = ?1",
-                [info.path.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("fetching ValidPaths id: {e}"))?;
-        ids.push(id);
-    }
-
-    for (info, referrer_id) in entries.iter().zip(ids) {
-        tx.execute("DELETE FROM Refs WHERE referrer = ?1", [referrer_id])
-            .map_err(|e| format!("clearing Refs: {e}"))?;
-        let has_ext: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ExternalRefs'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if has_ext > 0 {
-            tx.execute(
-                "DELETE FROM ExternalRefs WHERE referrer = ?1",
-                [referrer_id],
-            )
-            .map_err(|e| format!("clearing ExternalRefs: {e}"))?;
-        }
-        for ref_path in &info.references {
-            let ref_id: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM ValidPaths WHERE path = ?1",
-                    [ref_path.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("looking up reference '{ref_path}': {e}"))?;
-            if let Some(ref_id) = ref_id {
-                tx.execute(
-                    "INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)",
-                    params![referrer_id, ref_id],
-                )
-                .map_err(|e| format!("inserting Ref: {e}"))?;
-            } else if has_ext > 0 {
-                tx.execute(
-                    "INSERT OR IGNORE INTO ExternalRefs (referrer, reference_path) VALUES (?1, ?2)",
-                    params![referrer_id, ref_path.as_str()],
-                )
-                .map_err(|e| format!("inserting ExternalRef: {e}"))?;
-            }
-        }
-    }
-
-    tx.commit()
-        .map_err(|e| format!("committing SQLite transaction: {e}"))?;
-    Ok(())
-}
-
-/// Decode a single self-delimiting NAR stream directly onto disk at `root`,
-/// returning `(sha256_hash, nar_size)` without reading past the end of the NAR.
-pub(crate) fn decode_nar_and_hash(
+/// Stream-decode a single self-delimiting NAR directly onto disk at `root`
+/// using `nix_rs_core::nar::decode_one`, hashing every wire byte on the fly
+/// with O(1) memory (zero full-NAR RAM buffering) and without reading past
+/// the closing `")"` token.
+///
+/// Enforces `limits.max_nar_bytes`, `limits.max_nar_depth`, and
+/// `limits.max_nar_items`, and seals unpacked directories to `0o555` in post-order.
+pub(crate) fn decode_nar_and_hash_with_limits(
     reader: &mut impl Read,
     root: &Path,
-) -> Result<(StoreHash, u64), String> {
-    // Isolate exactly one NAR using `copy_single_nar` (which stops on the final
-    // closing `)` without reading ahead into subsequent protocol fields such as
-    // `EXPORT_MAGIC`) while hashing and decoding into `root`.
-    let mut nar_bytes = Vec::new();
-    let mut hasher = HashingWriter {
-        inner: &mut nar_bytes,
-        hash: Context::new(&SHA256),
-        bytes: 0,
-    };
-    copy_single_nar(reader, &mut hasher).map_err(|e| format!("reading NAR from stream: {e}"))?;
-    let digest = hasher.hash.finish();
-    let nar_size = hasher.bytes;
-
-    let mut cursor = io::Cursor::new(&nar_bytes);
+    limits: &ServeLimits,
+) -> Result<(Hash, u64), String> {
+    let mut hashing_reader = Sha256BoundedReader::new(reader, limits.max_nar_bytes);
     let mut path = root.to_path_buf();
-    nar::decode(&mut cursor, |event| {
+    let mut depth = 0usize;
+    let mut items = 0usize;
+    let mut copy_buf = vec![0u8; NAR_COPY_BUF];
+    let mut dirs_post_order: Vec<PathBuf> = Vec::new();
+
+    let decode_res = nar::decode_one(&mut hashing_reader, |event| {
         match event {
             NarEvent::Directory => {
+                items += 1;
+                if items > limits.max_nar_items {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR item count exceeds limit ({})", limits.max_nar_items),
+                    ));
+                }
+                depth += 1;
+                if depth > limits.max_nar_depth {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR nesting depth exceeds limit ({})", limits.max_nar_depth),
+                    ));
+                }
                 fs::create_dir(&path)?;
                 return Ok(());
             }
@@ -936,34 +882,86 @@ pub(crate) fn decode_nar_and_hash(
                 path.push(name);
                 return Ok(());
             }
-            NarEvent::EndDirectory => {}
-            NarEvent::Symlink(target) => symlink(target, &path)?,
+            NarEvent::EndDirectory => {
+                depth = depth.saturating_sub(1);
+                dirs_post_order.push(path.clone());
+            }
+            NarEvent::Symlink(target) => {
+                items += 1;
+                if items > limits.max_nar_items {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR item count exceeds limit ({})", limits.max_nar_items),
+                    ));
+                }
+                symlink(target, &path)?;
+            }
             NarEvent::Regular {
                 executable,
                 contents,
                 ..
             } => {
-                let mut file = File::create(&path)?;
-                io::copy(contents, &mut file)?;
+                items += 1;
+                if items > limits.max_nar_items {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR item count exceeds limit ({})", limits.max_nar_items),
+                    ));
+                }
+                let mut file = File::create_new(&path)?;
+                loop {
+                    let n = contents.read(&mut copy_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&copy_buf[..n])?;
+                }
                 let mode = if executable { 0o555 } else { 0o444 };
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
         }
         path.pop();
         Ok(())
-    })
-    .map_err(|e| format!("decoding NAR stream: {e}"))?;
+    });
 
-    let hash = StoreHash::new("sha256", digest.as_ref().to_vec())?;
-    let _ = Hash::sha256(b""); // ensure nix_rs_core::Hash stays linked
-    Ok((hash, nar_size))
+    if let Err(e) = decode_res {
+        let _ = remove_path_force(root);
+        return Err(format!("decoding NAR stream: {e}"));
+    }
+
+    // Post-order chmod 0o555 on all unpacked store directories.
+    for dir in dirs_post_order {
+        if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)) {
+            let _ = remove_path_force(root);
+            return Err(format!("sealing unpacked directory '{}': {e}", dir.display()));
+        }
+    }
+
+    Ok(hashing_reader.finish())
 }
 
 /// Stream one exact self-delimiting NAR from `reader` into `writer` in O(1)
-/// memory without reading past the final byte of the NAR.
-pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<()> {
+/// memory without reading past the final byte of the NAR, enforcing wire limits.
+pub(crate) fn copy_single_nar(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limits: &ServeLimits,
+) -> io::Result<()> {
+    let mut total_bytes = 0u64;
+    let mut add_bytes = |n: u64| -> io::Result<()> {
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > limits.max_nar_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("NAR exceeds maximum size ({} bytes)", limits.max_nar_bytes),
+            ));
+        }
+        Ok(())
+    };
+
     // 1. Read and forward the magic header string `"nix-archive-1"`.
-    let magic = read_forward_token(reader, writer)?;
+    let (magic, hdr_bytes) = read_forward_token(reader, writer)?;
+    add_bytes(hdr_bytes)?;
     if magic != b"nix-archive-1" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -972,8 +970,9 @@ pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -
     }
 
     let mut depth: usize = 0;
+    let mut items: usize = 0;
     let mut expect_payload = false;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; NAR_COPY_BUF];
 
     loop {
         if expect_payload {
@@ -982,6 +981,7 @@ pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -
             writer.write_all(&len_bytes)?;
             let len = u64::from_le_bytes(len_bytes);
             let pad = ((8 - (len % 8)) % 8) as usize;
+            add_bytes(8u64.saturating_add(len).saturating_add(pad as u64))?;
             let mut remaining = len;
             while remaining > 0 {
                 let chunk = (remaining as usize).min(buf.len());
@@ -998,9 +998,19 @@ pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -
             continue;
         }
 
-        let token = read_forward_token(reader, writer)?;
+        let (token, tok_bytes) = read_forward_token(reader, writer)?;
+        add_bytes(tok_bytes)?;
         match token.as_slice() {
-            b"(" => depth += 1,
+            b"(" => {
+                depth += 1;
+                // Each directory entry introduces 2 nested '(' frames (entry + node).
+                if depth > limits.max_nar_depth.saturating_mul(2).saturating_add(2) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR nesting depth exceeds limit ({})", limits.max_nar_depth),
+                    ));
+                }
+            }
             b")" => {
                 depth = depth.checked_sub(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "unmatched ')' in NAR")
@@ -1009,7 +1019,17 @@ pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -
                     return Ok(());
                 }
             }
-            b"type" | b"executable" | b"contents" | b"target" | b"name" => {
+            b"type" => {
+                items += 1;
+                if items > limits.max_nar_items {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("NAR item count exceeds limit ({})", limits.max_nar_items),
+                    ));
+                }
+                expect_payload = true;
+            }
+            b"executable" | b"contents" | b"target" | b"name" => {
                 expect_payload = true;
             }
             b"entry" | b"node" => {}
@@ -1023,7 +1043,10 @@ pub(crate) fn copy_single_nar(reader: &mut impl Read, writer: &mut impl Write) -
     }
 }
 
-fn read_forward_token(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<Vec<u8>> {
+fn read_forward_token(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> io::Result<(Vec<u8>, u64)> {
     let mut len_bytes = [0u8; 8];
     reader.read_exact(&mut len_bytes)?;
     writer.write_all(&len_bytes)?;
@@ -1043,26 +1066,7 @@ fn read_forward_token(reader: &mut impl Read, writer: &mut impl Write) -> io::Re
         reader.read_exact(&mut pad_bytes[..pad])?;
         writer.write_all(&pad_bytes[..pad])?;
     }
-    Ok(data)
-}
-
-struct HashingWriter<'a> {
-    inner: &'a mut dyn Write,
-    hash: Context,
-    bytes: u64,
-}
-
-impl Write for HashingWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write_all(buf)?;
-        self.hash.update(buf);
-        self.bytes = self.bytes.saturating_add(buf.len() as u64);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
+    Ok((data, 8 + len + pad as u64))
 }
 
 fn write_u64(w: &mut impl Write, v: u64) -> Result<(), String> {
@@ -1101,14 +1105,10 @@ fn write_str(w: &mut impl Write, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_str(r: &mut impl Read) -> Result<String, String> {
-    read_bounded_str(r, 64 * 1024 * 1024)
-}
-
 fn read_bounded_str(r: &mut impl Read, limit: usize) -> Result<String, String> {
     let len = usize::try_from(read_u64(r)?).map_err(|_| "invalid string size")?;
     if len > limit {
-        return Err(format!("serve wire string too large ({len} bytes)"));
+        return Err(format!("serve wire string too large ({len} bytes > {limit})"));
     }
     let mut bytes = vec![0u8; len];
     r.read_exact(&mut bytes).map_err(|e| e.to_string())?;
@@ -1132,26 +1132,39 @@ fn write_string_set<'a>(
     Ok(())
 }
 
-fn read_string_set(r: &mut impl Read) -> Result<Vec<String>, String> {
-    let count = read_u64(r)? as usize;
-    if count > 1_000_000 {
-        return Err(format!("serve wire string set too large ({count} entries)"));
+/// Strictly bounded wire string-set reader: enforces element count limit,
+/// cumulative byte budget, per-element string limit, and caps initial `Vec`
+/// preallocation so a malicious count prefix cannot trigger OOM.
+fn read_string_set(r: &mut impl Read, limits: &ServeLimits) -> Result<Vec<String>, String> {
+    let count = usize::try_from(read_u64(r)?).map_err(|_| "invalid string set count")?;
+    if count > limits.max_string_set_count {
+        return Err(format!(
+            "serve wire string set too large ({count} entries > {})",
+            limits.max_string_set_count
+        ));
     }
-    let mut out = Vec::with_capacity(count);
+    let mut budget = limits.max_string_set_bytes;
+    let mut out = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        out.push(read_str(r)?);
+        let item_limit = budget.min(limits.max_string_bytes);
+        let s = read_bounded_str(r, item_limit)?;
+        budget -= s.len();
+        out.push(s);
     }
     Ok(out)
 }
 
 // Bound both allocation and total request size before reading untrusted paths.
-fn read_paths(reader: &mut impl Read) -> Result<Vec<String>, String> {
-    let count = read_u64(reader)?;
-    if count > 100_000 {
-        return Err("too many requested store paths".into());
+fn read_paths(reader: &mut impl Read, limits: &ServeLimits) -> Result<Vec<String>, String> {
+    let count = usize::try_from(read_u64(reader)?).map_err(|_| "invalid path count")?;
+    if count > limits.max_string_set_count {
+        return Err(format!(
+            "too many requested store paths ({count} > {})",
+            limits.max_string_set_count
+        ));
     }
-    let mut budget = 16 * 1024 * 1024;
-    let mut paths = Vec::new();
+    let mut budget = limits.max_string_set_bytes.min(16 * 1024 * 1024);
+    let mut paths = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let path = read_bounded_str(reader, budget.min(4096))?;
         budget -= path.len();

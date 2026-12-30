@@ -1562,6 +1562,7 @@ fn realize_dev_inputs(
     let realize_cfg = RealizeConfig {
         host_store_dir: layout.host_store_dir.clone(),
         writable_store_dir: layout.writable_store_dir.clone(),
+        state_dir: Some(layout.local_root.join("nix/var/nix")),
         store_dir: layout.store_dir.clone(),
         offline: opts.offline,
         substituter_config: sub_cfg,

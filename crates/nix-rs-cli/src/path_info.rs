@@ -386,7 +386,7 @@ fn write_plain(
                 parts.push("ultimate".to_owned());
             }
             if let Some(ca) = &info.ca {
-                parts.push(format!("ca:{}", ca.as_raw()));
+                parts.push(format!("ca:{ca}"));
             }
             for sig in &info.signatures {
                 parts.push(sig.clone());
@@ -463,7 +463,7 @@ fn info_to_json(
     let ca_val = match &info.ca {
         None => Value::Null,
         Some(ca) => match format {
-            JsonFormat::V1 => Value::String(ca.as_raw().to_owned()),
+            JsonFormat::V1 => Value::String(ca.to_nix_string()),
             JsonFormat::V2 | JsonFormat::V3 => json!({
                 "hash": ca.hash().to_sri(),
                 "method": ca.method(),

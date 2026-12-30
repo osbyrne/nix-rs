@@ -1021,6 +1021,7 @@ pub(crate) fn prepare_and_substitute_dag(
     let realize_cfg = RealizeConfig {
         host_store_dir: host_store_dir.to_path_buf(),
         writable_store_dir: store.physical_store_dir().to_path_buf(),
+        state_dir: store.state_dir().map(Path::to_path_buf),
         store_dir: store.store_dir().to_owned(),
         offline: opts.offline || opts.no_substitute,
         substituter_config: sub_cfg,

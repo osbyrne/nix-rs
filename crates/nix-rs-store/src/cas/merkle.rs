@@ -5,7 +5,7 @@
 //! domain-separated and self-describing.
 
 use crate::cas::blake3::{blake3_hash, Blake3Digest, DIGEST_LEN};
-use crate::path_info::StoreHash;
+use nix_rs_core::Hash;
 use std::io;
 
 const MAGIC_FILE_MANIFEST: [u8; 8] = *b"NXCF\x00\x01\x00\x00";
@@ -325,8 +325,8 @@ impl StoreObjectRoot {
         })
     }
 
-    pub fn nar_hash(&self) -> StoreHash {
-        StoreHash::new("sha256", self.nar_sha256.to_vec()).expect("32-byte sha256")
+    pub fn nar_hash(&self) -> Hash {
+        Hash::Sha256(self.nar_sha256)
     }
 
     pub fn encode(&self) -> Vec<u8> {

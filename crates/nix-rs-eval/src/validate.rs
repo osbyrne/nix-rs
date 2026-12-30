@@ -15,7 +15,8 @@ impl<'s> Ast<'s> {
         let (span, value) = match attr {
             Attr::Ident(span) => return (span, Some(Cow::Borrowed(span.text(self.source)))),
             Attr::Quoted(id) => (self[id].span, id),
-            Attr::Dynamic { span, value } => (span, self.ungroup(value)),
+            // Dynamic keys are never folded, even for `${"literal"}`.
+            Attr::Dynamic { span, .. } => return (span, None),
         };
         if !matches!(self[value].expr, Expr::String { .. }) {
             return (span, None);
@@ -59,17 +60,18 @@ impl<'s> Ast<'s> {
                                         "dynamic attributes are not allowed in inherit",
                                     )
                                 })?;
-                                scopes.define(self.source, scope, name, span, false)?;
+                                scopes.define(self.source, scope, name, span, Incoming::Leaf)?;
                             }
                         }
                         Binding::Assign { path, value, .. } => {
                             let value = self.ungroup(value);
                             let mut parent = scope;
                             let path = &self[path];
+                            let last_index = path.len() - 1;
                             for (i, &attr) in path.iter().enumerate() {
                                 let (span, name) = self.name(attr);
                                 let Some(name) = name else {
-                                    if i == 0 && in_let {
+                                    if in_let {
                                         return Err(SyntaxError::new(
                                             self.source,
                                             span,
@@ -79,15 +81,21 @@ impl<'s> Ast<'s> {
                                     // A dynamic key cannot collide until evaluation.
                                     break;
                                 };
-                                let last = i + 1 == path.len();
-                                let set = matches!(self[value].expr, Expr::Set { .. });
+                                let last = i == last_index;
+                                let incoming = if !last {
+                                    Incoming::Namespace
+                                } else if let Expr::Set { recursive, bindings } =
+                                    self[value].expr
+                                {
+                                    Incoming::ExplicitSet(recursive, bindings)
+                                } else {
+                                    Incoming::Leaf
+                                };
                                 parent =
-                                    scopes.define(self.source, parent, name, span, !last || set)?;
-                                if last {
-                                    if let Expr::Set { bindings, .. } = self[value].expr {
-                                        visited[value.index()] = true;
-                                        stack.push((parent, bindings, false));
-                                    }
+                                    scopes.define(self.source, parent, name, span, incoming)?;
+                                if let Incoming::ExplicitSet(_, bindings) = incoming {
+                                    visited[value.index()] = true;
+                                    stack.push((parent, bindings, false));
                                 }
                             }
                         }
@@ -99,10 +107,32 @@ impl<'s> Ast<'s> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Incoming {
+    Namespace,
+    ExplicitSet(bool, Slice<Binding>),
+    Leaf,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Namespace,
+    ExplicitSet(bool),
+    Leaf,
+}
+
+#[derive(Clone, Copy)]
+struct AttrEntry {
+    span: Span,
+    scope: Option<usize>,
+    kind: Kind,
+}
+
 #[derive(Default)]
 struct Scopes<'s> {
     // Scope 0 is the root. Only sets may be extended by another definition.
-    names: HashMap<(usize, Cow<'s, str>), (Span, Option<usize>)>,
+    names: HashMap<(usize, Cow<'s, str>), AttrEntry>,
+    next_scope: usize,
 }
 
 impl<'s> Scopes<'s> {
@@ -112,30 +142,61 @@ impl<'s> Scopes<'s> {
         parent: usize,
         name: Cow<'s, str>,
         span: Span,
-        set: bool,
+        incoming: Incoming,
     ) -> Result<usize, SyntaxError> {
         use std::collections::hash_map::Entry;
-        let next = self.names.len() + 1;
+        if self.next_scope == 0 {
+            self.next_scope = 1;
+        }
         match self.names.entry((parent, name)) {
             Entry::Vacant(slot) => {
-                slot.insert((span, set.then_some(next)));
-                Ok(next)
-            }
-            Entry::Occupied(slot) => {
-                let (previous, scope) = *slot.get();
-                if let Some(scope) = scope.filter(|_| set) {
-                    return Ok(scope);
-                }
-                let later = if span.start > previous.start {
-                    span
-                } else {
-                    previous
+                let (kind, scope) = match incoming {
+                    Incoming::Namespace => {
+                        let id = self.next_scope;
+                        self.next_scope += 1;
+                        (Kind::Namespace, Some(id))
+                    }
+                    Incoming::ExplicitSet(recursive, _) => {
+                        let id = self.next_scope;
+                        self.next_scope += 1;
+                        (Kind::ExplicitSet(recursive), Some(id))
+                    }
+                    Incoming::Leaf => (Kind::Leaf, None),
                 };
-                Err(SyntaxError::new(
-                    source,
-                    later,
-                    format!("attribute `{}` already defined", slot.key().1),
-                ))
+                slot.insert(AttrEntry { span, scope, kind });
+                Ok(scope.unwrap_or(0))
+            }
+            Entry::Occupied(mut slot) => {
+                let entry = *slot.get();
+                let allowed = match (entry.kind, incoming) {
+                    (Kind::Leaf, _) => false,
+                    (Kind::ExplicitSet(true), _) => false,
+                    (Kind::ExplicitSet(false), Incoming::Namespace) => true,
+                    (Kind::ExplicitSet(false), _) => false,
+                    (Kind::Namespace, Incoming::Namespace) => true,
+                    (Kind::Namespace, Incoming::ExplicitSet(false, _)) => true,
+                    (Kind::Namespace, Incoming::ExplicitSet(true, _)) => false,
+                    (Kind::Namespace, Incoming::Leaf) => false,
+                };
+                if allowed {
+                    if matches!(entry.kind, Kind::Namespace)
+                        && matches!(incoming, Incoming::ExplicitSet(false, _))
+                    {
+                        slot.get_mut().kind = Kind::ExplicitSet(false);
+                    }
+                    Ok(entry.scope.unwrap())
+                } else {
+                    let later = if span.start > entry.span.start {
+                        span
+                    } else {
+                        entry.span
+                    };
+                    Err(SyntaxError::new(
+                        source,
+                        later,
+                        format!("attribute `{}` already defined", slot.key().1),
+                    ))
+                }
             }
         }
     }

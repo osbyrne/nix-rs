@@ -164,6 +164,15 @@ fn real_nixpkgs_lib_matches_upstream_nix_byte_for_byte() {
     if !probe.status.success() {
         return;
     }
+    // `nix-rs-eval` intentionally rejects trailing commas in lambda pattern
+    // formals (P8-06), while current nixpkgs still contains them. Normalize a
+    // temporary copy of the library so the semantic comparison still runs.
+    let source_lib = std::path::PathBuf::from(
+        String::from_utf8_lossy(&probe.stdout).trim().to_string(),
+    );
+    let fixture = tempfile::tempdir().unwrap();
+    copy_sanitized(&source_lib, &fixture.path().join("lib"));
+    let nix_path = format!("nixpkgs={}", fixture.path().display());
 
     let cases: &[(&str, &str)] = &[
         (
@@ -247,6 +256,7 @@ fn real_nixpkgs_lib_matches_upstream_nix_byte_for_byte() {
 
     for (name, expr) in cases {
         let ref_out = Command::new(nix_bin)
+            .env("NIX_PATH", &nix_path)
             .args([
                 "--extra-experimental-features",
                 "nix-command flakes",
@@ -264,6 +274,7 @@ fn real_nixpkgs_lib_matches_upstream_nix_byte_for_byte() {
             String::from_utf8_lossy(&ref_out.stderr)
         );
         let got_out = cli()
+            .env("NIX_PATH", &nix_path)
             .args(["--impure", "--json", "--expr", expr])
             .output()
             .unwrap();
@@ -279,5 +290,47 @@ fn real_nixpkgs_lib_matches_upstream_nix_byte_for_byte() {
             String::from_utf8_lossy(&ref_out.stdout),
             String::from_utf8_lossy(&got_out.stdout)
         );
+    }
+}
+
+
+fn sanitize_nix(source: &str) -> String {
+    use nix_rs_eval::lexer::{Lexer, TokenKind};
+    let tokens: Vec<_> = Lexer::new(source).map(|token| token.unwrap()).collect();
+    let mut drop = vec![false; source.len()];
+    for pair in tokens.windows(2) {
+        if pair[0].kind == TokenKind::Comma && pair[1].kind == TokenKind::RBrace {
+            drop[pair[0].span.start as usize..pair[0].span.end as usize].fill(true);
+        }
+    }
+    source
+        .char_indices()
+        .filter_map(|(index, ch)| {
+            if drop[index] {
+                None
+            } else {
+                Some(ch)
+            }
+        })
+        .collect()
+}
+
+fn copy_sanitized(source: &std::path::Path, target: &std::path::Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let dest = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_sanitized(&path, &dest);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            if path.extension().is_some_and(|ext| ext == "nix") {
+                let text = String::from_utf8(bytes).unwrap();
+                fs::write(&dest, sanitize_nix(&text)).unwrap();
+            } else {
+                fs::write(&dest, bytes).unwrap();
+            }
+        }
     }
 }

@@ -8,6 +8,30 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### `nix-rs-eval` frontend semantics, slim AST, and packed 32-bit bytecode
+
+Previously in `nix-rs-eval`:
+- `Expr::CurrentPosition` was a distinct AST node, `Attr::Dynamic` nodes such as `${"a"}` were constant-folded to static keys, and `${"name"}` was accepted in `inherit` and `let` paths.
+- `rec` attribute sets could be merged with another definition, and two explicit attribute-set bindings for one attribute (for example `{ a = { x = 1; }; a = { y = 2; }; }`) were accepted.
+- Dynamic attribute keys in `trySelect` / `hasAttr` were evaluated even when the base was not an attribute set, indented strings did not normalize `\r\n` / `\r`, trailing commas in lambda pattern formals were accepted, and several path edge cases (`//`, trailing `/`, `~/${x}`) were mis-lexed.
+- Right-associative `++`, `//`, and `->` chains used recursive parsing and hit the 128-level nesting limit around 128 operators.
+- AST `Node` values were larger, `Pattern` and `Formal` were inline, and dead source spans were kept on bindings and interpolations.
+- Bytecode used an `Op` enum, per-chunk `Vec<Op>`, `Vec<Span>`, `Vec<Capture>` and `Vec<Formal>`, dense instruction spans, and a separate `Expr::CurrentPosition` opcode; `Program` constants lacked per-module path pre-resolution.
+
+New behavior:
+- `__curPos` is compiled from an ordinary identifier only when no lexical binding exists, so lexical bindings shadow it. `Attr::Dynamic` is never folded to a static name, and dynamic attributes are rejected in `inherit` and in all `let` paths. `rec` sets cannot be merged with another definition, a second explicit attribute-set binding is rejected, and dotted merges extend non-recursive explicit sets as before.
+- Dynamic keys in `TrySelect` / `HasAttr` are guarded with a non-set short-circuit before key evaluation; set bases still evaluate keys. Indented strings normalize CRLF and lone CR before indentation stripping. Trailing commas in lambda pattern formals are rejected. Path lexing rejects `//` segments and trailing `/` in literal paths while accepting `~/${x}`, `./a//${x}`, and mixed interpolations. Right-associative `++`, `//`, and `->` chains are folded iteratively and support 500+ operators without nesting errors.
+- `Node` is 24 bytes; `Param` is a packed 8-byte tagged value and patterns live in an `Ast` side table addressed by `PatternId`; `binding` and `Part::Interpolation` source spans were removed. String/path fragments decode lazily from source without copying literal slices.
+- `Op` is replaced by a 4-byte packed `Instr(u32)` (`opcode: 8`, `arg: 24`, with `SmallInt(i24)` inline); `Capture` and `Formal` are 4 bytes. `Program` owns flat `code`, `captures`, `formals`, `strings`, `numbers`, `path_constants`, `try_consts`, `local_selects`, and sparse RLE `spans` arenas; `Chunk` stores start/len ranges and accessors (`chunk.code(&program)`, `chunk.captures(&program)`, `chunk.spans(&program)`, `chunk.formals(&program)`). New superinstructions and guards include `SelectConst`, `TrySelectConst`, `HasAttrConst`, `LoadLocalSelect`, `SelectThunk`, `ApplyThunk`, `PathConst`, `CheckSetJump`, `SmallInt`, and `TailCall`. Constant path literals are pre-resolved per `Module`.
+- Thunks are elided for WHNF constants (`Integer`, `Float`, `Uri`, constant strings, `__curPos`), lambdas, and initialized non-volatile locals/upvalues; `inherit (source)` projections and simple delayed applications use `SelectThunk` / `ApplyThunk`. Right-hand sides of recursive sets still allocate thunks where evaluation order requires them.
+- Intentional semantic divergences from Nix 2.36: trailing commas in lambda pattern formals, dynamic attributes in `inherit`/`let`, and `rec`/double explicit set merges are rejected, and non-set dynamic selects/has-attr short-circuit before key evaluation. Source imported from current nixpkgs may need trailing pattern commas removed; tests comparing against nixpkgs normalize them in a temporary copy.
+
+Migration notes:
+- Remove matches on `Expr::CurrentPosition`, `Binding::span`, and `Part::Interpolation.span`; obtain patterns through `Ast::pattern(id)` instead of matching inline `Pattern` fields.
+- Replace direct field access to `Program`/`Chunk` vectors with the arena accessors (`chunk.code(&program)`, `chunk.captures(&program)`, `chunk.spans(&program)`, `chunk.formals(&program)`, `program.string(symbol)`); code that constructs `Program` literals or matches `Op` variants must use `Instr` constructors/`OpCode` and initialize the new arenas.
+- Rewrite source that relies on trailing formal commas, `${"..."}` in `inherit` or `let`, or merging a `rec`/second explicit attrset. Use a single set definition or dotted non-recursive merge instead.
+- Update custom bytecode consumers/producers for 32-bit packed instructions, absolute program PCs in frames/jumps, sparse RLE spans (`(pc, offset)` with `span_at` returning a zero-width range at the instruction start), and module `path_constants`.
+
 ### Hardened `nix-rs-fetcher` cache, `LazyTree` confinement, and arena `LockFile`
 
 Previously in `nix-rs-fetcher`:

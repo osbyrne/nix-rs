@@ -3,8 +3,8 @@ use super::{
     Compiler, Task,
 };
 use crate::{
-    ast::{Attr, BinaryOp, Expr, NodeId, Slice},
-    bytecode::{Number, Op},
+    ast::{Attr, BinaryOp, Expr, NodeId, Part, Slice},
+    bytecode::{Instr, Number},
     Fragment, Span,
 };
 
@@ -21,19 +21,19 @@ impl Compiler<'_> {
         match ast[id].expr {
             Expr::Ident => {
                 let name = self.symbol(&ast[span]);
-                self.reference(name, self.names.get(&name).copied(), span);
+                let local = self.names.get(name.0 as usize).copied().flatten();
+                self.reference(name, local, span);
             }
-            Expr::CurrentPosition => self.emit(Op::CurrentPosition, span),
             Expr::Integer(n) => self.number(Number::Integer(n), span),
             Expr::Float(n) => self.number(Number::Float(n), span),
             Expr::Uri => {
                 let text = self.symbol(&ast[span]);
-                self.emit(Op::Text(text), span);
+                self.emit(Instr::Text(text), span);
             }
             Expr::SearchPath => {
                 let raw = &ast[span];
                 let path = self.symbol(&raw[1..raw.len() - 1]);
-                self.emit(Op::SearchPath(path), span);
+                self.emit(Instr::SearchPath(path), span);
             }
             Expr::String { .. } => self.literal(id, false, span),
             Expr::Path(_) => self.literal(id, true, span),
@@ -42,7 +42,8 @@ impl Compiler<'_> {
                 for &item in &ast[items] {
                     self.lazy(item);
                 }
-                self.later(Op::List(ast[items].len() as u32), span);
+                let count = ast[items].len() as u32;
+                self.later(Instr::List(count), span);
             }
             Expr::Set {
                 recursive,
@@ -53,8 +54,7 @@ impl Compiler<'_> {
             Expr::LegacyLet(bindings) => {
                 self.group(Group::new(true, &ast[bindings]), None, span);
                 let body = self.symbol("body");
-                self.later(Op::Text(body), span);
-                self.later(Op::Select, span);
+                self.later(Instr::SelectConst(body), span);
             }
             Expr::Let { bindings, body } => {
                 self.group(Group::new(true, &ast[bindings]), Some(body), span);
@@ -63,16 +63,16 @@ impl Compiler<'_> {
                 if let Some(chain) = self.with {
                     self.load(chain, span);
                 } else {
-                    self.emit(Op::EmptyWith, span);
+                    self.emit(Instr::EmptyWith(), span);
                 }
                 // The namespace itself sees only the enclosing chain.
                 self.lazy(scope);
-                self.later(Op::ExtendWith, ast[scope].span);
+                self.later(Instr::ExtendWith(), ast[scope].span);
                 self.work.push(Task::WithBody(body));
             }
             Expr::Assert { condition, body } => {
                 self.work.push(Task::Expr(condition));
-                self.later(Op::Assert, ast[condition].span);
+                self.later(Instr::Assert(), ast[condition].span);
                 self.work.push(Task::Expr(body));
             }
             Expr::If {
@@ -83,9 +83,9 @@ impl Compiler<'_> {
                 let otherwise = self.label();
                 let end = self.label();
                 self.work.push(Task::Expr(condition));
-                self.later(Op::JumpIfFalse(otherwise), ast[condition].span);
+                self.later(Instr::JumpIfFalse(otherwise), ast[condition].span);
                 self.work.push(Task::Expr(then_branch));
-                self.later(Op::Jump(end), span);
+                self.later(Instr::Jump(end), span);
                 self.work.push(Task::Label(otherwise));
                 self.work.push(Task::Expr(else_branch));
                 self.work.push(Task::Label(end));
@@ -103,22 +103,16 @@ impl Compiler<'_> {
             Expr::HasAttr { base, path } => self.select(base, path, Selection::Has, span),
             Expr::Unary { op, operand } => {
                 self.work.push(Task::Expr(operand));
-                self.later(Op::Unary(op), span);
+                self.later(Instr::Unary(op), span);
             }
             Expr::Binary { op, left, right } => self.binary(op, left, right, span),
         }
     }
 
-    fn number(&mut self, n: Number, span: Span) {
-        let index = self.program.numbers.len() as u32;
-        self.program.numbers.push(n);
-        self.emit(Op::Number(index), span);
-    }
-
     fn call(&mut self, function: NodeId, argument: NodeId, span: Span) {
         self.work.push(Task::Expr(function));
         self.lazy(argument);
-        self.later(Op::Call, span);
+        self.later(Instr::Call(), span);
     }
 
     fn binary(&mut self, op: BinaryOp, left: NodeId, right: NodeId, span: Span) {
@@ -131,54 +125,105 @@ impl Compiler<'_> {
                 self.work.push(Task::Expr(left));
                 self.later(
                     match op {
-                        And => Op::AndJump(end),
-                        Or => Op::OrJump(end),
-                        Imply => Op::ImplyJump(end),
+                        And => Instr::AndJump(end),
+                        Or => Instr::OrJump(end),
+                        Imply => Instr::ImplyJump(end),
                         _ => unreachable!(),
                     },
                     span,
                 );
                 self.work.push(Task::Expr(right));
-                self.later(Op::CheckBool, self.ast[right].span);
+                self.later(Instr::CheckBool(), self.ast[right].span);
                 self.work.push(Task::Label(end));
             }
             _ => {
                 self.work.push(Task::Expr(left));
                 self.work.push(Task::Expr(right));
-                self.later(Op::Binary(op), span);
+                self.later(Instr::Binary(op), span);
             }
         }
     }
 
     fn select(&mut self, base: NodeId, path: Slice<Attr>, mode: Selection, span: Span) {
-        let path = &self.ast[path];
+        let ast = self.ast;
+        let path = &ast[path];
+        let last = path.len() - 1;
         let fallback = match mode {
             Selection::Required => None,
-            Selection::Has if path.len() == 1 => None,
-            _ => Some(self.label()),
-        };
-        self.work.push(Task::Expr(base));
-        for (i, &attr) in path.iter().enumerate() {
-            let (key_span, key) = self.key(attr);
-            match key {
-                Key::Static(name) => self.later(Op::Text(name), key_span),
-                Key::Dynamic(id) => self.work.push(Task::Expr(id)),
+            Selection::Default(_) => Some(self.label()),
+            Selection::Has => {
+                let dynamic = path.iter().any(|&attr| ast.name(attr).1.is_none());
+                (path.len() > 1 || dynamic).then(|| self.label())
             }
-            // Branch before evaluating any subsequent dynamic path component.
-            let op = if matches!(mode, Selection::Has) && i + 1 == path.len() {
-                Op::HasAttr
-            } else {
-                fallback.map_or(Op::Select, Op::TrySelect)
-            };
-            self.later(op, key_span);
+        };
+        let end = fallback.map(|_| self.label());
+
+        // Fold `local.name` into one superinstruction when no fallback is
+        // involved. Only current-frame locals are encoded by LoadLocalSelect.
+        let mut start = 0;
+        if matches!(mode, Selection::Required) {
+            let base_id = ast.ungroup(base);
+            if matches!(ast[base_id].expr, Expr::Ident) && !path.is_empty() {
+                let (_, name) = ast.name(path[0]);
+                if let Some(name) = name {
+                    let base_text = &ast[ast[base_id].span];
+                    let local = self
+                        .lookup_local_text(base_text)
+                        .filter(|local| local.depth + 1 == self.frames.len());
+                    if let Some(local) = local {
+                        let symbol = self.symbol(&name);
+                        let index = self.local_select(local.slot, symbol);
+                        self.later(Instr::LoadLocalSelect(index), ast[base_id].span);
+                        start = 1;
+                    }
+                }
+            }
         }
+        if start == 0 {
+            self.work.push(Task::Expr(base));
+        }
+
+        for (i, &attr) in path.iter().enumerate().skip(start) {
+            let (key_span, key) = self.key(attr);
+            let is_last = i == last;
+            match key {
+                Key::Static(name) => {
+                    let op = if is_last && matches!(mode, Selection::Has) {
+                        Instr::HasAttrConst(name)
+                    } else if let Some(missing) = fallback {
+                        let index = self.try_const(name, missing);
+                        Instr::TrySelectConst(index)
+                    } else {
+                        Instr::SelectConst(name)
+                    };
+                    self.later(op, key_span);
+                }
+                Key::Dynamic(id) => {
+                    if let Some(missing) = fallback {
+                        // Do not evaluate a dynamic key unless the base is
+                        // already known to be a set.
+                        self.later(Instr::CheckSetJump(missing), key_span);
+                    }
+                    self.work.push(Task::Expr(id));
+                    let op = if is_last && matches!(mode, Selection::Has) {
+                        Instr::HasAttr()
+                    } else if let Some(missing) = fallback {
+                        Instr::TrySelect(missing)
+                    } else {
+                        Instr::Select()
+                    };
+                    self.later(op, key_span);
+                }
+            }
+        }
+
         if let Some(missing) = fallback {
-            let end = self.label();
-            self.later(Op::Jump(end), span);
+            let end = end.unwrap();
+            self.later(Instr::Jump(end), span);
             self.work.push(Task::Label(missing));
             match mode {
                 Selection::Default(id) => self.work.push(Task::Expr(id)),
-                Selection::Has => self.later(Op::Bool(false), span),
+                Selection::Has => self.later(Instr::bool(false), span),
                 Selection::Required => unreachable!(),
             }
             self.work.push(Task::Label(end));
@@ -186,38 +231,86 @@ impl Compiler<'_> {
     }
 
     fn literal(&mut self, id: NodeId, path: bool, span: Span) {
+        let ast = self.ast;
+        if path {
+            let Expr::Path(parts) = ast[id].expr else {
+                unreachable!()
+            };
+            if !ast[parts]
+                .iter()
+                .any(|part| matches!(part, Part::Interpolation { .. }))
+            {
+                let mut raw = String::new();
+                for fragment in ast.fragments(id).unwrap() {
+                    if let Fragment::Text(text) = fragment {
+                        raw.push_str(text);
+                    }
+                }
+                let symbol = self.symbol(&raw);
+                let index = self.path_constant(symbol);
+                self.emit(Instr::PathConst(index), span);
+                return;
+            }
+            let mut text = String::new();
+            let mut count = 0u32;
+            for fragment in ast.fragments(id).unwrap() {
+                match fragment {
+                    Fragment::Text(s) => text.push_str(s),
+                    Fragment::Interpolation(value) => {
+                        if !text.is_empty() {
+                            let part = self.symbol(&text);
+                            self.later(Instr::Text(part), span);
+                            count += 1;
+                            text.clear();
+                        }
+                        self.work.push(Task::Expr(value));
+                        self.later(Instr::ToPathPart(), ast[value].span);
+                        count += 1;
+                    }
+                }
+            }
+            if !text.is_empty() || count == 0 {
+                let part = self.symbol(&text);
+                self.later(Instr::Text(part), span);
+                count += 1;
+            }
+            self.later(Instr::JoinPath(count), span);
+            return;
+        }
+
+        let mut fragments = ast.fragments(id).unwrap();
+        if let Some(Fragment::Text(text)) = fragments.next() {
+            if fragments.next().is_none() {
+                let symbol = self.symbol(text);
+                self.emit(Instr::Text(symbol), span);
+                return;
+            }
+        }
         let mut text = String::new();
-        let mut count = 0;
-        for fragment in self.ast.fragments(id).unwrap() {
+        let mut count = 0u32;
+        for fragment in ast.fragments(id).unwrap() {
             match fragment {
                 Fragment::Text(s) => text.push_str(s),
                 Fragment::Interpolation(value) => {
                     if !text.is_empty() {
                         let part = self.symbol(&text);
-                        self.later(Op::Text(part), span);
+                        self.later(Instr::Text(part), span);
                         count += 1;
                         text.clear();
                     }
                     self.work.push(Task::Expr(value));
-                    let coerce = if path {
-                        Op::ToPathPart
-                    } else {
-                        Op::ToStringWithContext
-                    };
-                    self.later(coerce, self.ast[value].span);
+                    self.later(Instr::ToStringWithContext(), ast[value].span);
                     count += 1;
                 }
             }
         }
         if !text.is_empty() || count == 0 {
             let part = self.symbol(&text);
-            self.later(Op::Text(part), span);
+            self.later(Instr::Text(part), span);
             count += 1;
         }
-        if path {
-            self.later(Op::JoinPath(count), span);
-        } else if count > 1 {
-            self.later(Op::JoinString(count), span);
+        if count > 1 {
+            self.later(Instr::JoinString(count), span);
         }
     }
 }

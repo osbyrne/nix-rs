@@ -108,20 +108,15 @@ fn nested_formals_and_bindings_are_contiguous() {
     }"#,
     )
     .unwrap();
-    let Expr::Lambda {
-        param:
-            Param::Pattern {
-                alias: Some(alias),
-                formals,
-                ellipsis: true,
-            },
-        body,
-    } = t[t.root].expr
-    else {
+    let Expr::Lambda { param, body } = t[t.root].expr else {
         panic!()
     };
+    let pattern = t[param.as_pattern().expect("lambda pattern")];
+    assert!(param.is_pattern());
+    let alias = pattern.alias.expect("pattern alias");
     assert_eq!(&t[alias], "args");
-    let [a, b] = t[formals] else { panic!() };
+    assert!(pattern.ellipsis);
+    let [a, b] = t[pattern.formals] else { panic!() };
     assert_eq!(&t[t[a.default.unwrap()].span], "{x}: x");
     assert_eq!(&t[b.name], "b");
     let Expr::Set {
@@ -239,8 +234,43 @@ fn long_chains_and_nested_input() {
         crate::compiler_tests::check_program(&t);
         assert_eq!(&t[t[t.root].span], s);
     }
-    for prefix in ["(", "{ a = ", "\"${", "a.${", "[", "x: (", "x ++ "] {
+    for prefix in ["(", "{ a = ", "\"${", "a.${", "[", "x: ("] {
         let e = parse(&prefix.repeat(1000)).unwrap_err();
         assert!(e.message.contains("nesting limit"), "{e}");
+    }
+    for op in [" ++ ", " // ", " -> "] {
+        let s = format!("x{}", format!("{op}x").repeat(500));
+        let t = parse(&s).unwrap();
+        crate::compiler_tests::check_program(&t);
+        assert_eq!(&t[t[t.root].span], s);
+    }
+}
+
+
+#[test]
+fn indented_strings_normalize_crlf_and_cr() {
+    assert_eq!(decoded("''\r\n  a\r\n  b\r\n''"), "a\nb\n");
+    assert_eq!(decoded("''\r  a\r  b\r''"), "a\nb\n");
+    assert_eq!(decoded("''\r\n    a\r\n  b\r\n''"), "  a\nb\n");
+    assert_eq!(decoded("''\r\n  ${x}\r\n  y\r\n''"), "<expr>\ny\n");
+}
+
+#[test]
+fn trailing_formal_comma_is_rejected() {
+    for input in ["{ a, b, }: a", "{ a, }: a", "{ ..., }: a"] {
+        assert!(parse(input).is_err(), "expected rejection: {input}");
+    }
+    assert!(parse("{ a, b }: a").is_ok());
+    assert!(parse("{ a, b, ... }: a").is_ok());
+}
+
+#[test]
+fn path_edge_cases_parse_as_specified() {
+    for input in ["./a//b", "./a/", "foo/bar/"] {
+        assert!(parse(input).is_err(), "expected rejection: {input}");
+    }
+    for input in ["~/${x}", "./a//${x}", "a/b${c}${d}/x"] {
+        let ast = parse(input).unwrap();
+        crate::compiler_tests::check_program(&ast);
     }
 }

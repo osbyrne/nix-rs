@@ -44,36 +44,56 @@ impl<'s> Ast<'s> {
                         };
                         return Some(Fragment::Text(text));
                     }
-                    Part::Interpolation { value, .. } => {
+                    Part::Interpolation { value } => {
                         line_start = false;
                         return Some(Fragment::Interpolation(value));
                     }
                 }
-            }
-            if indented && line_start {
-                let content = rest.trim_start_matches(' ');
-                if content.is_empty() && parts.len() == 0 {
-                    return None;
-                }
-                rest = &rest[indent.min(rest.len() - content.len())..];
                 if rest.is_empty() {
                     continue;
                 }
             }
-            if quoted && rest.starts_with('\r') {
-                rest = rest[1..].strip_prefix('\n').unwrap_or(&rest[1..]);
-                return Some(Fragment::Text("\n"));
+            if indented {
+                if line_start {
+                    let content = rest.trim_start_matches(' ');
+                    let leading = rest.len() - content.len();
+                    if leading == rest.len() && parts.len() == 0 {
+                        return None;
+                    }
+                    rest = &rest[indent.min(leading)..];
+                    if rest.is_empty() {
+                        continue;
+                    }
+                }
+                if let Some(tail) = rest.strip_prefix('\r') {
+                    rest = tail.strip_prefix('\n').unwrap_or(tail);
+                    line_start = true;
+                    return Some(Fragment::Text("\n"));
+                }
+                if let Some(tail) = rest.strip_prefix('\n') {
+                    rest = tail;
+                    line_start = true;
+                    return Some(Fragment::Text("\n"));
+                }
+                let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+                let (text, tail) = rest.split_at(end);
+                rest = tail;
+                line_start = false;
+                return Some(Fragment::Text(text));
             }
-            let end = if indented {
-                rest.find('\n').map(|i| i + 1)
-            } else if quoted {
-                rest.find('\r')
-            } else {
-                None
-            };
-            let (text, tail) = rest.split_at(end.unwrap_or(rest.len()));
-            rest = tail;
-            line_start = text.ends_with('\n');
+            if quoted {
+                if let Some(tail) = rest.strip_prefix('\r') {
+                    rest = tail.strip_prefix('\n').unwrap_or(tail);
+                    return Some(Fragment::Text("\n"));
+                }
+                let end = rest.find('\r').unwrap_or(rest.len());
+                let (text, tail) = rest.split_at(end);
+                rest = tail;
+                return Some(Fragment::Text(text));
+            }
+            let text = rest;
+            rest = "";
+            line_start = false;
             return Some(Fragment::Text(text));
         }))
     }
@@ -83,21 +103,34 @@ impl<'s> Ast<'s> {
 /// content even when it eventually produces whitespace or an empty string.
 fn min_indent(parts: &[Part], source: &str) -> usize {
     let mut min = usize::MAX;
-    let mut leading = Some(0);
+    let mut leading = Some(0usize);
     for &part in parts {
         if let Part::Literal(span) = part {
-            for line in span.text(source).split_inclusive('\n') {
+            let text = span.text(source);
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+                let line = &text[start..i];
                 if let Some(spaces) = leading {
                     let content = line.trim_start_matches(' ');
                     let count = spaces + line.len() - content.len();
                     if content.is_empty() {
                         leading = Some(count);
-                    } else if content != "\n" {
+                    } else {
                         min = min.min(count);
                         leading = None;
                     }
                 }
-                if line.ends_with('\n') {
+                if i < bytes.len() {
+                    if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     leading = Some(0);
                 }
             }

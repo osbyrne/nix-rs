@@ -12,7 +12,8 @@ use super::{
     regex::{CompiledRegex, SplitPart},
     search_path::{find_file, SearchPathEntry},
     toml::{parse_toml, TomlValue},
-    Attrs, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result, Task, Value, WorkerVm,
+    resolve_path_constants, Attrs, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result,
+    Task, Value, WorkerVm,
 };
 use crate::{compile, parse};
 use nix_rs_core::{hash::HashAlgorithm, Hash};
@@ -243,12 +244,19 @@ impl WorkerVm<'_, '_> {
                             .push(self.worker_id, NixString::plain(s.clone())),
                     );
                 }
+                let path_constants = resolve_path_constants(
+                    &self.shared.heap,
+                    self.worker_id,
+                    &base_dir,
+                    &program,
+                );
                 let module = Arc::new(Module {
                     program: ProgramStorage::Owned(program),
                     base_dir,
                     source_name,
                     is_file: true,
                     string_ids,
+                    path_constants,
                 });
 
                 let mut cache = self.shared.import_cache.lock().unwrap();

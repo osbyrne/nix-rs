@@ -3,7 +3,7 @@ use crate::{
     lexer::{Lexer, Token, TokenKind as K},
     Span, SyntaxError,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Box<SyntaxError>>;
 
@@ -21,13 +21,23 @@ type Result<T> = std::result::Result<T, Box<SyntaxError>>;
 pub fn parse(source: &str) -> std::result::Result<Ast<'_>, SyntaxError> {
     let mut lexer = Lexer::new(source);
     let current = lexer.next().unwrap()?;
+    let eof = Token {
+        kind: K::Eof,
+        span: Span {
+            start: source.len() as u32,
+            end: source.len() as u32,
+        },
+    };
     Parser {
         source,
         lexer,
         current,
-        ahead: VecDeque::new(),
+        ahead: [eof; 2],
+        ahead_len: 0,
         end: 0,
         nodes: Nodes::default(),
+        ranges: Vec::new(),
+        patterns: Vec::new(),
         items: Builder::default(),
         parts: Builder::default(),
         attrs: Builder::default(),
@@ -42,9 +52,12 @@ struct Parser<'s> {
     source: &'s str,
     lexer: Lexer<'s>,
     current: Token,
-    ahead: VecDeque<Token>,
+    ahead: [Token; 2],
+    ahead_len: usize,
     end: u32,
     nodes: Nodes,
+    ranges: Vec<(u32, u32)>,
+    patterns: Vec<Pattern>,
     items: Builder<NodeId>,
     parts: Builder<Part>,
     attrs: Builder<Attr>,
@@ -62,11 +75,13 @@ impl<'s> Parser<'s> {
             root,
             source: self.source,
             nodes: self.nodes,
+            ranges: self.ranges,
             items: self.items.arena,
             parts: self.parts.arena,
             attrs: self.attrs.arena,
             bindings: self.bindings.arena,
             formals: self.formals.arena,
+            patterns: self.patterns,
         };
         ast.validate_bindings()?;
         Ok(ast)
@@ -97,8 +112,19 @@ impl<'s> Parser<'s> {
 
     // Only lambda and legacy let disambiguation need lookahead, at most two tokens.
     fn peek(&mut self, n: usize) -> Result<K> {
-        while self.ahead.len() < n {
-            self.ahead.push_back(self.lexer.next().unwrap()?);
+        while self.ahead_len < n {
+            let token = match self.lexer.next() {
+                Some(token) => token?,
+                None => Token {
+                    kind: K::Eof,
+                    span: Span {
+                        start: self.source.len() as u32,
+                        end: self.source.len() as u32,
+                    },
+                },
+            };
+            self.ahead[self.ahead_len] = token;
+            self.ahead_len += 1;
         }
         Ok(self.ahead[n - 1].kind)
     }
@@ -106,9 +132,22 @@ impl<'s> Parser<'s> {
     fn bump(&mut self) -> Result<Span> {
         let span = self.current.span;
         self.end = span.end;
-        self.current = match self.ahead.pop_front() {
-            Some(t) => t,
-            None => self.lexer.next().unwrap()?,
+        self.current = if self.ahead_len > 0 {
+            let next = self.ahead[0];
+            self.ahead[0] = self.ahead[1];
+            self.ahead_len -= 1;
+            next
+        } else {
+            match self.lexer.next() {
+                Some(token) => token?,
+                None => Token {
+                    kind: K::Eof,
+                    span: Span {
+                        start: self.source.len() as u32,
+                        end: self.source.len() as u32,
+                    },
+                },
+            }
         };
         Ok(span)
     }
@@ -163,7 +202,7 @@ impl<'s> Parser<'s> {
                     let param = if self.eat(K::At)? {
                         self.pattern(Some(name), depth)?
                     } else {
-                        Param::Name(name)
+                        Param::name(name)
                     };
                     self.expect(K::Colon, "`:` after lambda parameter")?;
                     Prefix::Lambda(param)
@@ -249,6 +288,9 @@ impl<'s> Parser<'s> {
             if !self.eat(K::Comma)? {
                 break;
             }
+            if self.current.kind == K::RBrace {
+                return Err(self.expected("a parameter name or `...`"));
+            }
         }
         self.expect(K::RBrace, "`}` after lambda pattern")?;
         if alias.is_none() && self.eat(K::At)? {
@@ -259,11 +301,14 @@ impl<'s> Parser<'s> {
                 return Err(self.error(name, "lambda alias duplicates a parameter"));
             }
         }
-        Ok(Param::Pattern {
+        let formals = self.formals.finish(mark, &mut self.ranges);
+        let id = PatternId::from_index(self.patterns.len() as u32);
+        self.patterns.push(Pattern {
             alias,
+            formals,
             ellipsis,
-            formals: self.formals.finish(mark),
-        })
+        });
+        Ok(Param::pattern(id))
     }
 
     // Pipes are two separate grammar productions. A direction change requires
@@ -358,8 +403,38 @@ impl<'s> Parser<'s> {
             }
             previous = lbp;
             self.bump()?;
-            let right = self.binary(rbp, depth + 1)?;
-            left = self.node(start, Expr::Binary { op, left, right });
+            if lbp == rbp {
+                // Fold long right-associative chains (`->`, `//`, `++`) with
+                // an explicit stack instead of recursing per operator.
+                let mut operands = vec![left];
+                let mut ops = vec![op];
+                loop {
+                    operands.push(self.binary(lbp + 1, depth + 1)?);
+                    if matches!(self.current.kind, K::Binary(next) if next == op) {
+                        self.bump()?;
+                        ops.push(op);
+                    } else {
+                        break;
+                    }
+                }
+                let mut right = operands.pop().unwrap();
+                while let Some(lhs) = operands.pop() {
+                    let op = ops.pop().unwrap();
+                    let node_start = self.nodes[lhs].span.start;
+                    right = self.node(
+                        node_start,
+                        Expr::Binary {
+                            op,
+                            left: lhs,
+                            right,
+                        },
+                    );
+                }
+                left = right;
+            } else {
+                let right = self.binary(rbp, depth + 1)?;
+                left = self.node(start, Expr::Binary { op, left, right });
+            }
         }
         Ok(left)
     }
@@ -429,11 +504,7 @@ impl<'s> Parser<'s> {
         let expr = match kind {
             K::Ident => {
                 self.bump()?;
-                if span.text(self.source) == "__curPos" {
-                    Expr::CurrentPosition
-                } else {
-                    Expr::Ident
-                }
+                Expr::Ident
             }
             K::Integer => {
                 self.bump()?;
@@ -501,7 +572,7 @@ impl<'s> Parser<'s> {
                     let item = self.select(depth + 1)?;
                     self.items.pending.push(item);
                 }
-                Expr::List(self.items.finish(mark))
+                Expr::List(self.items.finish(mark, &mut self.ranges))
             }
             _ => return Err(self.expected("an expression")),
         };
@@ -527,8 +598,8 @@ impl<'s> Parser<'s> {
                 K::Text => Part::Literal(self.bump()?),
                 K::Escape => Part::Escape(self.bump()?),
                 K::Interpolation => {
-                    let (span, value) = self.interpolation(depth)?;
-                    Part::Interpolation { span, value }
+                    let (_, value) = self.interpolation(depth)?;
+                    Part::Interpolation { value }
                 }
                 K::StringEnd | K::PathEnd => {
                     self.bump()?;
@@ -538,7 +609,7 @@ impl<'s> Parser<'s> {
             };
             self.parts.pending.push(part);
         }
-        let parts = self.parts.finish(mark);
+        let parts = self.parts.finish(mark, &mut self.ranges);
         let expr = if kind == K::Path {
             Expr::Path(parts)
         } else {
@@ -570,7 +641,7 @@ impl<'s> Parser<'s> {
         while self.eat(K::Dot)? {
             self.attr(depth)?;
         }
-        Ok(self.attrs.finish(mark))
+        Ok(self.attrs.finish(mark, &mut self.ranges))
     }
 
     fn bindings(&mut self, stop: K, depth: usize) -> Result<Slice<Binding>> {
@@ -579,7 +650,6 @@ impl<'s> Parser<'s> {
             if self.current.kind == K::Eof {
                 return Err(self.expected(if stop == K::In { "`in`" } else { "`}`" }));
             }
-            let start = self.current.span.start;
             let binding = if self.eat(K::Inherit)? {
                 let from = if self.eat(K::LParen)? {
                     let value = self.expr(depth + 1)?;
@@ -596,23 +666,18 @@ impl<'s> Parser<'s> {
                     self.attr(depth)?;
                 }
                 Binding::Inherit {
-                    span: self.span(start),
                     from,
-                    names: self.attrs.finish(names),
+                    names: self.attrs.finish(names, &mut self.ranges),
                 }
             } else {
                 let path = self.attrpath(depth)?;
                 self.expect(K::Assign, "`=` after attribute path")?;
                 let value = self.expr(depth + 1)?;
                 self.expect(K::Semi, "`;` after binding")?;
-                Binding::Assign {
-                    span: self.span(start),
-                    path,
-                    value,
-                }
+                Binding::Assign { path, value }
             };
             self.bindings.pending.push(binding);
         }
-        Ok(self.bindings.finish(mark))
+        Ok(self.bindings.finish(mark, &mut self.ranges))
     }
 }

@@ -58,17 +58,13 @@ pub fn verify_and_publish_outputs(
     let mut candidate_refs: BTreeSet<StorePath> = input_closure.clone();
 
     for (name, output) in &drv.outputs {
-        let store_path = match output {
-            DrvOutput::InputAddressed(p) => p.clone(),
-            DrvOutput::Fixed { path, .. } => path.clone(),
-            DrvOutput::Deferred | DrvOutput::Floating(_) | DrvOutput::Impure(_) => {
-                return Err(BuildError::UnsupportedDerivation {
-                    drv_path: drv_path.clone(),
-                    reason: format!(
-                        "output '{name}' does not have a predetermined store path (deferred/floating/impure CA outputs are not yet supported)"
-                    ),
-                });
-            }
+        let Some(store_path) = output.fixed_path().cloned() else {
+            return Err(BuildError::UnsupportedDerivation {
+                drv_path: drv_path.clone(),
+                reason: format!(
+                    "output '{name}' does not have a predetermined store path (deferred/floating/impure CA outputs are not yet supported)"
+                ),
+            });
         };
         candidate_refs.insert(store_path.clone());
         output_specs.push((name.clone(), store_path, output));
@@ -146,24 +142,19 @@ pub fn verify_and_publish_outputs(
 
             // Check fixed-output hash if this is a fixed-output derivation.
             let mut ca_string = None;
-            if let DrvOutput::Fixed { algo, digest, .. } = out_spec {
-                let hash_algo = HashAlgorithm::parse(algo.algorithm).map_err(|reason| {
-                    BuildError::UnsupportedDerivation {
-                        drv_path: drv_path.clone(),
-                        reason,
-                    }
-                })?;
-                let actual = match algo.method {
-                    "nar" => {
+            if let DrvOutput::Fixed(fixed) = out_spec {
+                let hash_algo = fixed.algo.algorithm;
+                let actual = match fixed.algo.method {
+                    nix_rs_core::derivation::ContentIngestionMethod::Nar => {
                         if hash_algo == HashAlgorithm::Sha256 {
                             nar_hash
                         } else {
                             hash_algo
-                                .hash_with(|sink| nar::encode(&staged, sink))
+                                .hash_nar(&staged)
                                 .map_err(|e| BuildError::io("hashing fixed NAR output", e))?
                         }
                     }
-                    "flat" => {
+                    nix_rs_core::derivation::ContentIngestionMethod::Flat => {
                         let meta = fs::symlink_metadata(&staged).map_err(|e| {
                             BuildError::io("stat fixed flat output", e)
                         })?;
@@ -189,7 +180,7 @@ pub fn verify_and_publish_outputs(
                         });
                     }
                 };
-                let expected = Hash::from_bytes(hash_algo, digest).map_err(|reason| {
+                let expected = Hash::from_bytes(hash_algo, &fixed.digest).map_err(|reason| {
                     BuildError::InvalidOutput {
                         drv_path: drv_path.clone(),
                         output: out_name.clone(),
@@ -205,7 +196,7 @@ pub fn verify_and_publish_outputs(
                         actual: actual.to_sri(),
                     });
                 }
-                let prefix = if algo.method == "nar" { "r:" } else { "" };
+                let prefix = fixed.algo.method.aterm_prefix();
                 ca_string = Some(format!(
                     "fixed:{prefix}{}:{}",
                     expected.algorithm(),
@@ -283,13 +274,8 @@ fn parse_ref_policy(
         // Policy entries can be either a full store path or an output name of this derivation.
         if let Ok(sp) = StorePath::parse_in(store_dir, token) {
             set.insert(sp);
-        } else if let Some(out) = drv.outputs.get(token) {
-            match out {
-                DrvOutput::InputAddressed(p) | DrvOutput::Fixed { path: p, .. } => {
-                    set.insert(p.clone());
-                }
-                _ => {}
-            }
+        } else if let Some(p) = drv.outputs.get(token).and_then(DrvOutput::fixed_path) {
+            set.insert(p.clone());
         }
     }
     Ok(Some(set))

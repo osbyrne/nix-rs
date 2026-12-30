@@ -2,7 +2,6 @@
 //! writable build and output paths and pass it as a file even for large closures.
 
 use super::{extract_store_path_prefix, SandboxConfig, SandboxRequest};
-use nix_rs_core::derivation::Output;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Write;
@@ -78,9 +77,8 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
     let staging = root.join("store");
     let mut ancestors = BTreeSet::from([staging.clone()]);
     for output in req.drv.outputs.values() {
-        let path = match output {
-            Output::InputAddressed(path) | Output::Fixed { path, .. } => path,
-            _ => return Err(invalid("Seatbelt requires predetermined output paths")),
+        let Some(path) = output.fixed_path() else {
+            return Err(invalid("Seatbelt requires predetermined output paths"));
         };
         writeln!(
             rules,

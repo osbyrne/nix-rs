@@ -258,12 +258,12 @@ impl Command {
             return nar::encode(path, out).map_err(|e| format!("{}: {e}", path.display()));
         }
         for path in paths {
-            let hash = algo
-                .hash_with(|sink| match method {
-                    FileIngestionMethod::Flat => io::copy(&mut File::open(path)?, sink).map(|_| ()),
-                    FileIngestionMethod::Recursive => nar::encode(path, sink),
-                })
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let hash = match method {
+                FileIngestionMethod::Flat => algo
+                    .hash_with(|sink| io::copy(&mut File::open(path)?, sink).map(|_| ())),
+                FileIngestionMethod::Recursive => algo.hash_nar(path),
+            }
+            .map_err(|e| format!("{}: {e}", path.display()))?;
             let text = match format {
                 Format::Sri => hash.to_sri(),
                 Format::Base16 => hash.to_hex(),

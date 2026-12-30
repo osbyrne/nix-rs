@@ -1128,11 +1128,7 @@ fn resolve_dev_env(opts: &DevOptions) -> Result<ResolvedDevEnv, String> {
     let cwd = env::current_dir().map_err(|e| format!("reading current directory: {e}"))?;
     let mut output_rewrites = BTreeMap::new();
     for (out_name, out_spec) in &eval_drv.drv.outputs {
-        let sp = match out_spec {
-            DrvOutput::InputAddressed(sp) | DrvOutput::Fixed { path: sp, .. } => Some(sp),
-            _ => None,
-        };
-        if let Some(sp) = sp {
+        if let Some(sp) = out_spec.fixed_path() {
             let mutable = cwd.join("outputs").join(out_name);
             output_rewrites.insert(
                 sp.as_str().to_owned(),
@@ -1525,15 +1521,9 @@ fn realize_dev_inputs(
     for (dep_drv_path, input) in &drv.input_drvs {
         let dep_drv = load_derivation(dep_drv_path, artifacts, layout)?;
         for out_name in &input.outputs {
-            if let Some(out_spec) = dep_drv.outputs.get(out_name) {
-                let sp = match out_spec {
-                    DrvOutput::InputAddressed(sp) | DrvOutput::Fixed { path: sp, .. } => Some(sp),
-                    _ => None,
-                };
-                if let Some(sp) = sp {
-                    output_to_drv.insert(sp.clone(), (dep_drv_path.clone(), out_name.clone()));
-                    needed_paths.push(sp.clone());
-                }
+            if let Some(sp) = dep_drv.outputs.get(out_name).and_then(DrvOutput::fixed_path) {
+                output_to_drv.insert(sp.clone(), (dep_drv_path.clone(), out_name.to_owned()));
+                needed_paths.push(sp.clone());
             }
         }
     }
@@ -1992,11 +1982,7 @@ fn render_structured_attrs_sh(
     }
     sh.push_str("declare -A outputs=(");
     for (out_name, out_spec) in &drv.outputs {
-        let sp = match out_spec {
-            DrvOutput::InputAddressed(sp) | DrvOutput::Fixed { path: sp, .. } => Some(sp),
-            _ => None,
-        };
-        if let Some(sp) = sp {
+        if let Some(sp) = out_spec.fixed_path() {
             let mapped = apply_rewrites(sp.as_str(), input_remaps);
             sh.push_str(&format!(
                 "[{}]={} ",

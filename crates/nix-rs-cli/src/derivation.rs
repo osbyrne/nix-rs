@@ -12,23 +12,27 @@ const VERSION: u32 = 4;
 
 fn input_json(input: &Input) -> Value {
     let children: Map<_, _> = input
-        .dynamic_outputs
-        .iter()
+        .dynamic_outputs_map()
+        .into_iter()
+        .flat_map(|m| m.iter())
         .map(|(name, child)| (name.clone(), input_json(child)))
         .collect();
-    json!({"dynamicOutputs": children, "outputs": input.outputs})
+    let outputs: Vec<&str> = input.outputs.iter().collect();
+    json!({"dynamicOutputs": children, "outputs": outputs})
 }
 
 fn output_json(output: &Output) -> Value {
     match output {
         Output::InputAddressed(path) => json!({"path": path.base_name()}),
         Output::Deferred => json!({}),
-        Output::Fixed { algo, digest, .. } => {
-            json!({"hash": algo.sri(digest), "method": algo.method})
+        Output::Fixed(fixed) => {
+            json!({"hash": fixed.algo.sri(&fixed.digest), "method": fixed.algo.method_str()})
         }
-        Output::Floating(algo) => json!({"hashAlgo": algo.algorithm, "method": algo.method}),
+        Output::Floating(algo) => {
+            json!({"hashAlgo": algo.algorithm_str(), "method": algo.method_str()})
+        }
         Output::Impure(algo) => {
-            json!({"hashAlgo": algo.algorithm, "impure": true, "method": algo.method})
+            json!({"hashAlgo": algo.algorithm_str(), "impure": true, "method": algo.method_str()})
         }
     }
 }

@@ -5,35 +5,63 @@ use std::fmt;
 
 pub const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-pub(crate) fn digit(byte: u8) -> Option<u8> {
-    const DIGITS: [Option<u8>; 256] = {
-        let mut table = [None; 256];
-        let mut i = 0;
-        while i < ALPHABET.len() {
-            table[ALPHABET[i] as usize] = Some(i as u8);
-            i += 1;
-        }
-        table
-    };
-    DIGITS[byte as usize]
+const INVALID: u8 = 0xFF;
+
+const DECODE_TABLE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        table[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+/// Returns `true` if `byte` is a valid ASCII Nix32 digit.
+#[inline]
+pub const fn is_digit(byte: u8) -> bool {
+    DECODE_TABLE[byte as usize] != INVALID
 }
 
-pub fn encode(bytes: &[u8]) -> String {
-    let mut digits = Vec::with_capacity((bytes.len() * 8).div_ceil(5));
+#[inline]
+pub(crate) const fn digit(byte: u8) -> Option<u8> {
+    let v = DECODE_TABLE[byte as usize];
+    if v == INVALID {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Encode `bytes` into `out` (which must have length `(bytes.len() * 8).div_ceil(5)`),
+/// returning the encoded ASCII slice without heap allocation.
+pub(crate) fn encode_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
+    let expected = (bytes.len() * 8).div_ceil(5);
+    debug_assert_eq!(out.len(), expected);
+    let mut pos = expected;
     let (mut pending, mut bits) = (0u16, 0);
     for &byte in bytes {
         pending |= u16::from(byte) << bits;
         bits += 8;
         while bits >= 5 {
-            digits.push(ALPHABET[(pending & 31) as usize]);
+            pos -= 1;
+            out[pos] = ALPHABET[(pending & 31) as usize];
             pending >>= 5;
             bits -= 5;
         }
     }
     if bits != 0 {
-        digits.push(ALPHABET[pending as usize]);
+        pos -= 1;
+        out[pos] = ALPHABET[pending as usize];
     }
-    digits.reverse();
+    debug_assert_eq!(pos, 0);
+    std::str::from_utf8(out).expect("the Nix32 alphabet is ASCII")
+}
+
+pub fn encode(bytes: &[u8]) -> String {
+    let len = (bytes.len() * 8).div_ceil(5);
+    let mut digits = vec![0u8; len];
+    encode_into(bytes, &mut digits);
     String::from_utf8(digits).expect("the Nix32 alphabet is ASCII")
 }
 
@@ -56,8 +84,8 @@ pub fn decode(input: &str) -> Result<Vec<u8>, DecodeError> {
     let mut bytes = Vec::with_capacity(input.len() * 5 / 8);
     let (mut pending, mut bits) = (0u16, 0);
     for (offset, byte) in input.bytes().enumerate().rev() {
-        let digit = digit(byte).ok_or(DecodeError { offset })?;
-        pending |= u16::from(digit) << bits;
+        let d = digit(byte).ok_or(DecodeError { offset })?;
+        pending |= u16::from(d) << bits;
         bits += 5;
         if bits >= 8 {
             bytes.push(pending as u8);
@@ -119,6 +147,15 @@ mod tests {
     fn rejects_non_alphabet_bytes() {
         for invalid in ["e", "o", "u", "t", "A", "=", " ", "\n", "é"] {
             assert!(decode(&format!("00{invalid}00")).is_err());
+        }
+    }
+
+    #[test]
+    fn is_digit_matches_alphabet_and_table_size() {
+        assert_eq!(std::mem::size_of_val(&DECODE_TABLE), 256);
+        for b in 0u8..=255 {
+            assert_eq!(is_digit(b), ALPHABET.contains(&b));
+            assert_eq!(digit(b).is_some(), is_digit(b));
         }
     }
 }

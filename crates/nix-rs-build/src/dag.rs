@@ -4,7 +4,7 @@
 use crate::error::{BuildError, BuildResult};
 use crate::store::LocalBuildStore;
 use nix_rs_core::{
-    derivation::{Derivation, Output as DrvOutput},
+    derivation::Derivation,
     StorePath,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -116,7 +116,7 @@ impl BuildDag {
             if drv
                 .input_drvs
                 .values()
-                .any(|inp| !inp.dynamic_outputs.is_empty())
+                .any(nix_rs_core::derivation::Input::has_dynamic_outputs)
             {
                 return Err(BuildError::UnsupportedDerivation {
                     drv_path: drv_path.clone(),
@@ -185,7 +185,7 @@ impl BuildDag {
                 .derivation
                 .input_drvs
                 .iter()
-                .map(|(p, inp)| (p.clone(), inp.outputs.clone()))
+                .map(|(p, inp)| (p.clone(), inp.outputs.to_btree_set()))
                 .collect();
 
             let mut dep_ids = Vec::with_capacity(input_drvs.len());
@@ -283,9 +283,8 @@ fn all_outputs_valid(
         let Some(output) = drv.outputs.get(name) else {
             return false;
         };
-        let path = match output {
-            DrvOutput::InputAddressed(p) | DrvOutput::Fixed { path: p, .. } => p,
-            _ => return false,
+        let Some(path) = output.fixed_path() else {
+            return false;
         };
         if !store.is_valid_path(path) {
             return false;

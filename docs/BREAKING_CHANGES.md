@@ -8,6 +8,28 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Hardened `nix-rs-core` types, strict ATerm/hex codecs, and `xp-dyn-drv` 2-tuples
+
+Previously in `nix-rs-core`:
+- `Hash` and `HashAlgorithm` did not include `Blake3`.
+- `derivation::ContentAlgorithm` stored two `&'static str` fields (`method`, `algorithm`).
+- `derivation::Output::Fixed` was an inline struct variant (`Output::Fixed { path, algo, digest }`), making `Output` 88 bytes.
+- `derivation::Input` stored `outputs: BTreeSet<String>` and `dynamic_outputs: BTreeMap<String, Input>` directly.
+- `Hash::parse_nix` and ATerm fixed-output digest parsing accepted leading `'+'` signs in hex strings via `u8::from_str_radix`, `Hash::parse_nix` fell through on unknown SRI algorithm prefixes, ATerm parsing silently overwrote duplicate keys and accepted empty output names, and `DrvWithVersion("xp-dyn-drv", ...)` emitted bare `[outputs]` instead of uniform 2-tuples `(outputs, dynamic_outputs)` for entries without nested dynamic outputs.
+
+New behavior:
+- `Hash` and `HashAlgorithm` gained `Blake3` (`Hash::Blake3([u8; 32])`, `HashAlgorithm::Blake3`), `Hash::algorithm_kind() -> HashAlgorithm` was added, `HashAlgorithm` now implements `Ord`, `PartialOrd`, `Hash`, `Display`, and `FromStr`, and `Sha256Digest([u8; 32])` was added. Exhaustive matches on `Hash` or `HashAlgorithm` must handle `Blake3`.
+- `derivation::ContentAlgorithm` is now a 2-byte `Copy` pair of `ContentIngestionMethod` (`Flat | Nar | Git | Text`) and `HashAlgorithm` (with `method_str()` / `algorithm_str()` helpers).
+- `derivation::Output::Fixed` is now a boxed tuple variant `Output::Fixed(Box<FixedOutput>)` (shrinking `Output` to <= 32 bytes), with `Output::fixed(...)` and `Output::fixed_path() -> Option<&StorePath>` helpers.
+- `derivation::Input::outputs` is now `OutputSet` (`Out | Custom(Box<BTreeSet<String>>)`), and `Input::dynamic_outputs` is `Option<Box<BTreeMap<String, Input>>>` (with `Input::out()`, `Input::single(...)`, `Input::has_dynamic_outputs()`, and `Input::dynamic_outputs_map()`).
+- Strict LUT hex decoding rejects `'+'`/`'-'` signs in both `Hash::parse_nix` and ATerm digests; `Hash::parse_nix` immediately errors on unknown SRI algorithm prefixes; ATerm parsing rejects duplicate keys (`outputs`, `input_drvs`, `input.outputs`, `input.dynamic_outputs`, `input_srcs`, `env`) and empty output names; `xp-dyn-drv` ATerm parsing and serialization uniformly use 2-tuples `(outputs, dynamic_outputs)` for every `inputDrvs` node.
+- `nar::encode` now uses safe `dirfd`-relative `rustix::fs` traversal (`openat(..., O_NOFOLLOW | O_NONBLOCK)` + `fstat` + `readlinkat`) and fails with `InvalidData` if a regular file grows during encoding rather than silently truncating.
+
+Migration notes:
+- Update pattern matches on `Output::Fixed { .. }` to `Output::Fixed(fixed)` or call `output.fixed_path()` when only the predetermined `StorePath` is needed.
+- Construct `ContentAlgorithm` with `ContentIngestionMethod` and `HashAlgorithm` (e.g. `ContentAlgorithm::new(ContentIngestionMethod::Nar, HashAlgorithm::Sha256)`).
+- Replace `Input { outputs: BTreeSet::from(["out".into()]), dynamic_outputs: BTreeMap::new() }` with `Input::out()`, check `input.has_dynamic_outputs()`, and call `input.outputs.to_btree_set()` where an owned `BTreeSet<String>` is required.
+
 ### Standalone daemon and store selection
 
 Previously `nix-rs daemon` passed through to upstream Nix and `daemon`

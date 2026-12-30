@@ -1,8 +1,13 @@
 //! Validated absolute store paths and Nix store path fingerprints.
 //! See <https://nix.dev/manual/nix/stable/protocols/store-path>.
 
+use crate::hash::encode_hex_buf;
 use crate::{nixbase32, Hash, DEFAULT_STORE_DIR};
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::hash::{Hash as StdHash, Hasher};
+use std::sync::Arc;
+use std::{fmt, str::FromStr};
 
 const HASH_LEN: usize = 32;
 const MAX_NAME_LEN: usize = 211;
@@ -32,30 +37,40 @@ fn check_store_dir(dir: &str) -> Result<(), StorePathError> {
     let Some(rest) = dir.strip_prefix('/') else {
         return Err(StorePathError::InvalidStoreDir);
     };
-    if rest.contains('\0') || rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    if dir.len() >= u16::MAX as usize
+        || rest.contains('\0')
+        || rest.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
         return Err(StorePathError::InvalidStoreDir);
     }
     Ok(())
 }
 
-fn check_name(name: &str) -> Result<(), StorePathError> {
-    if name.is_empty()
-        || name.len() > MAX_NAME_LEN
-        || matches!(name.split('-').next(), Some("." | ".."))
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
-    {
-        return Err(StorePathError::InvalidName);
-    }
-    Ok(())
+/// A complete path to one store object. Parsing never accesses the filesystem.
+///
+/// Backed by `Arc<str>` + `base_offset: u16` for O(1) cloning and O(1) slicing
+/// of `store_dir()`, `base_name()`, `hash_part()`, and `name()`.
+#[derive(Clone, Debug)]
+pub struct StorePath {
+    full: Arc<str>,
+    base_offset: u16,
 }
 
-/// A complete path to one store object. Parsing never accesses the filesystem.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct StorePath(String);
-
 impl StorePath {
+    /// Validate a Nix store object name (the suffix after `<32-char-hash>-`).
+    pub fn validate_name(name: &str) -> Result<(), StorePathError> {
+        if name.is_empty()
+            || name.len() > MAX_NAME_LEN
+            || matches!(name.split('-').next(), Some("." | ".."))
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
+        {
+            return Err(StorePathError::InvalidName);
+        }
+        Ok(())
+    }
+
     /// Parse a path in the default store.
     pub fn parse(path: &str) -> Result<Self, StorePathError> {
         Self::parse_in(DEFAULT_STORE_DIR, path)
@@ -69,31 +84,92 @@ impl StorePath {
             return Err(StorePathError::WrongStore);
         }
         let (hash, name) = base.split_once('-').ok_or(StorePathError::InvalidHash)?;
-        if hash.len() != HASH_LEN || !hash.bytes().all(|c| nixbase32::digit(c).is_some()) {
+        if hash.len() != HASH_LEN || !hash.bytes().all(nixbase32::is_digit) {
             return Err(StorePathError::InvalidHash);
         }
-        check_name(name)?;
-        Ok(Self(path.to_owned()))
+        Self::validate_name(name)?;
+        Ok(Self {
+            full: Arc::from(path),
+            base_offset: (store_dir.len() + 1) as u16,
+        })
     }
 
+    fn from_parts(store_dir: &str, hash_part: &str, name: &str) -> Self {
+        debug_assert_eq!(hash_part.len(), HASH_LEN);
+        debug_assert!(store_dir.len() < u16::MAX as usize);
+        let mut full = String::with_capacity(store_dir.len() + 1 + HASH_LEN + 1 + name.len());
+        full.push_str(store_dir);
+        full.push('/');
+        full.push_str(hash_part);
+        full.push('-');
+        full.push_str(name);
+        Self {
+            full: Arc::from(full),
+            base_offset: (store_dir.len() + 1) as u16,
+        }
+    }
+
+    #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.full
     }
 
+    #[inline]
     pub fn store_dir(&self) -> &str {
-        self.0.rsplit_once('/').unwrap().0
+        &self.full[..usize::from(self.base_offset) - 1]
     }
 
+    #[inline]
     pub fn base_name(&self) -> &str {
-        self.0.rsplit_once('/').unwrap().1
+        &self.full[usize::from(self.base_offset)..]
     }
 
+    #[inline]
     pub fn hash_part(&self) -> &str {
-        &self.base_name()[..HASH_LEN]
+        let start = usize::from(self.base_offset);
+        &self.full[start..start + HASH_LEN]
     }
 
+    #[inline]
     pub fn name(&self) -> &str {
-        &self.base_name()[HASH_LEN + 1..]
+        &self.full[usize::from(self.base_offset) + HASH_LEN + 1..]
+    }
+}
+
+impl PartialEq for StorePath {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        *self.full == *other.full
+    }
+}
+
+impl Eq for StorePath {}
+
+impl PartialOrd for StorePath {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StorePath {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.full.cmp(&other.full)
+    }
+}
+
+impl StdHash for StorePath {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.full.hash(state);
+    }
+}
+
+impl AsRef<str> for StorePath {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -111,6 +187,17 @@ impl fmt::Display for StorePath {
     }
 }
 
+fn finish_store_path(store_dir: &str, digest: [u8; 32], name: &str) -> StorePath {
+    // Nix compressHash folds the last 12 bytes into the first 12 by XOR.
+    let mut compressed = [0u8; 20];
+    for (i, byte) in digest.iter().enumerate() {
+        compressed[i % 20] ^= byte;
+    }
+    let mut part_buf = [0u8; HASH_LEN];
+    let part = nixbase32::encode_into(&compressed, &mut part_buf);
+    StorePath::from_parts(store_dir, part, name)
+}
+
 /// Compute a store path from a complete Nix type string (e.g. `text`,
 /// `source` or `output:out`) and the digest of the inner fingerprint.
 pub fn make_store_path(
@@ -120,20 +207,20 @@ pub fn make_store_path(
     name: &str,
 ) -> Result<StorePath, StorePathError> {
     check_store_dir(store_dir)?;
-    check_name(name)?;
-    let fingerprint = format!(
-        "{path_type}:{}:{}:{store_dir}:{name}",
-        hash.algorithm(),
-        hash.to_hex()
-    );
-    let digest = Hash::sha256(fingerprint.as_bytes());
-    // Nix compressHash folds the last 12 bytes into the first 12 by XOR.
-    let mut compressed = [0u8; 20];
-    for (i, byte) in digest.as_bytes().iter().enumerate() {
-        compressed[i % 20] ^= byte;
-    }
-    let part = nixbase32::encode(&compressed);
-    Ok(StorePath(format!("{store_dir}/{part}-{name}")))
+    StorePath::validate_name(name)?;
+    let mut hasher = Sha256::new();
+    hasher.update(path_type.as_bytes());
+    hasher.update(b":");
+    hasher.update(hash.algorithm().as_bytes());
+    hasher.update(b":");
+    let mut hex_buf = [0u8; 128];
+    let hex = encode_hex_buf(hash.as_bytes(), &mut hex_buf);
+    hasher.update(hex);
+    hasher.update(b":");
+    hasher.update(store_dir.as_bytes());
+    hasher.update(b":");
+    hasher.update(name.as_bytes());
+    Ok(finish_store_path(store_dir, hasher.finalize().into(), name))
 }
 
 /// Compute a `builtins.toFile` path. The content already includes any
@@ -144,15 +231,60 @@ pub fn make_text_path(
     content: &[u8],
     references: &[StorePath],
 ) -> Result<StorePath, StorePathError> {
-    let mut path_type = String::from("text");
-    for reference in references.iter().collect::<BTreeSet<_>>() {
+    check_store_dir(store_dir)?;
+    StorePath::validate_name(name)?;
+    for reference in references {
         if reference.store_dir() != store_dir {
             return Err(StorePathError::WrongStore);
         }
-        path_type.push(':');
-        path_type.push_str(reference.as_str());
     }
-    make_store_path(store_dir, &path_type, &Hash::sha256(content), name)
+
+    let content_digest: [u8; 32] = Sha256::digest(content).into();
+    let mut hasher = Sha256::new();
+    hasher.update(b"text");
+
+    match references {
+        [] => {}
+        [only] => {
+            hasher.update(b":");
+            hasher.update(only.as_str().as_bytes());
+        }
+        many if many.len() <= 16 => {
+            let mut stack_refs = [""; 16];
+            let slice = &mut stack_refs[..many.len()];
+            for (dst, r) in slice.iter_mut().zip(many.iter()) {
+                *dst = r.as_str();
+            }
+            slice.sort_unstable();
+            let mut prev: Option<&str> = None;
+            for &r in slice.iter() {
+                if prev != Some(r) {
+                    hasher.update(b":");
+                    hasher.update(r.as_bytes());
+                    prev = Some(r);
+                }
+            }
+        }
+        many => {
+            let mut refs: Vec<&str> = many.iter().map(StorePath::as_str).collect();
+            refs.sort_unstable();
+            refs.dedup();
+            for r in refs {
+                hasher.update(b":");
+                hasher.update(r.as_bytes());
+            }
+        }
+    }
+
+    hasher.update(b":sha256:");
+    let mut hex_buf = [0u8; 64];
+    let hex = encode_hex_buf(&content_digest, &mut hex_buf);
+    hasher.update(hex);
+    hasher.update(b":");
+    hasher.update(store_dir.as_bytes());
+    hasher.update(b":");
+    hasher.update(name.as_bytes());
+    Ok(finish_store_path(store_dir, hasher.finalize().into(), name))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,19 +310,31 @@ pub fn make_fixed_output_path(
         (FileIngestionMethod::Recursive, _) => "r:",
         (FileIngestionMethod::Flat, _) => "",
     };
-    let inner = format!("fixed:out:{prefix}{}:{}:", hash.algorithm(), hash.to_hex());
-    make_store_path(
-        store_dir,
-        "output:out",
-        &Hash::sha256(inner.as_bytes()),
-        name,
-    )
+    let mut inner = Sha256::new();
+    inner.update(b"fixed:out:");
+    inner.update(prefix.as_bytes());
+    inner.update(hash.algorithm().as_bytes());
+    inner.update(b":");
+    let mut hex_buf = [0u8; 128];
+    let hex = encode_hex_buf(hash.as_bytes(), &mut hex_buf);
+    inner.update(hex);
+    inner.update(b":");
+    let inner_hash = Hash::Sha256(inner.finalize().into());
+    make_store_path(store_dir, "output:out", &inner_hash, name)
 }
 
 /// Compute `builtins.placeholder` for a derivation output name.
 pub fn placeholder(output: &str) -> String {
-    let digest = Hash::sha256(format!("nix-output:{output}").as_bytes());
-    format!("/{}", digest.to_base32())
+    let mut hasher = Sha256::new();
+    hasher.update(b"nix-output:");
+    hasher.update(output.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut b32 = [0u8; 52];
+    let encoded = nixbase32::encode_into(&digest, &mut b32);
+    let mut out = String::with_capacity(1 + encoded.len());
+    out.push('/');
+    out.push_str(encoded);
+    out
 }
 
 #[cfg(test)]
@@ -212,6 +356,10 @@ mod tests {
             assert_eq!(path.base_name(), base);
             assert_eq!(path.hash_part(), PART);
             assert_eq!(path.name(), name);
+            assert!(StorePath::validate_name(name).is_ok());
+            // O(1) clone shares the underlying Arc<str> allocation.
+            let cloned = path.clone();
+            assert!(Arc::ptr_eq(&path.full, &cloned.full));
         }
     }
 
@@ -275,6 +423,7 @@ mod tests {
             "é",
             &"x".repeat(212),
         ] {
+            assert_eq!(StorePath::validate_name(name), Err(StorePathError::InvalidName));
             assert_eq!(
                 StorePath::parse(&format!("{STORE}/{PART}-{name}")),
                 Err(StorePathError::InvalidName)
@@ -328,6 +477,28 @@ mod tests {
             make_text_path("/other", "x", b"", &[path]),
             Err(StorePathError::WrongStore)
         );
+    }
+
+    #[test]
+    fn upstream_text_reference_set_many() {
+        // Exercises the >16 references heap-sorted path and matches manual make_store_path.
+        let refs: Vec<StorePath> = (0..25)
+            .rev()
+            .map(|i| make_text_path(STORE, &format!("ref-{i}"), format!("v{i}").as_bytes(), &[]).unwrap())
+            .collect();
+        let mut with_dups = refs.clone();
+        with_dups.push(refs[0].clone());
+        let p = make_text_path(STORE, "many-refs", b"body", &with_dups).unwrap();
+
+        let mut sorted: Vec<&str> = refs.iter().map(StorePath::as_str).collect();
+        sorted.sort();
+        let mut path_type = String::from("text");
+        for r in sorted {
+            path_type.push(':');
+            path_type.push_str(r);
+        }
+        let expected = make_store_path(STORE, &path_type, &Hash::sha256(b"body"), "many-refs").unwrap();
+        assert_eq!(p, expected);
     }
 
     #[test]

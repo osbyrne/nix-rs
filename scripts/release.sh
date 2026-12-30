@@ -84,7 +84,7 @@ path.write_text(new_text, encoding="utf-8")
 PY
 
 # Sync workspace crate versions in Cargo.lock without touching external dependencies.
-cargo metadata --format-version=1 --offline >/dev/null
+python3 scripts/sync_workspace_lock.py
 
 # Verify the lockfile is now strictly valid under --locked (matching release.yml).
 cargo metadata --locked --format-version=1 >/dev/null

@@ -47,47 +47,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-
 
-      - name: Sync workspace versions in Cargo.lock (offline)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if cargo metadata --locked --format-version=1 >/dev/null 2>&1; then
-            exit 0
-          fi
-          cp Cargo.lock Cargo.lock.before
-          cargo metadata --offline --format-version=1 >/dev/null
-          python3 - <<'PY'
-          import pathlib, sys
+      - name: Sync workspace versions in Cargo.lock (if lagging Cargo.toml)
+        run: python3 scripts/sync_workspace_lock.py
 
-          def parse_blocks(text):
-              blocks = []
-              cur = []
-              for line in text.splitlines():
-                  if line == "[[package]]":
-                      if cur:
-                          blocks.append(cur)
-                      cur = [line]
-                  else:
-                      cur.append(line)
-              if cur:
-                  blocks.append(cur)
-              return blocks
-
-          before = parse_blocks(pathlib.Path("Cargo.lock.before").read_text())
-          after = parse_blocks(pathlib.Path("Cargo.lock").read_text())
-          if len(before) != len(after):
-              sys.exit("Cargo.lock package count changed; commit updated Cargo.lock.")
-          for b, a in zip(before, after):
-              if b == a:
-                  continue
-              has_source = any(l.startswith("source = ") for l in b + a)
-              b_nov = [l for l in b if not l.startswith("version = ")]
-              a_nov = [l for l in a if not l.startswith("version = ")]
-              if has_source or b_nov != a_nov:
-                  sys.exit("Cargo.lock has non-workspace dependency drift; commit updated Cargo.lock.")
-          PY
-          rm -f Cargo.lock.before
-          echo "::warning::Cargo.lock workspace versions lagged Cargo.toml; synced offline before locked release build."
+      - name: Verify Cargo.lock is in sync (--locked)
+        run: cargo metadata --locked --format-version=1 >/dev/null
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p nix-rs-cli

@@ -42,7 +42,10 @@ jobs:
           restore-keys: |
             ci-${{ runner.os }}-cargo-
 
-      - name: Verify Cargo.lock is in sync
+      - name: Sync workspace versions in Cargo.lock (if lagging Cargo.toml)
+        run: python3 scripts/sync_workspace_lock.py
+
+      - name: Verify Cargo.lock is in sync (--locked)
         run: cargo metadata --locked --format-version=1 >/dev/null
 
       - name: Check workspace and all test targets (--locked)

@@ -4,6 +4,9 @@
 //! stream tokens. No file system access or evaluator state is required.
 
 #[forbid(unsafe_code)]
+mod limits;
+
+#[forbid(unsafe_code)]
 pub mod ast;
 #[forbid(unsafe_code)]
 pub mod bytecode;

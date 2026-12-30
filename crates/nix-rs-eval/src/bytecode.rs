@@ -717,10 +717,12 @@ impl Program {
     pub fn disassemble(&self) -> String {
         let mut out = String::new();
         for (i, s) in self.strings.iter().enumerate() {
-            writeln!(out, "s{i} = {s:?}").unwrap();
+            writeln!(out, "s{i} = {s:?}")
+                .unwrap_or_else(|_| unreachable!("formatting into String"));
         }
         for (i, n) in self.numbers.iter().enumerate() {
-            writeln!(out, "n{i} = {n:?}").unwrap();
+            writeln!(out, "n{i} = {n:?}")
+                .unwrap_or_else(|_| unreachable!("formatting into String"));
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
             writeln!(
@@ -730,10 +732,10 @@ impl Program {
                 chunk.locals,
                 chunk.captures(self)
             )
-            .unwrap();
+            .unwrap_or_else(|_| unreachable!("formatting into String"));
             for (offset, op) in chunk.code(self).iter().enumerate() {
                 let pc = chunk.code_start as usize + offset;
-                let span = self.span_at(pc as u32);
+                let span = self.span_at(crate::limits::index32(pc));
                 writeln!(
                     out,
                     "  {pc:04} L{} [{}..{}] {op:?}",
@@ -741,7 +743,7 @@ impl Program {
                     span.start,
                     span.end
                 )
-                .unwrap();
+                .unwrap_or_else(|_| unreachable!("formatting into String"));
             }
         }
         out

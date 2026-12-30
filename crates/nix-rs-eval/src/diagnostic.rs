@@ -34,7 +34,7 @@ impl SyntaxError {
         let text = source[start..]
             .split('\n')
             .next()
-            .unwrap()
+            .unwrap_or("")
             .trim_end_matches('\r');
         let pad: String = prefix
             .chars()
@@ -44,7 +44,7 @@ impl SyntaxError {
             .text(source)
             .split('\n')
             .next()
-            .unwrap()
+            .unwrap_or("")
             .chars()
             .count()
             .max(1);

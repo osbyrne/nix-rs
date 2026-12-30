@@ -14,11 +14,11 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BatchKind {
     /// Force each item to weak head normal form (`builtins.parallel`, lists).
-    ForceWhnf,
+    Whnf,
     /// Force each item (and shallow children / derivation `outPath`) for rendering.
-    ForceDeepRender { json: bool, max_depth: u8 },
+    DeepRender { json: bool, max_depth: u8 },
     /// Force each `{ name, value }` entry and its `name` attribute for `listToAttrs`.
-    ForceListToAttrs,
+    ListToAttrs,
 }
 
 struct WorkRange {
@@ -60,7 +60,10 @@ impl Batch {
     #[inline]
     fn finish_n(&self, count: usize) {
         if self.remaining.fetch_sub(count, Ordering::AcqRel) == count {
-            let _guard = self.done_lock.lock().unwrap();
+            let _guard = self
+                .done_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.done_cv.notify_all();
         }
     }
@@ -68,6 +71,7 @@ impl Batch {
 
 /// RAII guard ensuring a worker clears its `active_workers` bit and decrements
 /// `batch.remaining` by the chunk size even if evaluation unwinds.
+#[must_use]
 struct ChunkGuard<'a> {
     batch: &'a Batch,
     worker_bit: u64,
@@ -126,13 +130,22 @@ impl WorkDeque {
     }
 
     fn push_back(&self, range: WorkRange) {
-        self.queue.lock().unwrap().push_back(range);
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(range.start < range.end && range.end <= range.batch.items.len());
+        assert!(queue.len() < crate::limits::MAX_WORK);
+        queue.push_back(range);
     }
 
     /// Pop an adaptive chunk from the back of our own deque (LIFO for cache locality).
     /// If `only_batch` is `Some(id)`, only pop from ranges matching `id`.
     fn pop_chunk(&self, only_batch: Option<u64>) -> Option<WorkRange> {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pos = match only_batch {
             None => q.len().checked_sub(1)?,
             Some(target) => q.iter().rposition(|r| r.batch_id == target)?,
@@ -159,7 +172,9 @@ impl WorkDeque {
     /// blocking `lock` on the final scan before parking.
     fn steal_half(&self, only_batch: Option<u64>, blocking: bool) -> Option<WorkRange> {
         let mut q = if blocking {
-            self.queue.lock().unwrap()
+            self.queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         } else {
             self.queue.try_lock().ok()?
         };
@@ -227,7 +242,10 @@ impl WorkStealingPool {
 
     #[inline]
     pub(super) fn batch_active_workers(&self, batch_id: u64) -> u64 {
-        let batches = self.active_batches.read().unwrap();
+        let batches = self
+            .active_batches
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         batches
             .iter()
             .find(|(id, _)| *id == batch_id)
@@ -236,12 +254,20 @@ impl WorkStealingPool {
 
     fn register_batch(&self, batch: Arc<Batch>) -> u64 {
         let id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        self.active_batches.write().unwrap().push((id, batch));
+        let mut batches = self
+            .active_batches
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(batches.len() < crate::limits::MAX_WORK);
+        batches.push((id, batch));
         id
     }
 
     fn unregister_batch(&self, batch_id: u64) {
-        let mut batches = self.active_batches.write().unwrap();
+        let mut batches = self
+            .active_batches
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pos) = batches.iter().position(|(id, _)| *id == batch_id) {
             batches.swap_remove(pos);
         }
@@ -249,7 +275,10 @@ impl WorkStealingPool {
 
     #[inline]
     fn notify_workers(&self) {
-        let _guard = self.wake_lock.lock().unwrap();
+        let _guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.wake_gen.fetch_add(1, Ordering::Release);
         self.wake_cv.notify_all();
     }
@@ -268,7 +297,10 @@ impl WorkStealingPool {
         if self.num_workers <= 1 || self.spawned.load(Ordering::Acquire) {
             return;
         }
-        let _guard = self.spawn_lock.lock().unwrap();
+        let _guard = self
+            .spawn_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.spawned.load(Ordering::Relaxed) {
             return;
         }
@@ -375,12 +407,15 @@ impl WorkStealingPool {
                 .heap
                 .wait_graph
                 .set_waiting_batch(worker_id, batch_id);
-            let mut guard = batch.done_lock.lock().unwrap();
+            let mut guard = batch
+                .done_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if batch.remaining.load(Ordering::Acquire) > 0 {
                 guard = batch
                     .done_cv
                     .wait_timeout(guard, Duration::from_millis(2))
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
             drop(guard);
@@ -396,6 +431,7 @@ impl WorkStealingPool {
 
 /// Ensures pool threads are always signaled to exit when the evaluation scope
 /// returns (whether normally, on error, or on panic).
+#[must_use]
 pub(super) struct PoolShutdownGuard<'a>(pub(super) &'a WorkStealingPool);
 
 impl Drop for PoolShutdownGuard<'_> {
@@ -436,11 +472,17 @@ fn worker_loop<'scope, 'a>(
             break;
         }
 
-        let mut guard = pool.wake_lock.lock().unwrap();
+        let mut guard = pool
+            .wake_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !pool.shutdown.load(Ordering::Acquire)
             && pool.wake_gen.load(Ordering::Acquire) == gen_before
         {
-            guard = pool.wake_cv.wait(guard).unwrap();
+            guard = pool
+                .wake_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         if pool.shutdown.load(Ordering::Acquire) {
             break;

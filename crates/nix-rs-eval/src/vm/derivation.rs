@@ -93,7 +93,7 @@ impl WorkerVm<'_, '_> {
             pending_key: None,
             structured_filtered: AttrBuilder::new(),
         }));
-        self.work.push(Task::EndBuiltin);
+        self.end_builtin_after_tasks(id);
         self.stack.push(name_val);
         self.work.push(Task::DrvStrictStep(id));
         Ok(())
@@ -262,7 +262,11 @@ impl WorkerVm<'_, '_> {
             }
             DrvPhase::StructuredFilterCheck => {
                 let val = self.pop();
-                let key = self.states[id].drv_builds().pending_key.take().unwrap();
+                let key = self.states[id]
+                    .drv_builds()
+                    .pending_key
+                    .take()
+                    .ok_or("missing pending derivation key")?;
                 if val != Value::Null {
                     self.states[id]
                         .drv_builds()
@@ -272,7 +276,7 @@ impl WorkerVm<'_, '_> {
                 self.drv_next_structured_filter(id);
             }
             DrvPhase::GotStructuredJson => {
-                let rendered = self.renders.pop().unwrap();
+                let rendered = self.renders.pop().ok_or("missing render frame")?;
                 self.states[id]
                     .drv_builds()
                     .env
@@ -284,7 +288,7 @@ impl WorkerVm<'_, '_> {
                 self.drv_finalize(id)?;
             }
             DrvPhase::EnvCheckNull => {
-                let val = *self.stack.last().unwrap();
+                let val = *self.stack.last().ok_or("missing operand")?;
                 if val == Value::Null {
                     self.pop();
                     self.states[id].drv_builds().pending_key = None;
@@ -298,7 +302,11 @@ impl WorkerVm<'_, '_> {
             DrvPhase::EnvGotValue => {
                 let val = self.pop();
                 let s = self.nix_string(val)?.clone();
-                let key = self.states[id].drv_builds().pending_key.take().unwrap();
+                let key = self.states[id]
+                    .drv_builds()
+                    .pending_key
+                    .take()
+                    .ok_or("missing pending derivation key")?;
                 self.states[id]
                     .drv_builds()
                     .env
@@ -336,7 +344,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_next_output(&mut self, id: usize) -> Result<()> {
-        let (list_id, idx) = self.states[id].drv_builds().pending_list.unwrap();
+        let (list_id, idx) = self.states[id]
+            .drv_builds()
+            .pending_list
+            .ok_or("missing pending derivation list")?;
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
             self.states[id].drv_builds().pending_list = Some((list_id, idx + 1));
@@ -366,7 +377,10 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_next_arg(&mut self, id: usize) -> Result<()> {
-        let (list_id, idx) = self.states[id].drv_builds().pending_list.unwrap();
+        let (list_id, idx) = self.states[id]
+            .drv_builds()
+            .pending_list
+            .ok_or("missing pending derivation list")?;
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
             self.states[id].drv_builds().pending_list = Some((list_id, idx + 1));
@@ -489,7 +503,13 @@ impl WorkerVm<'_, '_> {
         shared: &super::SharedState<'_>,
         path: &StorePath,
     ) -> std::result::Result<Derivation, String> {
-        if let Some(drv) = shared.heap.derivations.read().unwrap().get(path) {
+        if let Some(drv) = shared
+            .heap
+            .derivations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+        {
             return Ok(drv.clone());
         }
         let bytes = std::fs::read(shared.physical_store_dir.join(path.base_name()))
@@ -626,7 +646,7 @@ impl WorkerVm<'_, '_> {
             .heap
             .derivations
             .write()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(drv_path.clone(), drv);
 
         let mut result = AttrBuilder::new();
@@ -658,7 +678,7 @@ impl WorkerVm<'_, '_> {
                     list: None,
                     outputs: Vec::new(),
                 }));
-            self.work.push(Task::EndBuiltin);
+            self.end_builtin_after_tasks(id);
             self.stack.push(outputs_val);
             self.work.push(Task::DrvWrapperOutputs(id));
         } else {
@@ -681,7 +701,10 @@ impl WorkerVm<'_, '_> {
             let out = self.string_no_context(val)?.to_string();
             self.states[id].drv_wrappers().outputs.push(out);
         }
-        let (list_id, idx) = self.states[id].drv_wrappers().list.unwrap();
+        let (list_id, idx) = self.states[id]
+            .drv_wrappers()
+            .list
+            .ok_or("missing output list")?;
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
             self.states[id].drv_wrappers().list = Some((list_id, idx + 1));

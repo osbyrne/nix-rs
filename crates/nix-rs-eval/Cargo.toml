@@ -14,3 +14,6 @@ regex-automata = "0.4"
 aho-corasick = "1"
 nix-rs-core = { workspace = true }
 nix-rs-fetcher = { workspace = true }
+
+[lints]
+workspace = true

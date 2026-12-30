@@ -1,7 +1,8 @@
 //! Static binding checks, without rewriting the original dotted paths.
 
 use crate::{ast::*, Fragment, Span, SyntaxError};
-use std::{borrow::Cow, collections::HashMap};
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 
 impl<'s> Ast<'s> {
     pub(crate) fn ungroup(&self, mut id: NodeId) -> NodeId {
@@ -22,7 +23,10 @@ impl<'s> Ast<'s> {
             return (span, None);
         }
         let mut name = Cow::Borrowed("");
-        for part in self.fragments(value).unwrap() {
+        let Some(parts) = self.fragments(value) else {
+            return (span, None);
+        };
+        for part in parts {
             match part {
                 Fragment::Interpolation(_) => return (span, None),
                 Fragment::Text(s) if name.is_empty() => name = Cow::Borrowed(s),
@@ -131,7 +135,7 @@ struct AttrEntry {
 #[derive(Default)]
 struct Scopes<'s> {
     // Scope 0 is the root. Only sets may be extended by another definition.
-    names: HashMap<(usize, Cow<'s, str>), AttrEntry>,
+    names: FxHashMap<(usize, Cow<'s, str>), AttrEntry>,
     next_scope: usize,
 }
 
@@ -184,7 +188,9 @@ impl<'s> Scopes<'s> {
                     {
                         slot.get_mut().kind = Kind::ExplicitSet(false);
                     }
-                    Ok(entry.scope.unwrap())
+                    entry.scope.ok_or_else(|| {
+                        SyntaxError::new(source, span, "missing attribute namespace")
+                    })
                 } else {
                     let later = if span.start > entry.span.start {
                         span

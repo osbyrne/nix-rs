@@ -274,3 +274,20 @@ fn path_edge_cases_parse_as_specified() {
         crate::compiler_tests::check_program(&ast);
     }
 }
+
+#[test]
+fn nested_parser_uses_bounded_heap_frames() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for n in [120, crate::limits::PARSE_DEPTH + 1] {
+                let source = format!("{}x{}", "(".repeat(n), ")".repeat(n));
+                assert_eq!(parse(&source).is_ok(), n <= crate::limits::PARSE_DEPTH);
+            }
+            let source = "a: ".repeat(crate::limits::PARSE_FRAMES + 1) + "a";
+            assert!(parse(&source).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

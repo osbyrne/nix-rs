@@ -10,7 +10,8 @@ use crate::{
     Span,
 };
 use bindings::Group;
-use std::{collections::HashMap, sync::Arc};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 /// Compile a validated arena AST. Free names are linked against the VM's
 /// global environment, which can vary with the enabled builtins.
@@ -25,9 +26,9 @@ pub fn compile(ast: &Ast<'_>) -> Program {
     let mut compiler = Compiler {
         ast,
         program: Program::default(),
-        symbols: HashMap::new(),
-        numbers: HashMap::new(),
-        path_symbols: HashMap::new(),
+        symbols: FxHashMap::default(),
+        numbers: FxHashMap::default(),
+        path_symbols: FxHashMap::default(),
         frames: Vec::new(),
         spare: Vec::new(),
         names: Vec::new(),
@@ -36,10 +37,11 @@ pub fn compile(ast: &Ast<'_>) -> Program {
         work: Vec::new(),
     };
     compiler.program.line_starts.push(0);
-    compiler
-        .program
-        .line_starts
-        .extend(ast.source.match_indices('\n').map(|(i, _)| i as u32 + 1));
+    compiler.program.line_starts.extend(
+        ast.source
+            .match_indices('\n')
+            .map(|(i, _)| crate::limits::index32(i) + 1),
+    );
     compiler.enter(ChunkKind::Entry);
     compiler.work.push(Task::End(ast[ast.root].span));
     compiler.work.push(Task::Expr(ast.root));
@@ -75,9 +77,9 @@ pub(super) struct Frame {
 pub(super) struct Compiler<'a> {
     pub(super) ast: &'a Ast<'a>,
     pub(super) program: Program,
-    pub(super) symbols: HashMap<Arc<str>, Symbol>,
-    numbers: HashMap<(u8, u64), u32>,
-    path_symbols: HashMap<Symbol, u32>,
+    pub(super) symbols: FxHashMap<Arc<str>, Symbol>,
+    numbers: FxHashMap<(u8, u64), u32>,
+    path_symbols: FxHashMap<Symbol, u32>,
     pub(super) frames: Vec<Frame>,
     spare: Vec<Frame>,
     /// `names` is indexed by symbol index. `None` means unbound.
@@ -122,8 +124,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             Task::Label(label) => {
-                let pc = self.frames.last().unwrap().code.len() as u32;
-                self.frames.last_mut().unwrap().labels[label as usize] = pc;
+                let pc = crate::limits::index32(self.current_frame().code.len());
+                self.current_frame().labels[label as usize] = pc;
             }
             Task::End(span) => self.end(span),
             Task::LeaveScope(mark) => self.leave_scope(mark),
@@ -181,7 +183,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn make_thunk(&mut self, body: Body<'a>, span: Span) {
-        let chunk = self.program.chunks.len() as u32;
+        let chunk = crate::limits::index32(self.program.chunks.len());
         self.emit(Instr::Thunk(chunk), span);
         self.enter(ChunkKind::Thunk);
         match body {
@@ -234,12 +236,19 @@ impl<'a> Compiler<'a> {
         if let Some(&symbol) = self.symbols.get(text) {
             return symbol;
         }
-        let symbol = Symbol(self.program.strings.len() as u32);
+        let symbol = Symbol(crate::limits::index32(self.program.strings.len()));
         let text: Arc<str> = text.into();
         self.symbols.insert(text.clone(), symbol);
         self.program.strings.push(text);
         self.names.push(None);
         symbol
+    }
+
+    fn current_frame(&mut self) -> &mut Frame {
+        let Some(frame) = self.frames.last_mut() else {
+            unreachable!("no active compiler frame")
+        };
+        frame
     }
 
     fn enter(&mut self, kind: ChunkKind) {
@@ -264,16 +273,18 @@ impl<'a> Compiler<'a> {
     fn end(&mut self, span: Span) {
         // The final instruction of every chunk is a Return. A preceding Call
         // is a tail call; the unreachable Return remains for static shape checks.
-        if let Some(last) = self.frames.last_mut().unwrap().code.last_mut() {
+        if let Some(last) = self.current_frame().code.last_mut() {
             if last.opcode() == OpCode::Call {
                 *last = Instr::TailCall();
             }
         }
         self.emit(Instr::Return(), span);
-        let mut frame = self.frames.pop().unwrap();
+        let Some(mut frame) = self.frames.pop() else {
+            unreachable!("unmatched chunk end")
+        };
         self.leave_scope(frame.scope);
-        let start = self.program.code.len() as u32;
-        let code_len = frame.code.len() as u32;
+        let start = crate::limits::index32(self.program.code.len());
+        let code_len = crate::limits::index32(frame.code.len());
         for instr in &mut frame.code {
             match instr.opcode() {
                 OpCode::Jump
@@ -295,13 +306,13 @@ impl<'a> Compiler<'a> {
             debug_assert_ne!(target, u32::MAX, "unresolved TrySelectConst label");
             self.program.try_consts[index as usize].1 = start + target;
         }
-        let code_start = self.program.code.len() as u32;
+        let code_start = crate::limits::index32(self.program.code.len());
         self.program.code.append(&mut frame.code);
-        let captures_start = self.program.captures.len() as u32;
-        let captures_len = frame.captures.len() as u32;
+        let captures_start = crate::limits::index32(self.program.captures.len());
+        let captures_len = crate::limits::index32(frame.captures.len());
         self.program.captures.append(&mut frame.captures);
-        let spans_start = self.program.spans.len() as u32;
-        let spans_len = frame.spans.len() as u32;
+        let spans_start = crate::limits::index32(self.program.spans.len());
+        let spans_len = crate::limits::index32(frame.spans.len());
         for (pc, offset) in frame.spans.drain(..) {
             self.program.spans.push((start + pc, offset));
         }
@@ -322,8 +333,8 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn emit(&mut self, op: Instr, span: Span) {
-        let frame = self.frames.last_mut().unwrap();
-        let pc = frame.code.len() as u32;
+        let frame = self.current_frame();
+        let pc = crate::limits::index32(frame.code.len());
         frame.code.push(op);
         if frame.spans.last().is_none_or(|&(_, offset)| offset != span.start) {
             frame.spans.push((pc, span.start));
@@ -340,8 +351,8 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn label(&mut self) -> u32 {
-        let labels = &mut self.frames.last_mut().unwrap().labels;
-        let id = labels.len() as u32;
+        let labels = &mut self.current_frame().labels;
+        let id = crate::limits::index32(labels.len());
         labels.push(u32::MAX);
         id
     }
@@ -378,7 +389,9 @@ impl<'a> Compiler<'a> {
 
     fn leave_scope(&mut self, mark: usize) {
         while self.declarations.len() > mark {
-            let (name, previous) = self.declarations.pop().unwrap();
+            let Some((name, previous)) = self.declarations.pop() else {
+                unreachable!("invalid scope mark")
+            };
             self.names[name.0 as usize] = previous;
         }
     }
@@ -402,13 +415,11 @@ impl<'a> Compiler<'a> {
     // that only need the reference to construct a nested closure.
     pub(super) fn load(&mut self, local: Local, span: Span) {
         let mut source = Capture::Local(local.slot);
-        let frame_count = self.frames.len();
-        for frame_depth in local.depth + 1..frame_count {
-            let frame = &mut self.frames[frame_depth];
+        for frame in &mut self.frames[local.depth + 1..] {
             let index = if let Some(pos) = frame.captures.iter().position(|&c| c == source) {
-                pos as u32
+                crate::limits::index32(pos)
             } else {
-                let index = frame.captures.len() as u32;
+                let index = crate::limits::index32(frame.captures.len());
                 frame.captures.push(source);
                 frame
                     .captures
@@ -428,7 +439,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn lambda(&mut self, param: Param, body: NodeId, span: Span) {
-        let chunk = self.program.chunks.len() as u32;
+        let chunk = crate::limits::index32(self.program.chunks.len());
         self.emit(Instr::Closure(chunk), span);
         let ast = self.ast;
         if let Some(name_span) = param.as_name() {
@@ -445,8 +456,8 @@ impl<'a> Compiler<'a> {
                 let name = self.symbol(&ast[formal.name]);
                 bytecode_formals.push(Formal::new(name, formal.default.is_some()));
             }
-            let formals_start = self.program.formals.len() as u32;
-            let formals_len = bytecode_formals.len() as u32;
+            let formals_start = crate::limits::index32(self.program.formals.len());
+            let formals_len = crate::limits::index32(bytecode_formals.len());
             self.program.formals.extend(bytecode_formals);
             self.enter(ChunkKind::Pattern {
                 alias,
@@ -490,7 +501,7 @@ impl<'a> Compiler<'a> {
         let index = if let Some(&index) = self.numbers.get(&(tag, bits)) {
             index
         } else {
-            let index = self.program.numbers.len() as u32;
+            let index = crate::limits::index32(self.program.numbers.len());
             self.program.numbers.push(n);
             self.numbers.insert((tag, bits), index);
             index
@@ -499,18 +510,14 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn try_const(&mut self, name: Symbol, label: u32) -> u32 {
-        let index = self.program.try_consts.len() as u32;
+        let index = crate::limits::index32(self.program.try_consts.len());
         self.program.try_consts.push((name, 0));
-        self.frames
-            .last_mut()
-            .unwrap()
-            .try_labels
-            .push((index, label));
+        self.current_frame().try_labels.push((index, label));
         index
     }
 
     pub(super) fn local_select(&mut self, slot: u32, name: Symbol) -> u32 {
-        let index = self.program.local_selects.len() as u32;
+        let index = crate::limits::index32(self.program.local_selects.len());
         self.program.local_selects.push((slot, name));
         index
     }
@@ -519,7 +526,7 @@ impl<'a> Compiler<'a> {
         if let Some(&index) = self.path_symbols.get(&symbol) {
             return index;
         }
-        let index = self.program.path_constants.len() as u32;
+        let index = crate::limits::index32(self.program.path_constants.len());
         self.program.path_constants.push(symbol);
         self.path_symbols.insert(symbol, index);
         index

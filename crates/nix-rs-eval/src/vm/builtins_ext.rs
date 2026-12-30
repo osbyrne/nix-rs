@@ -19,7 +19,8 @@ use super::{
 };
 use crate::{compile, parser::parse_file};
 use nix_rs_core::{hash::HashAlgorithm, Hash};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -123,8 +124,8 @@ pub(super) enum ClosurePhase {
 pub(super) struct GenericClosureState {
     pub(super) operator: Value,
     pub(super) queue: VecDeque<Value>,
-    pub(super) seen_ints: HashSet<i64>,
-    pub(super) seen_strings: HashSet<Arc<str>>,
+    pub(super) seen_ints: FxHashSet<i64>,
+    pub(super) seen_strings: FxHashSet<Arc<str>>,
     pub(super) seen_other: Vec<Value>,
     pub(super) out: Vec<Value>,
     pub(super) phase: ClosurePhase,
@@ -150,9 +151,9 @@ pub(super) struct FindFileState {
 
 #[derive(Clone, Copy)]
 pub(super) enum ConvertHashPhase {
-    GotHash,
-    GotAlgo,
-    GotFormat,
+    Hash,
+    Algo,
+    Format,
 }
 
 pub(super) struct ConvertHashState {
@@ -175,7 +176,7 @@ pub(super) struct ToXmlState {
     pub(super) out: String,
     pub(super) context: StringContext,
     pub(super) pending: Vec<XmlEvent>,
-    pub(super) seen: HashSet<(bool, ArenaId)>,
+    pub(super) seen: FxHashSet<(bool, ArenaId)>,
 }
 
 impl WorkerVm<'_, '_> {
@@ -186,14 +187,14 @@ impl WorkerVm<'_, '_> {
         pattern: &str,
         anchored: bool,
     ) -> Result<&mut CompiledRegex> {
-        let cache = &mut self.regex_cache[anchored as usize];
-        if !cache.contains_key(pattern) {
-            cache.insert(
-                pattern.to_owned(),
-                CompiledRegex::compile(pattern, anchored)?,
-            );
+        if pattern.len() > crate::limits::REGEX_BYTES {
+            return Err("regular expression too large".into());
         }
-        Ok(cache.get_mut(pattern).unwrap())
+        let cache = self.regex_cache[anchored as usize]
+            .get_or_insert_with(|| super::cache(crate::limits::REGEXES));
+        cache
+            .try_get_or_insert_mut_ref(pattern, || CompiledRegex::compile(pattern, anchored))
+            .map_err(Into::into)
     }
 
     pub(super) fn import_load(&mut self, scope: Option<ArenaId>) -> Result<()> {
@@ -205,11 +206,19 @@ impl WorkerVm<'_, '_> {
         if path.is_dir() {
             path = self.resolve_source_path(&path.join("default.nix"))?;
         }
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| clean_path(&path));
+        let canon = match fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => clean_path(&path),
+            Err(e) => return Err(format!("resolving import '{}': {e}", path.display()).into()),
+        };
 
         // Fast path: check cached compiled module & default-scope entry thunk.
         let (program_id, cached_thunk) = {
-            let cache = self.shared.import_cache.lock().unwrap();
+            let mut cache = self
+                .shared
+                .import_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pid = cache.modules_by_path.get(&canon).copied();
             let thunk = if scope.is_none() {
                 cache.values_by_path.get(&canon).copied()
@@ -258,7 +267,7 @@ impl WorkerVm<'_, '_> {
                 let path_constants =
                     resolve_path_constants(&self.shared.heap, self.worker_id, &base_dir, &program);
                 let module = Module {
-                    program: ProgramStorage::Owned(program),
+                    program: ProgramStorage::Owned(Box::new(program)),
                     base_dir,
                     source_name,
                     is_file: true,
@@ -266,14 +275,23 @@ impl WorkerVm<'_, '_> {
                     path_constants,
                 };
 
-                let mut cache = self.shared.import_cache.lock().unwrap();
+                let mut cache = self
+                    .shared
+                    .import_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(&existing) = cache.modules_by_path.get(&canon) {
                     existing
                 } else {
                     // The import cache mutex serializes all writers of shard 0.
+                    if cache.module_count >= crate::limits::MODULES {
+                        return Err(EvalError::fatal("import module limit exceeded".to_owned()));
+                    }
                     let slot = self.shared.modules.push(0, module);
-                    let id = u32::try_from(slot.index() + 1).expect("module limit");
-                    cache.modules_by_path.insert(canon.clone(), id);
+                    cache.module_count += 1;
+                    assert_eq!(slot.index() + 1, cache.module_count);
+                    let id = u32::try_from(cache.module_count).map_err(|_| "module ID overflow")?;
+                    cache.modules_by_path.put(canon.clone(), id);
                     id
                 }
             }
@@ -295,12 +313,16 @@ impl WorkerVm<'_, '_> {
                 scope: None,
             };
             let thunk_val = {
-                let mut cache = self.shared.import_cache.lock().unwrap();
+                let mut cache = self
+                    .shared
+                    .import_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(&existing) = cache.values_by_path.get(&canon) {
                     existing
                 } else {
                     let t = self.thunk(ThunkExpr::Suspended(closure));
-                    cache.values_by_path.insert(canon, t);
+                    cache.values_by_path.put(canon, t);
                     t
                 }
             };
@@ -668,7 +690,7 @@ impl WorkerVm<'_, '_> {
                             if p == bytes.len() {
                                 break;
                             }
-                            let ch = s[p..].chars().next().unwrap();
+                            let ch = s[p..].chars().next().ok_or("invalid string position")?;
                             out.push(ch);
                             p += ch.len_utf8();
                         } else {
@@ -678,7 +700,7 @@ impl WorkerVm<'_, '_> {
                         if p == bytes.len() {
                             break;
                         }
-                        let ch = s[p..].chars().next().unwrap();
+                        let ch = s[p..].chars().next().ok_or("invalid string position")?;
                         out.push(ch);
                         p += ch.len_utf8();
                     }
@@ -766,8 +788,14 @@ impl WorkerVm<'_, '_> {
                             "attribute 'startSet' of builtins.genericClosure must be a list".into(),
                         );
                     };
-                    let items = self.list_items(list_id).to_vec();
-                    self.states[id].generic_closures().queue.extend(items);
+                    let items = self.list_items(list_id);
+                    if items.len() > crate::limits::MAX_WORK {
+                        return Err("genericClosure start set too large".into());
+                    }
+                    self.states[id]
+                        .generic_closures()
+                        .queue
+                        .extend(items.iter().copied());
                     self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                 }
                 ClosurePhase::PopItem => {
@@ -874,8 +902,12 @@ impl WorkerVm<'_, '_> {
                     let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
                         return Err("operator of builtins.genericClosure must return a list".into());
                     };
-                    let next_items = self.list_items(list_id).to_vec();
-                    self.states[id].generic_closures().queue.extend(next_items);
+                    let items = self.list_items(list_id);
+                    let state = self.states[id].generic_closures();
+                    if state.queue.len() + state.out.len() + items.len() > crate::limits::MAX_WORK {
+                        return Err("genericClosure work limit exceeded".into());
+                    }
+                    state.queue.extend(items.iter().copied());
                     self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                 }
             }
@@ -961,25 +993,25 @@ impl WorkerVm<'_, '_> {
         let phase = self.states[id].convert_hashes().phase;
         let val = self.pop();
         match phase {
-            ConvertHashPhase::GotHash => {
+            ConvertHashPhase::Hash => {
                 let h = self.string_no_context(val)?.to_owned();
                 self.states[id].convert_hashes().hash_str = h;
                 let set = self.states[id].convert_hashes().attrs;
                 let attrs = self.set_attrs(set);
                 if let Some(&algo_val) = attrs.get("hashAlgo") {
-                    self.states[id].convert_hashes().phase = ConvertHashPhase::GotAlgo;
+                    self.states[id].convert_hashes().phase = ConvertHashPhase::Algo;
                     self.stack.push(algo_val);
                     self.work.push(Task::ConvertHashStep(id));
                 } else {
                     let fmt_val = *attrs
                         .get("toHashFormat")
                         .ok_or("attribute 'toHashFormat' missing in builtins.convertHash")?;
-                    self.states[id].convert_hashes().phase = ConvertHashPhase::GotFormat;
+                    self.states[id].convert_hashes().phase = ConvertHashPhase::Format;
                     self.stack.push(fmt_val);
                     self.work.push(Task::ConvertHashStep(id));
                 }
             }
-            ConvertHashPhase::GotAlgo => {
+            ConvertHashPhase::Algo => {
                 if val != Value::Null {
                     let algo = HashAlgorithm::parse(self.string_no_context(val)?)?;
                     self.states[id].convert_hashes().algo = Some(algo);
@@ -989,11 +1021,11 @@ impl WorkerVm<'_, '_> {
                 let fmt_val = *attrs
                     .get("toHashFormat")
                     .ok_or("attribute 'toHashFormat' missing in builtins.convertHash")?;
-                self.states[id].convert_hashes().phase = ConvertHashPhase::GotFormat;
+                self.states[id].convert_hashes().phase = ConvertHashPhase::Format;
                 self.stack.push(fmt_val);
                 self.work.push(Task::ConvertHashStep(id));
             }
-            ConvertHashPhase::GotFormat => {
+            ConvertHashPhase::Format => {
                 let fmt = self.string_no_context(val)?;
                 let hash_str = self.states[id].convert_hashes().hash_str.clone();
                 let algo = self.states[id].convert_hashes().algo;
@@ -1016,20 +1048,20 @@ impl WorkerVm<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn to_xml_step(&mut self, id: usize) -> Result<()> {
-        while let Some(ev) = self.states[id].to_xmls().pending.pop() {
+    pub(super) fn xml_step(&mut self, id: usize) -> Result<()> {
+        while let Some(ev) = self.states[id].xml_states().pending.pop() {
             match ev {
-                XmlEvent::Raw(s) => self.states[id].to_xmls().out.push_str(s),
+                XmlEvent::Raw(s) => self.states[id].xml_states().out.push_str(s),
                 XmlEvent::AttrOpen(key_id) => {
                     let k = self.string_entry(key_id).text.clone();
-                    let out = &mut self.states[id].to_xmls().out;
+                    let out = &mut self.states[id].xml_states().out;
                     out.push_str("<attr name=\"");
                     xml_escape(out, &k);
                     out.push_str("\">");
                 }
-                XmlEvent::AttrClose => self.states[id].to_xmls().out.push_str("</attr>"),
+                XmlEvent::AttrClose => self.states[id].xml_states().out.push_str("</attr>"),
                 XmlEvent::Unmark(is_set, aid) => {
-                    self.states[id].to_xmls().seen.remove(&(is_set, aid));
+                    self.states[id].xml_states().seen.remove(&(is_set, aid));
                 }
                 XmlEvent::Value(v) => {
                     self.stack.push(v);
@@ -1038,22 +1070,22 @@ impl WorkerVm<'_, '_> {
                 }
             }
         }
-        let mut out = std::mem::take(&mut self.states[id].to_xmls().out);
+        let mut out = std::mem::take(&mut self.states[id].xml_states().out);
         out.push_str("</expr>\n");
-        let ctx = std::mem::take(&mut self.states[id].to_xmls().context);
+        let ctx = std::mem::take(&mut self.states[id].xml_states().context);
         self.push_nix_string(NixString::with_context(out, ctx));
         Ok(())
     }
 
-    pub(super) fn to_xml_value(&mut self, id: usize) -> Result<()> {
+    pub(super) fn xml_value(&mut self, id: usize) -> Result<()> {
         if !self.ready(self.stack.len() - 1, Task::ToXmlValue(id))? {
             return Ok(());
         }
         let val = self.pop();
         match val.kind(&self.shared.heap) {
-            Kind::Null => self.states[id].to_xmls().out.push_str("<null />"),
+            Kind::Null => self.states[id].xml_states().out.push_str("<null />"),
             Kind::Bool(b) => {
-                self.states[id].to_xmls().out.push_str(if b {
+                self.states[id].xml_states().out.push_str(if b {
                     "<bool value=\"true\" />"
                 } else {
                     "<bool value=\"false\" />"
@@ -1061,34 +1093,36 @@ impl WorkerVm<'_, '_> {
             }
             Kind::Int(i) => {
                 use std::fmt::Write;
-                write!(self.states[id].to_xmls().out, "<int value=\"{i}\" />").unwrap();
+                write!(self.states[id].xml_states().out, "<int value=\"{i}\" />")
+                    .map_err(|_| "XML formatting failed")?;
             }
             Kind::Float(f) => {
                 use std::fmt::Write;
-                write!(self.states[id].to_xmls().out, "<float value=\"{f}\" />").unwrap();
+                write!(self.states[id].xml_states().out, "<float value=\"{f}\" />")
+                    .map_err(|_| "XML formatting failed")?;
             }
             Kind::String(sid) => {
                 let s = self.string_entry(sid).clone();
-                self.states[id].to_xmls().context.extend_from(&s.context);
-                let out = &mut self.states[id].to_xmls().out;
+                self.states[id].xml_states().context.extend_from(&s.context);
+                let out = &mut self.states[id].xml_states().out;
                 out.push_str("<string value=\"");
                 xml_escape(out, &s.text);
                 out.push_str("\" />");
             }
             Kind::Path(pid) => {
                 let p = self.path_entry(pid).to_string_lossy().into_owned();
-                let out = &mut self.states[id].to_xmls().out;
+                let out = &mut self.states[id].xml_states().out;
                 out.push_str("<path value=\"");
                 xml_escape(out, &p);
                 out.push_str("\" />");
             }
             Kind::List(lid) => {
-                if !self.states[id].to_xmls().seen.insert((false, lid)) {
-                    self.states[id].to_xmls().out.push_str("<repeated />");
+                if !self.states[id].xml_states().seen.insert((false, lid)) {
+                    self.states[id].xml_states().out.push_str("<repeated />");
                 } else {
-                    self.states[id].to_xmls().out.push_str("<list>");
+                    self.states[id].xml_states().out.push_str("<list>");
                     let items = self.list_items(lid).to_vec();
-                    let pending = &mut self.states[id].to_xmls().pending;
+                    let pending = &mut self.states[id].xml_states().pending;
                     pending.push(XmlEvent::Unmark(false, lid));
                     pending.push(XmlEvent::Raw("</list>"));
                     for item in items.into_iter().rev() {
@@ -1097,10 +1131,10 @@ impl WorkerVm<'_, '_> {
                 }
             }
             Kind::Set(sid) => {
-                if !self.states[id].to_xmls().seen.insert((true, sid)) {
-                    self.states[id].to_xmls().out.push_str("<repeated />");
+                if !self.states[id].xml_states().seen.insert((true, sid)) {
+                    self.states[id].xml_states().out.push_str("<repeated />");
                 } else {
-                    self.states[id].to_xmls().out.push_str("<attrs>");
+                    self.states[id].xml_states().out.push_str("<attrs>");
                     let entries: Vec<(Arc<str>, Value)> = self
                         .set_attrs(sid)
                         .iter()
@@ -1111,7 +1145,7 @@ impl WorkerVm<'_, '_> {
                         let kid = self.alloc_string(NixString::plain(k));
                         keyed.push((kid, v));
                     }
-                    let pending = &mut self.states[id].to_xmls().pending;
+                    let pending = &mut self.states[id].xml_states().pending;
                     pending.push(XmlEvent::Unmark(true, sid));
                     pending.push(XmlEvent::Raw("</attrs>"));
                     for (kid, v) in keyed.into_iter().rev() {
@@ -1122,7 +1156,7 @@ impl WorkerVm<'_, '_> {
                 }
             }
             Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => {
-                self.states[id].to_xmls().out.push_str("<function />");
+                self.states[id].xml_states().out.push_str("<function />");
             }
             Kind::Thunk(_) | Kind::With(_) => unreachable!(),
         }
@@ -1130,7 +1164,7 @@ impl WorkerVm<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn from_toml_str(&mut self, text: &str) -> Result<Value> {
+    pub(super) fn parse_toml_str(&mut self, text: &str) -> Result<Value> {
         let root = parse_toml(text)?;
         self.toml_to_nix(TomlValue::Table(root))
     }
@@ -1158,7 +1192,7 @@ impl WorkerVm<'_, '_> {
                         Some(Value::List(self.alloc_list(Vec::new())))
                     } else {
                         elems.reverse();
-                        let next = elems.pop().unwrap();
+                        let next = elems.pop().ok_or("missing list element")?;
                         stack.push(Frame::Array(elems, Vec::new()));
                         current = Some(next);
                         None
@@ -1170,7 +1204,7 @@ impl WorkerVm<'_, '_> {
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
                         pairs.reverse();
-                        let (k, v) = pairs.pop().unwrap();
+                        let (k, v) = pairs.pop().ok_or("missing attribute pair")?;
                         if k.contains('\0') {
                             return Err("TOML key contains NUL byte".into());
                         }

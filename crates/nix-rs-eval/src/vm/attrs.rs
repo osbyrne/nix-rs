@@ -3,7 +3,7 @@
 //! searches the new prefix again, so a spelling always has one canonical id.
 use super::{heap::ShardedArena, ArenaId, AttrBuilder, NixString, SharedHeap, Value};
 use std::cmp::Ordering;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::sync::{
     atomic::{AtomicU64, Ordering as Memory},
     Arc,
@@ -23,7 +23,7 @@ impl SymId {
 }
 
 pub(super) struct Interner {
-    hash: RandomState,
+    hash: BuildHasherDefault<rustc_hash::FxHasher>,
     buckets: Box<[AtomicU64]>,
     links: ShardedArena<(SymId, u64)>,
 }
@@ -31,7 +31,7 @@ pub(super) struct Interner {
 impl Interner {
     pub(super) fn new(workers: usize) -> Self {
         Self {
-            hash: RandomState::new(),
+            hash: Default::default(),
             buckets: (0..65536).map(|_| AtomicU64::new(0)).collect(),
             links: ShardedArena::new(workers),
         }
@@ -52,7 +52,7 @@ impl SharedHeap {
         make: impl FnOnce() -> Arc<str>,
     ) -> SymId {
         let table = &self.symbols;
-        let bucket = &table.buckets[table.hash.hash_one(name) as usize & (table.buckets.len() - 1)];
+        let bucket = &table.buckets[(table.hash.hash_one(name) >> (usize::BITS - 16)) as usize];
         let mut head = bucket.load(Memory::Acquire);
         let mut stop = 0;
         let mut make = Some(make);
@@ -67,10 +67,10 @@ impl SharedHeap {
                 cur = next;
             }
             let sym = *candidate.get_or_insert_with(|| {
-                SymId::new(
-                    self.strings
-                        .push(worker, NixString::plain(make.take().unwrap()())),
-                )
+                let Some(create) = make.take() else {
+                    unreachable!("symbol candidate initialized twice")
+                };
+                SymId::new(self.strings.push(worker, NixString::plain(create())))
             });
             let link = table.links.push(worker, (sym, head));
             match bucket.compare_exchange(head, link.0 + 1, Memory::Release, Memory::Acquire) {
@@ -93,11 +93,12 @@ impl SharedHeap {
             .map(|(name, v)| (self.intern_with(worker, &name, || name.clone()), v))
             .collect();
         entries.sort_unstable_by_key(|x| x.0);
+        assert!(entries.windows(2).all(|p| p[0].0 < p[1].0));
         entries.into_boxed_slice()
     }
     pub(super) fn find(&self, name: &str) -> Option<SymId> {
         let table = &self.symbols;
-        let bucket = &table.buckets[table.hash.hash_one(name) as usize & (table.buckets.len() - 1)];
+        let bucket = &table.buckets[(table.hash.hash_one(name) >> (usize::BITS - 16)) as usize];
         let mut cur = bucket.load(Memory::Acquire);
         while cur != 0 {
             let &(sym, next) = table.links.get(ArenaId(cur - 1));
@@ -130,21 +131,29 @@ impl<'a> AttrView<'a> {
     }
     pub(super) fn get(self, name: &str) -> Option<&'a Value> {
         if self.len() <= 4 {
-            return self
+            let i = self
                 .entries
                 .iter()
-                .find(|x| &**self.heap.name(x.0) == name)
-                .map(|x| &x.1);
+                .position(|x| &**self.heap.name(x.0) == name)?;
+            return Some(self.checked_value(i));
         }
         self.get_sym(self.heap.find(name)?)
     }
     pub(super) fn get_sym(self, key: SymId) -> Option<&'a Value> {
-        if self.len() <= 12 {
-            self.entries.iter().find(|x| x.0 == key).map(|x| &x.1)
+        let i = if self.len() <= 12 {
+            self.entries.iter().position(|x| x.0 == key)?
         } else {
-            let i = self.entries.binary_search_by_key(&key, |x| x.0).ok()?;
-            Some(&self.entries[i].1)
-        }
+            self.entries.binary_search_by_key(&key, |x| x.0).ok()?
+        };
+        Some(self.checked_value(i))
+    }
+
+    // Freeze proves global order once. Check the lookup neighborhood in O(1).
+    fn checked_value(self, i: usize) -> &'a Value {
+        let (key, value) = &self.entries[i];
+        assert!(i == 0 || self.entries[i - 1].0 < *key);
+        assert!(self.entries.get(i + 1).is_none_or(|next| *key < next.0));
+        value
     }
     pub(super) fn contains_key(self, name: &str) -> bool {
         self.get(name).is_some()

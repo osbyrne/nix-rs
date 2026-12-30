@@ -69,6 +69,28 @@ struct PreparedBindMount {
     optional: bool,
 }
 
+/// Movable up to fork. Offsets survive reallocation while building each table.
+#[derive(Default)]
+struct ExecStrings {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+impl ExecStrings {
+    fn push(&mut self, value: CString) {
+        self.offsets.push(self.bytes.len());
+        self.bytes.extend_from_slice(value.as_bytes_with_nul());
+    }
+
+    fn pointers(&self) -> Vec<*const libc::c_char> {
+        self.offsets
+            .iter()
+            .map(|&i| self.bytes[i..].as_ptr().cast())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect()
+    }
+}
+
 struct PreparedSandbox {
     unshare_flags: libc::c_int,
     bring_up_loopback: bool,
@@ -81,10 +103,8 @@ struct PreparedSandbox {
     bind_mounts: Vec<PreparedBindMount>,
     sandbox_build_dir: CString,
     builder: CString,
-    _argv_storage: Vec<CString>,
-    argv_ptrs: Vec<*const libc::c_char>,
-    _envp_storage: Vec<CString>,
-    envp_ptrs: Vec<*const libc::c_char>,
+    argv: ExecStrings,
+    envp: ExecStrings,
 }
 
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -106,10 +126,9 @@ fn path_to_cstring(p: &Path) -> Result<CString, String> {
         .map_err(|_| format!("path contains NUL byte: '{}'", p.display()))
 }
 
-fn query_mount_flags(path: &Path) -> libc::c_ulong {
-    let Ok(vfs) = statvfs(path) else {
-        return 0;
-    };
+fn query_mount_flags(path: &Path) -> Result<libc::c_ulong, String> {
+    let vfs =
+        statvfs(path).map_err(|e| format!("reading mount flags for '{}': {e}", path.display()))?;
     let f = vfs.f_flag;
     let mut ms: libc::c_ulong = 0;
     if f.contains(StatVfsMountFlags::RDONLY) {
@@ -136,7 +155,7 @@ fn query_mount_flags(path: &Path) -> libc::c_ulong {
     if f.contains(StatVfsMountFlags::RELATIME) {
         ms |= libc::MS_RELATIME;
     }
-    ms
+    Ok(ms)
 }
 
 fn prepare_bind_mount(
@@ -148,7 +167,7 @@ fn prepare_bind_mount(
     let source_c = path_to_cstring(source)?;
     let target_c = path_to_cstring(target)?;
     let remount_flags = if read_only {
-        query_mount_flags(source)
+        query_mount_flags(source)?
     } else {
         0
     };
@@ -434,7 +453,7 @@ pub(super) fn run_in_linux_sandbox(
             drv_path: req.drv_path.clone(),
             reason: "builder path contains NUL byte".into(),
         })?;
-    let mut argv_storage = Vec::with_capacity(1 + req.drv.args.len());
+    let mut argv_storage = ExecStrings::default();
     argv_storage.push(builder_c.clone());
     for arg in env.args {
         argv_storage.push(CString::new(arg).map_err(|_| BuildError::SandboxSetup {
@@ -442,10 +461,8 @@ pub(super) fn run_in_linux_sandbox(
             reason: "builder argument contains NUL byte".into(),
         })?);
     }
-    let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
 
-    let mut envp_storage = Vec::with_capacity(env.vars.len());
+    let mut envp_storage = ExecStrings::default();
     for (k, v) in env.vars {
         let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
         entry.extend_from_slice(&k);
@@ -456,8 +473,6 @@ pub(super) fn run_in_linux_sandbox(
             reason: "environment entry contains NUL byte".into(),
         })?);
     }
-    let mut envp_ptrs: Vec<*const libc::c_char> = envp_storage.iter().map(|s| s.as_ptr()).collect();
-    envp_ptrs.push(std::ptr::null());
 
     // Pre-format user namespace UID/GID mappings.
     let (host_uid, host_gid) = (geteuid().as_raw(), getegid().as_raw());
@@ -473,6 +488,12 @@ pub(super) fn run_in_linux_sandbox(
         unshare_flags |= libc::CLONE_NEWNET;
     }
 
+    if bind_mounts.len() > usize::from(u16::MAX) + 1 {
+        return Err(Box::new(BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: "too many sandbox mounts".into(),
+        }));
+    }
     let prepared = PreparedSandbox {
         unshare_flags,
         bring_up_loopback: isolate_net,
@@ -506,10 +527,8 @@ pub(super) fn run_in_linux_sandbox(
             }
         })?,
         builder: builder_c,
-        _argv_storage: argv_storage,
-        argv_ptrs,
-        _envp_storage: envp_storage,
-        envp_ptrs,
+        argv: argv_storage,
+        envp: envp_storage,
     };
 
     let fork_guard = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,11 +545,13 @@ pub(super) fn run_in_linux_sandbox(
         nonblocking(pipe)?;
     }
 
+    let argv = prepared.argv.pointers();
+    let envp = prepared.envp.pointers();
     // 9. Fork sandbox helper process (which performs ONLY async-signal-safe syscalls).
     // SAFETY: The child immediately closes parent read descriptors and enters
     // `sandbox_helper_main`, which uses zero Rust heap allocations, zero locks,
     // and terminates via `_exit` or `execve`. All C strings and pointer arrays
-    // inside `prepared` were pre-allocated prior to `fork()`.
+    // borrowing `prepared` were allocated prior to `fork()`.
     let helper_pid_raw = unsafe { libc::fork() };
     if helper_pid_raw < 0 {
         return Err(Box::new(BuildError::io(
@@ -548,13 +569,16 @@ pub(super) fn run_in_linux_sandbox(
             libc::close(st_r.as_raw_fd());
             sandbox_helper_main(
                 &prepared,
+                &argv,
+                &envp,
                 log_w.as_raw_fd(),
                 err_w.as_raw_fd(),
                 st_w.as_raw_fd(),
             );
         }
     }
-    let helper_pid = Pid::from_raw(helper_pid_raw).expect("fork returned positive pid");
+    let helper_pid = Pid::from_raw(helper_pid_raw)
+        .unwrap_or_else(|| unreachable!("fork returned zero in parent"));
 
     // Parent: close write ends so EOF is observed cleanly when builder exits.
     drop(log_w);
@@ -573,8 +597,8 @@ pub(super) fn run_in_linux_sandbox(
     // 11. Check err_pipe for sandbox setup / execve errors.
     let mut err_payload = [0u8; 8];
     if read_exact_raw(err_r.as_fd(), &mut err_payload) == 8 {
-        let stage = u32::from_ne_bytes(err_payload[0..4].try_into().unwrap());
-        let errno = i32::from_ne_bytes(err_payload[4..8].try_into().unwrap());
+        let stage = u32::from_ne_bytes(err_payload.as_chunks::<4>().0[0]);
+        let errno = i32::from_ne_bytes(err_payload.as_chunks::<4>().0[1]);
         if config.keep_failed {
             temp.keep();
         }
@@ -789,19 +813,21 @@ unsafe fn bring_up_lo() -> libc::c_int {
 ///
 /// # Safety
 /// Must be called immediately after `libc::fork()` in the child process only, with
-/// all strings and NULL-terminated pointer arrays in `prep` pre-allocated and
+/// all strings and NULL-terminated pointer arrays borrowing `prep` pre-allocated and
 /// immutable, and with valid open pipe write descriptors `log_w`, `err_w`, `st_w`.
 /// Performs zero heap allocations, acquires no locks, and terminates via `execve`
 /// or `_exit`.
 unsafe fn sandbox_helper_main(
     prep: &PreparedSandbox,
+    argv: &[*const libc::c_char],
+    envp: &[*const libc::c_char],
     log_w: libc::c_int,
     err_w: libc::c_int,
     st_w: libc::c_int,
 ) -> ! {
     // SAFETY: Every pointer passed to Linux namespace/mount/exec syscalls below
     // comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated
-    // pointer tables owned by `prep` for the entire lifetime of this process.
+    // pointer tables borrowing `prep` for the entire lifetime of this process.
     // SAFETY: All writers are >= 6. dup3 cannot overwrite a source, and
     // close_range acts only on this child's private descriptor table. Keep
     // CLOEXEC on 3..=5 so even the error channel disappears at exec.
@@ -901,7 +927,7 @@ unsafe fn sandbox_helper_main(
     );
 
     // 8. Perform all prepared bind mounts (build dir, /dev nodes, read-only /nix/store inputs, /bin/sh).
-    for (idx, m) in prep.bind_mounts.iter().enumerate() {
+    for (idx, m) in (0u32..).zip(&prep.bind_mounts) {
         if libc::mount(
             m.source.as_ptr(),
             m.target.as_ptr(),
@@ -913,7 +939,7 @@ unsafe fn sandbox_helper_main(
             if m.optional {
                 continue;
             }
-            fail_child(err_w, STAGE_MOUNT_ENTRY | (((idx as u32) & 0xffff) << 16));
+            fail_child(err_w, STAGE_MOUNT_ENTRY | (idx << 16));
         }
         if m.read_only {
             let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | m.remount_flags;
@@ -928,7 +954,7 @@ unsafe fn sandbox_helper_main(
                 if m.optional {
                     continue;
                 }
-                fail_child(err_w, STAGE_MOUNT_ENTRY | (((idx as u32) & 0xffff) << 16));
+                fail_child(err_w, STAGE_MOUNT_ENTRY | (idx << 16));
             }
         }
     }
@@ -999,11 +1025,7 @@ unsafe fn sandbox_helper_main(
         }
 
         // Execute builder! `err_w` has O_CLOEXEC so it closes silently on success.
-        libc::execve(
-            prep.builder.as_ptr(),
-            prep.argv_ptrs.as_ptr(),
-            prep.envp_ptrs.as_ptr(),
-        );
+        libc::execve(prep.builder.as_ptr(), argv.as_ptr(), envp.as_ptr());
         fail_child(err_w, STAGE_EXECVE);
     }
 
@@ -1033,4 +1055,28 @@ unsafe fn sandbox_helper_main(
     }
     libc::close(st_w);
     libc::_exit(0);
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    #[test]
+    fn moving_exec_strings_keeps_offsets_and_null_terminator() {
+        let mut strings = ExecStrings::default();
+        assert_eq!(strings.pointers(), [std::ptr::null()]);
+        strings.push(CString::new("builder").unwrap());
+        strings.push(CString::new("x".repeat(8192)).unwrap());
+        let moved = Box::new(strings);
+        let pointers = moved.pointers();
+        assert_eq!(
+            pointers,
+            [
+                moved.bytes.as_ptr().cast(),
+                moved.bytes[8..].as_ptr().cast(),
+                std::ptr::null()
+            ]
+        );
+        assert_eq!(moved.bytes[7], 0);
+        assert_eq!(moved.bytes.last(), Some(&0));
+    }
 }

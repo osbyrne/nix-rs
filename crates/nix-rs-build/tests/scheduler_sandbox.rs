@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::field_reassign_with_default
+    )
+)]
+
 #[cfg(target_os = "linux")]
 use nix_rs_build::BuildEvent;
 use nix_rs_build::{
@@ -274,7 +283,7 @@ printf 'ok pid=%s host=%s inp=%s ref=%s\n' "$$" "$host_name" "$inp" "{inp}" > "$
         "ns-isolation-check",
         &["out"],
         &[],
-        &[input_sp.clone()],
+        std::slice::from_ref(&input_sp),
         &script,
         &[],
     );
@@ -959,7 +968,7 @@ fn verifies_fixed_output_hashes_reference_policies_pass_as_file_and_structured_a
         "disallowed-ref-check",
         &["out"],
         &[],
-        &[fod_ok_out.clone()],
+        std::slice::from_ref(&fod_ok_out),
         &format!("printf 'leaks %s\\n' '{}' > \"$out\"", fod_ok_out.as_str()),
         &[("disallowedReferences", fod_ok_out.as_str())],
     );

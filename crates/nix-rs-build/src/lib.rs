@@ -16,6 +16,9 @@
 //!   atomic output verification + publication.
 
 #[forbid(unsafe_code)]
+mod limits;
+
+#[forbid(unsafe_code)]
 pub mod attrs;
 #[forbid(unsafe_code)]
 pub mod dag;

@@ -9,7 +9,8 @@ use nix_rs_core::{
     hash::HashAlgorithm,
     nar, Hash, StorePath,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -30,7 +31,7 @@ pub struct RefScanSink<'a, 'b> {
     inner: &'a mut dyn Write,
     secondary: Option<(&'b mut dyn Write, Range<u64>)>,
     written: u64,
-    remaining: HashMap<[u8; 32], Vec<StorePath>>,
+    remaining: FxHashMap<[u8; 32], Vec<StorePath>>,
     tail: [u8; 31],
     tail_len: usize,
     found: BTreeSet<StorePath>,
@@ -38,13 +39,14 @@ pub struct RefScanSink<'a, 'b> {
 
 impl<'a, 'b> RefScanSink<'a, 'b> {
     pub fn new(inner: &'a mut dyn Write, candidates: &BTreeSet<StorePath>) -> Self {
-        let mut remaining = HashMap::with_capacity(candidates.len());
+        let mut remaining =
+            FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
         for path in candidates {
             let hash = path
                 .hash_part()
                 .as_bytes()
                 .try_into()
-                .expect("store hash length");
+                .unwrap_or_else(|_| unreachable!("store hash length"));
             remaining
                 .entry(hash)
                 .or_insert_with(Vec::new)
@@ -347,6 +349,14 @@ pub fn verify_and_publish_outputs(
         to_register.push(out.info.clone());
         published.insert(out.name, out.info);
     }
+    // Only this operation's private paths belong to us. Other builds may
+    // be publishing into the same store concurrently.
+    while let Some(guard) = guards.pop() {
+        guard
+            .close()
+            .map_err(|e| BuildError::io("removing build stage", e))?;
+    }
+    assert!(guards.is_empty());
     store.register_outputs(&to_register)?;
     Ok(published)
 }
@@ -387,10 +397,22 @@ fn parse_ref_policy(
     Ok(Some(set))
 }
 
+fn check_tree_budget(depth: usize, remaining: &mut usize) -> io::Result<()> {
+    if depth >= crate::limits::TREE_DEPTH || *remaining == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "build output tree limit exceeded",
+        ));
+    }
+    *remaining -= 1;
+    Ok(())
+}
+
 fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
     let root = dst;
-    let mut stack = vec![(src.to_owned(), dst.to_owned())];
-    while let Some((src, dst)) = stack.pop() {
+    let mut stack = vec![(src.to_owned(), dst.to_owned(), 0usize)];
+    let mut remaining = crate::limits::TREE_ITEMS - 1;
+    while let Some((src, dst, depth)) = stack.pop() {
         let meta = fs::symlink_metadata(&src)?;
         if meta.is_symlink() {
             symlink(fs::read_link(&src)?, dst)?;
@@ -415,7 +437,8 @@ fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
             }
             for entry in fs::read_dir(src)? {
                 let entry = entry?;
-                stack.push((entry.path(), dst.join(entry.file_name())));
+                check_tree_budget(depth, &mut remaining)?;
+                stack.push((entry.path(), dst.join(entry.file_name()), depth + 1));
             }
         } else {
             return Err(io::Error::new(
@@ -452,9 +475,10 @@ pub fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<bool> {
 /// are locked read-only only after all descendants are canonicalized.
 pub fn canonicalize_tree(root: &Path) -> io::Result<()> {
     let mut dirs_postorder: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut remaining = crate::limits::TREE_ITEMS - 1;
 
-    while let Some(path) = stack.pop() {
+    while let Some((path, depth)) = stack.pop() {
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
         if ft.is_symlink() {
@@ -475,7 +499,8 @@ pub fn canonicalize_tree(root: &Path) -> io::Result<()> {
             dirs_postorder.push(path.clone());
             for entry in fs::read_dir(&path)? {
                 let entry = entry?;
-                stack.push(entry.path());
+                check_tree_budget(depth, &mut remaining)?;
+                stack.push((entry.path(), depth + 1));
             }
         } else {
             return Err(io::Error::new(
@@ -525,7 +550,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(b"prefix ");
         payload.extend_from_slice(a.as_str().as_bytes());
-        payload.extend_from_slice(&vec![b'x'; 80]);
+        payload.extend_from_slice(&[b'x'; 80]);
         payload.extend_from_slice(b.as_str().as_bytes());
         payload.extend_from_slice(b" suffix");
 
@@ -581,9 +606,9 @@ mod tests {
             fs::write(&path, "data").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         }
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o0)).unwrap();
         copy_tree_no_follow(src.path(), dst.path()).unwrap();
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o0)).unwrap();
         for tree in [src.path(), dst.path()] {
             canonicalize_tree(tree).unwrap();
             for (name, mode) in [("none", 0o444), ("group", 0o444), ("owner", 0o555)] {

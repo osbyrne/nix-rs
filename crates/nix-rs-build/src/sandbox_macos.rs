@@ -87,7 +87,7 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
             "(allow file-read* file-map-executable process-exec file-write* (subpath {}))",
             quoted(&staging.join(path.base_name()))?
         )
-        .unwrap();
+        .map_err(io::Error::other)?;
     }
 
     let mut grant = |path: &Path, writable: bool| -> io::Result<()> {
@@ -96,7 +96,10 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
         let name = path
             .file_name()
             .ok_or_else(|| invalid("invalid Seatbelt grant"))?;
-        let parent = fs::canonicalize(path.parent().unwrap())?;
+        let parent = fs::canonicalize(
+            path.parent()
+                .ok_or_else(|| invalid("missing sandbox path parent"))?,
+        )?;
         let resolved = parent.join(name);
         let filter = if fs::symlink_metadata(&resolved)?.is_dir() {
             "subpath"
@@ -109,7 +112,7 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
             "(allow file-read* file-map-executable process-exec{write} ({filter} {}))",
             quoted(&resolved)?
         )
-        .unwrap();
+        .map_err(io::Error::other)?;
         ancestors.extend(parent.ancestors().map(Path::to_owned));
         Ok(())
     };
@@ -139,19 +142,19 @@ fn profile(config: &SandboxConfig, req: &SandboxRequest<'_>, root: &Path) -> io:
         rules,
         "(allow network-bind network-inbound (local unix-socket (path-prefix {build})))"
     )
-    .unwrap();
+    .map_err(io::Error::other)?;
     writeln!(
         rules,
         "(allow network-outbound (remote unix-socket (path-prefix {build})))"
     )
-    .unwrap();
+    .map_err(io::Error::other)?;
     for parent in ancestors {
         writeln!(
             rules,
             "(allow file-read-metadata (literal {}))",
             quoted(&parent)?
         )
-        .unwrap();
+        .map_err(io::Error::other)?;
     }
     rules.push_str("(deny file-write-setugid)\n");
     Ok(rules)

@@ -1,6 +1,7 @@
 use super::*;
 use nix_rs_core::nar;
 use std::ffi::OsStr;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
@@ -214,6 +215,8 @@ fn concurrent_ingestion_publishes_one_complete_object() -> io::Result<()> {
     let cache = fixture.0.join("cache");
     fs::write(root.join("file"), [1; 32768])?;
     let tree = LazyTree::new(&root)?;
+    #[cfg(target_os = "linux")]
+    let mut events = watch(&root.join("file"))?;
     let paths = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..4)
             .map(|_| scope.spawn(|| tree.ingest(&cache, "source")))
@@ -223,6 +226,32 @@ fn concurrent_ingestion_publishes_one_complete_object() -> io::Result<()> {
             .map(|w| w.join().unwrap())
             .collect::<io::Result<Vec<_>>>()
     })?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let mut opens = 0;
+        loop {
+            match events.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let mut offset = 0;
+                    while offset + 16 <= read {
+                        let mask = u32::from_ne_bytes(
+                            buf[offset + 4..offset + 8].try_into().unwrap(),
+                        );
+                        if mask & 0x20 != 0 {
+                            opens += 1;
+                        }
+                        offset += 16;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        assert_eq!(opens, 1, "singleflight should encode the source only once");
+    }
     assert!(paths.iter().all(|path| path == &paths[0]));
     assert_eq!(fs::read_dir(&cache)?.count(), 3);
     assert_eq!(fs::read_dir(cache.join("nar"))?.count(), 1);

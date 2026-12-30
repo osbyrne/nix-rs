@@ -8,7 +8,7 @@
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{fstat, openat, readlinkat, statat, AtFlags, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::{self, Read, Write};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::mem::MaybeUninit;
@@ -430,15 +430,39 @@ fn sort_and_dedup_check(
 /// for zero steady-state per-entry heap allocations.
 pub fn encode<W: Write + ?Sized>(path: &Path, out: &mut W) -> io::Result<()> {
     let root = archive_root(path)?;
-    let mut io_buf = vec![0u8; IO_BUF_SIZE];
     let mut link_buf: Vec<u8> = Vec::with_capacity(256);
+    let current = open_node_at(CWD, root.as_os_str(), &mut link_buf)?;
+    encode_node(current, link_buf, out)
+}
+
+/// Write one canonical archive for `name` relative to the directory `dirfd`,
+/// without following the final component or nested symlinks.
+///
+/// The root node is pinned to `dirfd`, so concurrent replacement of a parent
+/// path outside that descriptor cannot redirect traversal.
+pub fn encode_at<W: Write + ?Sized>(
+    dirfd: BorrowedFd<'_>,
+    name: &OsStr,
+    out: &mut W,
+) -> io::Result<()> {
+    let name = CString::new(name.as_encoded_bytes()).map_err(|_| invalid("NUL in path"))?;
+    let mut link_buf: Vec<u8> = Vec::with_capacity(256);
+    let current = open_node_at(dirfd, name.as_c_str(), &mut link_buf)?;
+    encode_node(current, link_buf, out)
+}
+
+fn encode_node<W: Write + ?Sized>(
+    mut current: OpenedNode,
+    mut link_buf: Vec<u8>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut io_buf = vec![0u8; IO_BUF_SIZE];
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut dirent_buf: Vec<MaybeUninit<u8>> = Vec::with_capacity(8192);
     let mut name_bytes: Vec<u8> = Vec::with_capacity(1024);
     let mut name_spans: Vec<(usize, usize)> = Vec::with_capacity(64);
     let mut parents: Vec<DirFrame> = Vec::with_capacity(16);
 
-    let mut current = open_node_at(CWD, root.as_os_str(), &mut link_buf)?;
     out.write_all(&FRAME_MAGIC)?;
 
     loop {

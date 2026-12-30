@@ -15,6 +15,13 @@ enum Kind {
     Gitlink,
 }
 
+fn invalid_record(message: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid git ls-files record: {message}"),
+    )
+}
+
 pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<HashSet<PathBuf>> {
     let output = Command::new("git")
         .current_dir(root)
@@ -53,8 +60,39 @@ pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<HashS
         let tab = record.iter().position(|&b| b == b'\t').ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid git ls-files record")
         })?;
+        let header = &record[..tab];
+        let mut fields = header.split(|&b| b == b' ');
+        let mode = fields
+            .next()
+            .ok_or_else(|| invalid_record("missing mode"))?;
+        let oid = fields
+            .next()
+            .ok_or_else(|| invalid_record("missing object id"))?;
+        let stage = fields
+            .next()
+            .ok_or_else(|| invalid_record("missing stage"))?;
+        if fields.next().is_some()
+            || mode.is_empty()
+            || !mode.iter().all(|b| (b'0'..=b'7').contains(b))
+            || !matches!(oid.len(), 40 | 64)
+            || !oid.iter().all(|b| b.is_ascii_hexdigit())
+            || stage.is_empty()
+            || !stage.iter().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid_record("malformed header"));
+        }
+        let stage_number: u8 = std::str::from_utf8(stage)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|stage| *stage <= 3)
+            .ok_or_else(|| invalid_record("invalid stage"))?;
+        // Unmerged index entries (stages 1-3) describe conflicts, not the
+        // current tracked view. Skip every stage of a conflicted path.
+        if stage_number != 0 {
+            continue;
+        }
         let path = root.join(OsStr::from_bytes(&record[tab + 1..]));
-        let kind = if record.starts_with(b"160000 ") {
+        let kind = if mode == b"160000" {
             links.insert(path.clone());
             Kind::Gitlink
         } else {
@@ -76,7 +114,7 @@ pub(super) fn filter(root: &Path, builder: &mut WalkBuilder) -> io::Result<HashS
         match index.get(entry.path()) {
             Some(Kind::Directory) => is_dir,
             Some(Kind::File) => !is_dir,
-            Some(Kind::Gitlink) => true,
+            Some(Kind::Gitlink) => is_dir,
             None => false,
         }
     });

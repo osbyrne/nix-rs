@@ -77,7 +77,7 @@ pub fn description(text: &str, locks: &LockFile) -> Result<Option<String>, Strin
         return Err("flake lacks attribute 'outputs'".into());
     }
     inputs.remove("self");
-    if !inputs.iter().eq(locks.inputs(locks.root()).unwrap().keys()) {
+    if !inputs.iter().eq(locks.inputs(locks.root_id()).keys()) {
         return Err(
             "flake inputs differ from flake.lock, update the lock before using native metadata"
                 .into(),
@@ -120,7 +120,7 @@ fn check_inputs(
         return Ok(());
     }
 
-    let edge = &locks.nodes()[locks.root()]["inputs"][input];
+    let edge = locks.raw_input(locks.root_id(), input);
     let stale = || {
         format!(
             "input '{input}' differs from flake.lock, update the lock before using native metadata"
@@ -133,7 +133,7 @@ fn check_inputs(
             };
             let target = literal(s)?;
             let parts: Vec<_> = target.split('/').filter(|p| !p.is_empty()).collect();
-            if *edge != serde_json::json!(parts) {
+            if edge != Some(serde_json::json!(parts)) {
                 return Err(stale());
             }
         }
@@ -142,15 +142,22 @@ fn check_inputs(
                 return Err("expected a literal input URL".into());
             };
             let url = literal(s)?;
-            let node = edge.as_str().ok_or_else(stale)?;
-            let original = &locks.nodes()[node]["original"];
+            let node = edge.as_ref().and_then(Value::as_str).ok_or_else(stale)?;
+            let original = locks
+                .node(node)
+                .and_then(|node| node.get("original"))
+                .ok_or_else(stale)?;
             if !matches_url(&url, original) {
                 return Err(stale());
             }
         }
         "flake" => {
-            let node = edge.as_str().ok_or_else(stale)?;
-            let expected = locks.nodes()[node]["flake"].as_bool().unwrap_or(true);
+            let node = edge.as_ref().and_then(Value::as_str).ok_or_else(stale)?;
+            let expected = locks
+                .node(node)
+                .and_then(|node| node.get("flake"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if value.to_string() != expected.to_string() {
                 return Err(stale());
             }

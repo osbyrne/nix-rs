@@ -194,7 +194,54 @@ fn git_never_falls_back_to_unfiltered_contents() -> io::Result<()> {
     fs::write(root.join("lib/module/contents"), "not included")?;
     assert_eq!(nar_hash(&root, Git)?, Hash::sha256(&reference(&expected)));
 
+    fs::remove_dir_all(root.join("lib/module"))?;
+    fs::write(root.join("lib/module"), "replacement file")?;
+    let empty = fixture.0.join("empty");
+    fs::create_dir(&empty)?;
+    assert_eq!(nar_hash(&root, Git)?, Hash::sha256(&reference(&empty)));
+
+    fs::remove_file(root.join("lib/module"))?;
+    symlink("missing", root.join("lib/module"))?;
+    assert_eq!(nar_hash(&root, Git)?, Hash::sha256(&reference(&empty)));
+
     fs::write(root.join(".git/index"), "corrupt")?;
     assert!(nar_hash(&root, Git).is_err());
+    Ok(())
+}
+
+#[test]
+fn git_skips_unmerged_index_stages() -> io::Result<()> {
+    let fixture = Fixture::new("conflict");
+    let root = fixture.0.join("repo");
+    let expected = fixture.0.join("expected");
+    fs::create_dir(&root)?;
+    fs::create_dir(&expected)?;
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "test"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["config", "commit.gpgSign", "false"]);
+    fs::write(root.join("keep"), "kept")?;
+    fs::write(root.join("conflict"), "base\n")?;
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()?;
+    assert!(out.status.success());
+    let main = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    git(&root, &["checkout", "-q", "-b", "side"]);
+    fs::write(root.join("conflict"), "side\n")?;
+    git(&root, &["commit", "-qam", "side"]);
+    git(&root, &["checkout", "-q", &main]);
+    fs::write(root.join("conflict"), "main\n")?;
+    git(&root, &["commit", "-qam", "main"]);
+    let merge = Command::new("git")
+        .current_dir(&root)
+        .args(["merge", "side"])
+        .output()?;
+    assert!(!merge.status.success());
+    fs::write(expected.join("keep"), "kept")?;
+    assert_eq!(nar_hash(&root, Git)?, Hash::sha256(&reference(&expected)));
     Ok(())
 }

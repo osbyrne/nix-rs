@@ -35,11 +35,19 @@ If you believe an oracle test has a genuine bug, **do not edit it**; report it i
   2. Add an entry to `CHANGELOG.md` under `[Unreleased]`.
   3. Record major architectural decisions in `docs/ADRs/NNNN-title.md`.
 
-## 5. Git & Commit Hygiene
+## 5. Version Control (Jujutsu) & Commit Hygiene
 
-- You are running in an isolated git worktree branch.
+- Use `jj` (Jujutsu) instead of `git` for all version control operations in this repository.
+- Do not run `git` commands directly unless a tool strictly requires git plumbing with no `jj` equivalent.
+- If `.jj/` is not yet present in a fresh clone, initialize a colocated workspace first with `jj git init --colocate`.
+- Pass `--no-pager` (or set `PAGER=cat`) for non-interactive output when inspecting history or diffs.
+- Common equivalents:
+  - Inspect state and history: `jj status`, `jj diff`, `jj log`
+  - Record work: `jj describe -m "<message>"`, `jj new`, `jj commit -m "<message>"`
+  - Reorganize changes: `jj squash`, `jj rebase`, `jj split`, `jj undo`
+  - Sync with remote: `jj git fetch`, `jj bookmark set <branch> -r <rev>`, `jj git push --bookmark <branch>`
 - Make small, atomic, well-tested commits with clear commit messages (e.g., `feat(core): implement nixbase32 codec and StorePath hashing`).
 - Before finishing your turn, always run:
   1. `forge test` (or `cargo test`)
   2. `python3 oracle/differential.py --nix-rs ./target/debug/nix-rs`
-  3. `git status` (ensure no untracked junk or temporary files remain)
+  3. `jj --no-pager status` (ensure no untracked junk or temporary files remain)

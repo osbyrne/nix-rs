@@ -550,12 +550,13 @@ impl WorkerVm<'_, '_> {
                 };
                 let items = self.list_items(list).to_vec();
                 self.pre_force_parallel_values(&items, 64, BatchKind::ForceListToAttrs);
-                let id = self.states.list_to_attrs.len();
-                self.states.list_to_attrs.push(ListToAttrsState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
                     list,
                     index: 0,
                     attrs: Attrs::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ListToAttrsElem(id));
             }
             ConcatLists => {
@@ -567,12 +568,13 @@ impl WorkerVm<'_, '_> {
                 };
                 let items = self.list_items(list).to_vec();
                 self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
-                let id = self.states.concat_lists.len();
-                self.states.concat_lists.push(ConcatListsState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ConcatListsState(ConcatListsState {
                     list,
                     index: 0,
                     items: Vec::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ConcatListsStep(id));
             }
             ToJson => {
@@ -601,13 +603,14 @@ impl WorkerVm<'_, '_> {
             }
             ToXml => {
                 let value = self.pop();
-                let id = self.states.to_xmls.len();
-                self.states.to_xmls.push(ToXmlState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ToXmlState(ToXmlState {
                     out: "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n".to_owned(),
                     context: StringContext::default(),
                     pending: vec![XmlEvent::Value(value)],
                     seen: HashSet::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ToXmlStep(id));
             }
             Placeholder => {
@@ -975,8 +978,8 @@ impl WorkerVm<'_, '_> {
                 let operator = *attrs
                     .get("operator")
                     .ok_or("attribute 'operator' missing in builtins.genericClosure")?;
-                let id = self.states.generic_closures.len();
-                self.states.generic_closures.push(GenericClosureState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::GenericClosureState(GenericClosureState {
                     operator,
                     queue: VecDeque::new(),
                     seen_ints: HashSet::new(),
@@ -986,7 +989,8 @@ impl WorkerVm<'_, '_> {
                     phase: ClosurePhase::GotStartSet,
                     current_item: Value::Null,
                     current_key: Value::Null,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.stack.push(start_set);
                 self.work.push(Task::GenericClosureStep(id));
             }
@@ -1032,13 +1036,14 @@ impl WorkerVm<'_, '_> {
                     .set_attrs(set)
                     .get("hash")
                     .ok_or("attribute 'hash' missing in builtins.convertHash")?;
-                let id = self.states.convert_hashes.len();
-                self.states.convert_hashes.push(ConvertHashState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ConvertHashState(ConvertHashState {
                     attrs: set,
                     phase: ConvertHashPhase::GotHash,
                     hash_str: String::new(),
                     algo: None,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.stack.push(hash_val);
                 self.work.push(Task::ConvertHashStep(id));
             }
@@ -1086,15 +1091,16 @@ impl WorkerVm<'_, '_> {
                     .into());
                 }
                 let first = self.list_items(list)[0];
-                let id = self.states.find_files.len();
-                self.states.find_files.push(FindFileState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::FindFileState(FindFileState {
                     list,
                     index: 0,
                     lookup,
                     phase: FindFilePhase::EntrySet,
                     current_set: ArenaId::from_shard0(0),
                     current_prefix: String::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.stack.push(first);
                 self.work.push(Task::FindFileStep(id));
             }
@@ -1182,13 +1188,14 @@ impl WorkerVm<'_, '_> {
                     self.stack.push(Value::Bool(false));
                     return Ok(());
                 }
-                let id = self.states.elems.len();
-                self.states.elems.push(ElemState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ElemState(ElemState {
                     target,
                     list,
                     index: 0,
                     comparing: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ElemStep(id));
             }
             ConcatMap => {
@@ -1204,14 +1211,15 @@ impl WorkerVm<'_, '_> {
                     self.push_list(Vec::new());
                     return Ok(());
                 }
-                let id = self.states.concat_maps.len();
-                self.states.concat_maps.push(ConcatMapState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ConcatMapState(ConcatMapState {
                     f,
                     list,
                     index: 0,
                     out: Vec::new(),
                     awaiting_list: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ConcatMapStep(id));
             }
             All | Any => {
@@ -1228,14 +1236,15 @@ impl WorkerVm<'_, '_> {
                     self.stack.push(Value::Bool(is_all));
                     return Ok(());
                 }
-                let id = self.states.all_anys.len();
-                self.states.all_anys.push(AllAnyState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::AllAnyState(AllAnyState {
                     pred,
                     list,
                     index: 0,
                     is_all,
                     checking: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::AllAnyStep(id));
             }
             Partition => {
@@ -1247,15 +1256,16 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.partition".into());
                 };
-                let id = self.states.partitions.len();
-                self.states.partitions.push(PartitionState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::PartitionState(PartitionState {
                     pred,
                     list,
                     index: 0,
                     right: Vec::new(),
                     wrong: Vec::new(),
                     checking: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::PartitionStep(id));
             }
             Sort => {
@@ -1273,8 +1283,8 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let len = items.len();
-                let id = self.states.sorts.len();
-                self.states.sorts.push(SortState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::SortState(SortState {
                     cmp,
                     items,
                     buf: Vec::with_capacity(len),
@@ -1285,7 +1295,8 @@ impl WorkerVm<'_, '_> {
                     i: 0,
                     j: 1.min(len),
                     awaiting_cmp: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::SortStep(id));
             }
             MapAttrs => {
@@ -1342,14 +1353,15 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.catAttrs".into());
                 };
-                let id = self.states.cat_attrs.len();
-                self.states.cat_attrs.push(CatAttrsState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::CatAttrsState(CatAttrsState {
                     key,
                     list,
                     index: 0,
                     out: Vec::new(),
                     awaiting_set: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::CatAttrsStep(id));
             }
             GroupBy => {
@@ -1361,14 +1373,15 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.groupBy".into());
                 };
-                let id = self.states.group_bys.len();
-                self.states.group_bys.push(GroupByState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::GroupByState(GroupByState {
                     f,
                     list,
                     index: 0,
                     groups: BTreeMap::new(),
                     awaiting_key: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::GroupByStep(id));
             }
             ZipAttrsWith => {
@@ -1380,14 +1393,15 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.zipAttrsWith".into());
                 };
-                let id = self.states.zip_attrs.len();
-                self.states.zip_attrs.push(ZipAttrsState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::ZipAttrsState(ZipAttrsState {
                     f,
                     list,
                     index: 0,
                     grouped: BTreeMap::new(),
                     awaiting_set: false,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ZipAttrsStep(id));
             }
             Add | Sub | Mul | Div => {
@@ -1606,23 +1620,25 @@ impl WorkerVm<'_, '_> {
                     self.shared
                         .pool
                         .submit_and_wait(self, checks.clone(), BatchKind::ForceWhnf);
-                    let id = self.states.parallel_filters.len();
-                    self.states.parallel_filters.push(ParallelFilterState {
+                    let id = self.states.len();
+                    self.states.push(super::BuiltinFrame::ParallelFilterState(ParallelFilterState {
                         list,
                         checks,
                         index: 0,
                         kept: Vec::new(),
-                    });
+                    }));
+                    self.work.push(Task::EndBuiltin);
                     self.work.push(Task::ParallelFilterCollect(id));
                     return Ok(());
                 }
-                let id = self.states.filters.len();
-                self.states.filters.push(FilterState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::FilterState(FilterState {
                     pred,
                     list,
                     index: 0,
                     kept: Vec::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::FilterNext(id));
             }
             HashString => {
@@ -1693,13 +1709,14 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list) = list_val else {
                     return Err("expected a list in builtins.removeAttrs".into());
                 };
-                let id = self.states.remove_attrs.len();
-                self.states.remove_attrs.push(RemoveAttrsState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::RemoveAttrsState(RemoveAttrsState {
                     set,
                     list,
                     index: 0,
                     remove: Vec::new(),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.work.push(Task::RemoveAttrsStep(id));
             }
             ConcatStringsSep => {
@@ -1775,8 +1792,8 @@ impl WorkerVm<'_, '_> {
                 }
                 entries.reverse();
                 let existing = self.string_entry(base_str).context.clone();
-                let id = self.states.append_contexts.len();
-                self.states.append_contexts.push(AppendContextState {
+                let id = self.states.len();
+                self.states.push(super::BuiltinFrame::AppendContextState(AppendContextState {
                     base_str,
                     entries,
                     current_path: None,
@@ -1784,7 +1801,8 @@ impl WorkerVm<'_, '_> {
                     sub_phase: AppendSubPhase::EntrySet,
                     outputs_list: None,
                     context: existing,
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.append_context_next_entry(id);
             }
 
@@ -1861,13 +1879,13 @@ impl WorkerVm<'_, '_> {
                             .into(),
                     );
                 }
-                let id = self.states.replace_strings.len();
+                let id = self.states.len();
                 let (phase, first_val) = if from_len > 0 {
                     (ReplacePhase::From, self.list_items(from_list)[0])
                 } else {
                     (ReplacePhase::Target, target)
                 };
-                self.states.replace_strings.push(ReplaceStringsState {
+                self.states.push(super::BuiltinFrame::ReplaceStringsState(ReplaceStringsState {
                     from_list,
                     to_list,
                     target,
@@ -1875,7 +1893,8 @@ impl WorkerVm<'_, '_> {
                     index: 0,
                     from: Vec::with_capacity(from_len),
                     to: Vec::with_capacity(to_len),
-                });
+                }));
+                self.work.push(Task::EndBuiltin);
                 self.stack.push(first_val);
                 self.work.push(Task::ReplaceStringsStep(id));
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
@@ -1925,15 +1944,15 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn filter_next(&mut self, id: usize) -> Result<()> {
-        let list = self.states.filters[id].list;
-        let index = self.states.filters[id].index;
+        let list = self.states[id].filters().list;
+        let index = self.states[id].filters().index;
         if index >= self.list_items(list).len() {
-            let kept = std::mem::take(&mut self.states.filters[id].kept);
+            let kept = std::mem::take(&mut self.states[id].filters().kept);
             self.push_list(kept);
             return Ok(());
         }
         let elem = self.list_items(list)[index];
-        let pred = self.states.filters[id].pred;
+        let pred = self.states[id].filters().pred;
         self.work.push(Task::FilterCheck(id));
         self.stack.extend([pred, elem]);
         self.work.push(Task::Call);
@@ -1945,48 +1964,48 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let keep = self.pop().boolean()?;
-        let list = self.states.filters[id].list;
-        let index = self.states.filters[id].index;
+        let list = self.states[id].filters().list;
+        let index = self.states[id].filters().index;
         if keep {
             let elem = self.list_items(list)[index];
-            self.states.filters[id].kept.push(elem);
+            self.states[id].filters().kept.push(elem);
         }
-        self.states.filters[id].index += 1;
+        self.states[id].filters().index += 1;
         self.work.push(Task::FilterNext(id));
         Ok(())
     }
 
     pub(super) fn parallel_filter_collect(&mut self, id: usize) -> Result<()> {
-        let idx = self.states.parallel_filters[id].index;
+        let idx = self.states[id].parallel_filters().index;
         if idx > 0 {
             if !self.ready(self.stack.len() - 1, Task::ParallelFilterCollect(id))? {
                 return Ok(());
             }
             let keep = self.pop().boolean()?;
             if keep {
-                let list = self.states.parallel_filters[id].list;
+                let list = self.states[id].parallel_filters().list;
                 let elem = self.list_items(list)[idx - 1];
-                self.states.parallel_filters[id].kept.push(elem);
+                self.states[id].parallel_filters().kept.push(elem);
             }
         }
         loop {
-            let cur = self.states.parallel_filters[id].index;
-            if cur >= self.states.parallel_filters[id].checks.len() {
-                let kept = std::mem::take(&mut self.states.parallel_filters[id].kept);
+            let cur = self.states[id].parallel_filters().index;
+            if cur >= self.states[id].parallel_filters().checks.len() {
+                let kept = std::mem::take(&mut self.states[id].parallel_filters().kept);
                 self.push_list(kept);
                 return Ok(());
             }
-            let check = self.states.parallel_filters[id].checks[cur];
-            self.states.parallel_filters[id].index = cur + 1;
+            let check = self.states[id].parallel_filters().checks[cur];
+            self.states[id].parallel_filters().index = cur + 1;
             // Fast path: check is already evaluated on the parallel pool.
             if let Value::Thunk(tid) = check {
                 if let Some(done) = self.shared.heap.thunks.get(tid).try_read_finished() {
                     match done {
                         Ok(val) => {
                             if val.boolean()? {
-                                let list = self.states.parallel_filters[id].list;
+                                let list = self.states[id].parallel_filters().list;
                                 let elem = self.list_items(list)[cur];
-                                self.states.parallel_filters[id].kept.push(elem);
+                                self.states[id].parallel_filters().kept.push(elem);
                             }
                             continue;
                         }
@@ -2008,15 +2027,15 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn list_to_attrs_elem(&mut self, id: usize) -> Result<()> {
-        let list = self.states.list_to_attrs[id].list;
-        let index = self.states.list_to_attrs[id].index;
+        let list = self.states[id].list_to_attrs().list;
+        let index = self.states[id].list_to_attrs().index;
         if index >= self.list_items(list).len() {
-            let attrs = std::mem::take(&mut self.states.list_to_attrs[id].attrs);
+            let attrs = std::mem::take(&mut self.states[id].list_to_attrs().attrs);
             self.push_set(attrs);
             return Ok(());
         }
         let elem = self.list_items(list)[index];
-        self.states.list_to_attrs[id].index += 1;
+        self.states[id].list_to_attrs().index += 1;
         self.stack.push(elem);
         self.work.push(Task::ListToAttrsName(id));
         Ok(())
@@ -2045,14 +2064,14 @@ impl WorkerVm<'_, '_> {
         }
         let key_val = self.pop();
         let key: Arc<str> = self.string_no_context(key_val)?.into();
-        self.states.list_to_attrs[id].attrs.entry(key).or_insert(value);
+        self.states[id].list_to_attrs().attrs.entry(key).or_insert(value);
         self.work.push(Task::ListToAttrsElem(id));
         Ok(())
     }
 
     pub(super) fn concat_lists_step(&mut self, id: usize) -> Result<()> {
-        let list = self.states.concat_lists[id].list;
-        let index = self.states.concat_lists[id].index;
+        let list = self.states[id].concat_lists().list;
+        let index = self.states[id].concat_lists().index;
         if index == 0 && self.list_items(list).is_empty() {
             self.push_list(Vec::new());
             return Ok(());
@@ -2065,59 +2084,59 @@ impl WorkerVm<'_, '_> {
                 return Err("expected a list element in builtins.concatLists".into());
             };
             let elems = self.list_items(sub).to_vec();
-            self.states.concat_lists[id].items.extend(elems);
+            self.states[id].concat_lists().items.extend(elems);
         }
-        let index = self.states.concat_lists[id].index;
+        let index = self.states[id].concat_lists().index;
         if index >= self.list_items(list).len() {
-            let items = std::mem::take(&mut self.states.concat_lists[id].items);
+            let items = std::mem::take(&mut self.states[id].concat_lists().items);
             self.push_list(items);
             return Ok(());
         }
         let next = self.list_items(list)[index];
-        self.states.concat_lists[id].index += 1;
+        self.states[id].concat_lists().index += 1;
         self.stack.push(next);
         self.work.push(Task::ConcatListsStep(id));
         Ok(())
     }
 
     pub(super) fn remove_attrs_step(&mut self, id: usize) -> Result<()> {
-        let list = self.states.remove_attrs[id].list;
-        let index = self.states.remove_attrs[id].index;
+        let list = self.states[id].remove_attrs().list;
+        let index = self.states[id].remove_attrs().index;
         if index > 0 {
             if !self.ready(self.stack.len() - 1, Task::RemoveAttrsStep(id))? {
                 return Ok(());
             }
             let val = self.pop();
             let key: Arc<str> = self.string_no_context(val)?.into();
-            self.states.remove_attrs[id].remove.push(key);
+            self.states[id].remove_attrs().remove.push(key);
         }
-        let index = self.states.remove_attrs[id].index;
+        let index = self.states[id].remove_attrs().index;
         if index >= self.list_items(list).len() {
-            let set = self.states.remove_attrs[id].set;
+            let set = self.states[id].remove_attrs().set;
             let mut attrs = self.set_attrs(set).clone();
-            for key in &self.states.remove_attrs[id].remove {
+            for key in &self.states[id].remove_attrs().remove {
                 attrs.remove(key);
             }
             self.push_set(attrs);
             return Ok(());
         }
         let next = self.list_items(list)[index];
-        self.states.remove_attrs[id].index += 1;
+        self.states[id].remove_attrs().index += 1;
         self.stack.push(next);
         self.work.push(Task::RemoveAttrsStep(id));
         Ok(())
     }
 
     fn append_context_next_entry(&mut self, id: usize) {
-        if let Some((path, val)) = self.states.append_contexts[id].entries.pop() {
-            self.states.append_contexts[id].current_path = Some(path);
-            self.states.append_contexts[id].sub_phase = AppendSubPhase::EntrySet;
+        if let Some((path, val)) = self.states[id].append_contexts().entries.pop() {
+            self.states[id].append_contexts().current_path = Some(path);
+            self.states[id].append_contexts().sub_phase = AppendSubPhase::EntrySet;
             self.stack.push(val);
             self.work.push(Task::AppendContextStep(id));
         } else {
-            let base = self.states.append_contexts[id].base_str;
+            let base = self.states[id].append_contexts().base_str;
             let text = self.string_entry(base).text.clone();
-            let ctx = std::mem::take(&mut self.states.append_contexts[id].context);
+            let ctx = std::mem::take(&mut self.states[id].append_contexts().context);
             self.push_nix_string(NixString::with_context(text, ctx));
         }
     }
@@ -2126,14 +2145,14 @@ impl WorkerVm<'_, '_> {
         if !self.ready(self.stack.len() - 1, Task::AppendContextStep(id))? {
             return Ok(());
         }
-        let phase = self.states.append_contexts[id].sub_phase;
+        let phase = self.states[id].append_contexts().sub_phase;
         let val = self.pop();
         match phase {
             AppendSubPhase::EntrySet => {
                 let set = val.set()?;
-                self.states.append_contexts[id].current_attrs = Some(set);
+                self.states[id].append_contexts().current_attrs = Some(set);
                 if let Some(&v) = self.set_attrs(set).get("path") {
-                    self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckPath;
+                    self.states[id].append_contexts().sub_phase = AppendSubPhase::CheckPath;
                     self.stack.push(v);
                     self.work.push(Task::AppendContextStep(id));
                 } else {
@@ -2142,8 +2161,8 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckPath => {
                 if val.boolean()? {
-                    let p = self.states.append_contexts[id].current_path.clone().unwrap();
-                    self.states.append_contexts[id]
+                    let p = self.states[id].append_contexts().current_path.clone().unwrap();
+                    self.states[id].append_contexts()
                         .context
                         .insert(ContextElement::Plain(p));
                 }
@@ -2151,8 +2170,8 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckAllOutputs => {
                 if val.boolean()? {
-                    let p = self.states.append_contexts[id].current_path.clone().unwrap();
-                    self.states.append_contexts[id]
+                    let p = self.states[id].append_contexts().current_path.clone().unwrap();
+                    self.states[id].append_contexts()
                         .context
                         .insert(ContextElement::DrvDeep(p));
                 }
@@ -2162,13 +2181,13 @@ impl WorkerVm<'_, '_> {
                 let Value::List(list_id) = val else {
                     return Err("expected a list for 'outputs' in builtins.appendContext".into());
                 };
-                self.states.append_contexts[id].outputs_list = Some((list_id, 0));
+                self.states[id].append_contexts().outputs_list = Some((list_id, 0));
                 self.append_context_next_output(id);
             }
             AppendSubPhase::OutputItem => {
                 let out = self.string_no_context(val)?.to_string();
-                let p = self.states.append_contexts[id].current_path.clone().unwrap();
-                self.states.append_contexts[id]
+                let p = self.states[id].append_contexts().current_path.clone().unwrap();
+                self.states[id].append_contexts()
                     .context
                     .insert(ContextElement::Built {
                         drv_path: p,
@@ -2181,9 +2200,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_all_outputs(&mut self, id: usize) {
-        let set = self.states.append_contexts[id].current_attrs.unwrap();
+        let set = self.states[id].append_contexts().current_attrs.unwrap();
         if let Some(&v) = self.set_attrs(set).get("allOutputs") {
-            self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckAllOutputs;
+            self.states[id].append_contexts().sub_phase = AppendSubPhase::CheckAllOutputs;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
         } else {
@@ -2192,9 +2211,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_check_outputs(&mut self, id: usize) {
-        let set = self.states.append_contexts[id].current_attrs.unwrap();
+        let set = self.states[id].append_contexts().current_attrs.unwrap();
         if let Some(&v) = self.set_attrs(set).get("outputs") {
-            self.states.append_contexts[id].sub_phase = AppendSubPhase::CheckOutputsList;
+            self.states[id].append_contexts().sub_phase = AppendSubPhase::CheckOutputsList;
             self.stack.push(v);
             self.work.push(Task::AppendContextStep(id));
         } else {
@@ -2203,15 +2222,15 @@ impl WorkerVm<'_, '_> {
     }
 
     fn append_context_next_output(&mut self, id: usize) {
-        let (list_id, idx) = self.states.append_contexts[id].outputs_list.unwrap();
+        let (list_id, idx) = self.states[id].append_contexts().outputs_list.unwrap();
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
-            self.states.append_contexts[id].outputs_list = Some((list_id, idx + 1));
-            self.states.append_contexts[id].sub_phase = AppendSubPhase::OutputItem;
+            self.states[id].append_contexts().outputs_list = Some((list_id, idx + 1));
+            self.states[id].append_contexts().sub_phase = AppendSubPhase::OutputItem;
             self.stack.push(item);
             self.work.push(Task::AppendContextStep(id));
         } else {
-            self.states.append_contexts[id].outputs_list = None;
+            self.states[id].append_contexts().outputs_list = None;
             self.append_context_next_entry(id);
         }
     }

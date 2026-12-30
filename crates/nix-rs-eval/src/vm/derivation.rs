@@ -72,8 +72,8 @@ impl WorkerVm<'_, '_> {
             .set_attrs(attrs)
             .get("name")
             .ok_or("required attribute 'name' missing")?;
-        let id = self.states.drv_builds.len();
-        self.states.drv_builds.push(DrvBuild {
+        let id = self.states.len();
+        self.states.push(super::BuiltinFrame::DrvBuild(DrvBuild {
             attrs,
             phase: DrvPhase::GotName,
             name: String::new(),
@@ -92,14 +92,15 @@ impl WorkerVm<'_, '_> {
             pending_env: Vec::new(),
             pending_key: None,
             structured_filtered: Attrs::new(),
-        });
+        }));
+        self.work.push(Task::EndBuiltin);
         self.stack.push(name_val);
         self.work.push(Task::DrvStrictStep(id));
         Ok(())
     }
 
     pub(super) fn drv_strict_step(&mut self, id: usize) -> Result<()> {
-        let phase = self.states.drv_builds[id].phase;
+        let phase = self.states[id].drv_builds().phase;
         let needs_ready = matches!(
             phase,
             DrvPhase::GotName
@@ -126,26 +127,26 @@ impl WorkerVm<'_, '_> {
                 if name.is_empty() {
                     return Err("derivation name cannot be empty".into());
                 }
-                self.states.drv_builds[id].name = name;
-                let attrs = self.states.drv_builds[id].attrs;
+                self.states[id].drv_builds().name = name;
+                let attrs = self.states[id].drv_builds().attrs;
                 let system_val = *self
                     .set_attrs(attrs)
                     .get("system")
                     .ok_or("required attribute 'system' missing")?;
-                self.states.drv_builds[id].phase = DrvPhase::GotSystem;
+                self.states[id].drv_builds().phase = DrvPhase::GotSystem;
                 self.stack.push(system_val);
                 self.work.push(Task::DrvStrictStep(id));
             }
             DrvPhase::GotSystem => {
                 let val = self.pop();
                 let system = self.string_no_context(val)?.to_string();
-                self.states.drv_builds[id].system = system;
-                let attrs = self.states.drv_builds[id].attrs;
+                self.states[id].drv_builds().system = system;
+                let attrs = self.states[id].drv_builds().attrs;
                 let builder_val = *self
                     .set_attrs(attrs)
                     .get("builder")
                     .ok_or("required attribute 'builder' missing")?;
-                self.states.drv_builds[id].phase = DrvPhase::GotBuilder;
+                self.states[id].drv_builds().phase = DrvPhase::GotBuilder;
                 self.stack.push(builder_val);
                 self.work.push(Task::DrvStrictStep(id));
                 self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
@@ -153,11 +154,11 @@ impl WorkerVm<'_, '_> {
             DrvPhase::GotBuilder => {
                 let val = self.pop();
                 let s = self.nix_string(val)?.clone();
-                self.states.drv_builds[id].builder = s.text.to_string();
-                self.states.drv_builds[id].context.extend_from(&s.context);
-                let attrs = self.states.drv_builds[id].attrs;
+                self.states[id].drv_builds().builder = s.text.to_string();
+                self.states[id].drv_builds().context.extend_from(&s.context);
+                let attrs = self.states[id].drv_builds().attrs;
                 if let Some(&v) = self.set_attrs(attrs).get("__ignoreNulls") {
-                    self.states.drv_builds[id].phase = DrvPhase::GotIgnoreNulls;
+                    self.states[id].drv_builds().phase = DrvPhase::GotIgnoreNulls;
                     self.stack.push(v);
                     self.work.push(Task::DrvStrictStep(id));
                 } else {
@@ -166,25 +167,25 @@ impl WorkerVm<'_, '_> {
             }
             DrvPhase::GotIgnoreNulls => {
                 let val = self.pop();
-                self.states.drv_builds[id].ignore_nulls = val.boolean()?;
+                self.states[id].drv_builds().ignore_nulls = val.boolean()?;
                 self.drv_check_structured(id)?;
             }
             DrvPhase::GotStructuredAttrs => {
                 let val = self.pop();
-                self.states.drv_builds[id].structured_attrs = val.boolean()?;
+                self.states[id].drv_builds().structured_attrs = val.boolean()?;
                 self.drv_check_outputs(id)?;
             }
             DrvPhase::GotOutputsList => {
                 let val = self.pop();
-                if val == Value::Null && self.states.drv_builds[id].ignore_nulls {
-                    self.states.drv_builds[id].outputs.push("out".into());
+                if val == Value::Null && self.states[id].drv_builds().ignore_nulls {
+                    self.states[id].drv_builds().outputs.push("out".into());
                     self.drv_check_args(id)?;
                     return Ok(());
                 }
                 let Value::List(list_id) = val else {
                     return Err("attribute 'outputs' must be a list".into());
                 };
-                self.states.drv_builds[id].pending_list = Some((list_id, 0));
+                self.states[id].drv_builds().pending_list = Some((list_id, 0));
                 self.drv_next_output(id)?;
             }
             DrvPhase::OutputsItem => {
@@ -193,29 +194,29 @@ impl WorkerVm<'_, '_> {
                 if out.is_empty() || out == "drvPath" {
                     return Err(format!("invalid derivation output name '{out}'").into());
                 }
-                if self.states.drv_builds[id].outputs.contains(&out) {
+                if self.states[id].drv_builds().outputs.contains(&out) {
                     return Err(format!("duplicate derivation output '{out}'").into());
                 }
-                self.states.drv_builds[id].outputs.push(out);
+                self.states[id].drv_builds().outputs.push(out);
                 self.drv_next_output(id)?;
             }
             DrvPhase::GotArgsList => {
                 let val = self.pop();
-                if val == Value::Null && self.states.drv_builds[id].ignore_nulls {
+                if val == Value::Null && self.states[id].drv_builds().ignore_nulls {
                     self.drv_check_output_hash(id)?;
                     return Ok(());
                 }
                 let Value::List(list_id) = val else {
                     return Err("attribute 'args' must be a list".into());
                 };
-                self.states.drv_builds[id].pending_list = Some((list_id, 0));
+                self.states[id].drv_builds().pending_list = Some((list_id, 0));
                 self.drv_next_arg(id)?;
             }
             DrvPhase::ArgsItem => {
                 let val = self.pop();
                 let s = self.nix_string(val)?.clone();
-                self.states.drv_builds[id].args.push(s.text.to_string());
-                self.states.drv_builds[id].context.extend_from(&s.context);
+                self.states[id].drv_builds().args.push(s.text.to_string());
+                self.states[id].drv_builds().context.extend_from(&s.context);
                 self.drv_next_arg(id)?;
             }
             DrvPhase::GotOutputHash => {
@@ -223,13 +224,13 @@ impl WorkerVm<'_, '_> {
                 if val != Value::Null {
                     let s = self.string_no_context(val)?.to_string();
                     if !s.is_empty() {
-                        self.states.drv_builds[id].output_hash = Some(s);
+                        self.states[id].drv_builds().output_hash = Some(s);
                     }
                 }
-                if self.states.drv_builds[id].output_hash.is_some() {
-                    let attrs = self.states.drv_builds[id].attrs;
+                if self.states[id].drv_builds().output_hash.is_some() {
+                    let attrs = self.states[id].drv_builds().attrs;
                     if let Some(&v) = self.set_attrs(attrs).get("outputHashAlgo") {
-                        self.states.drv_builds[id].phase = DrvPhase::GotOutputHashAlgo;
+                        self.states[id].drv_builds().phase = DrvPhase::GotOutputHashAlgo;
                         self.stack.push(v);
                         self.work.push(Task::DrvStrictStep(id));
                         return Ok(());
@@ -244,7 +245,7 @@ impl WorkerVm<'_, '_> {
                 if val != Value::Null {
                     let s = self.string_no_context(val)?.to_string();
                     if !s.is_empty() {
-                        self.states.drv_builds[id].output_hash_algo = Some(s);
+                        self.states[id].drv_builds().output_hash_algo = Some(s);
                     }
                 }
                 self.drv_check_output_hash_mode(id)?;
@@ -254,35 +255,35 @@ impl WorkerVm<'_, '_> {
                 if val != Value::Null {
                     let s = self.string_no_context(val)?.to_string();
                     if !s.is_empty() {
-                        self.states.drv_builds[id].output_hash_mode = Some(s);
+                        self.states[id].drv_builds().output_hash_mode = Some(s);
                     }
                 }
                 self.drv_start_env(id)?;
             }
             DrvPhase::StructuredFilterCheck => {
                 let val = self.pop();
-                let key = self.states.drv_builds[id].pending_key.take().unwrap();
+                let key = self.states[id].drv_builds().pending_key.take().unwrap();
                 if val != Value::Null {
-                    self.states.drv_builds[id].structured_filtered.insert(key, val);
+                    self.states[id].drv_builds().structured_filtered.insert(key, val);
                 }
                 self.drv_next_structured_filter(id);
             }
             DrvPhase::GotStructuredJson => {
                 let rendered = self.renders.pop().unwrap();
-                self.states.drv_builds[id]
+                self.states[id].drv_builds()
                     .env
                     .insert(b"__json".to_vec(), rendered.text.into_bytes());
-                self.states.drv_builds[id].context.extend_from(&rendered.context);
+                self.states[id].drv_builds().context.extend_from(&rendered.context);
                 self.drv_finalize(id)?;
             }
             DrvPhase::EnvCheckNull => {
                 let val = *self.stack.last().unwrap();
                 if val == Value::Null {
                     self.pop();
-                    self.states.drv_builds[id].pending_key = None;
+                    self.states[id].drv_builds().pending_key = None;
                     self.drv_next_env(id)?;
                 } else {
-                    self.states.drv_builds[id].phase = DrvPhase::EnvGotValue;
+                    self.states[id].drv_builds().phase = DrvPhase::EnvGotValue;
                     self.work.push(Task::DrvStrictStep(id));
                     self.work.push(Task::Coerce(CoerceMode::DERIVATION));
                 }
@@ -290,11 +291,11 @@ impl WorkerVm<'_, '_> {
             DrvPhase::EnvGotValue => {
                 let val = self.pop();
                 let s = self.nix_string(val)?.clone();
-                let key = self.states.drv_builds[id].pending_key.take().unwrap();
-                self.states.drv_builds[id]
+                let key = self.states[id].drv_builds().pending_key.take().unwrap();
+                self.states[id].drv_builds()
                     .env
                     .insert(key.as_bytes().to_vec(), s.text.as_bytes().to_vec());
-                self.states.drv_builds[id].context.extend_from(&s.context);
+                self.states[id].drv_builds().context.extend_from(&s.context);
                 self.drv_next_env(id)?;
             }
         }
@@ -302,9 +303,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_check_structured(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
+        let attrs = self.states[id].drv_builds().attrs;
         if let Some(&v) = self.set_attrs(attrs).get("__structuredAttrs") {
-            self.states.drv_builds[id].phase = DrvPhase::GotStructuredAttrs;
+            self.states[id].drv_builds().phase = DrvPhase::GotStructuredAttrs;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
             Ok(())
@@ -314,40 +315,40 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_check_outputs(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
+        let attrs = self.states[id].drv_builds().attrs;
         if let Some(&v) = self.set_attrs(attrs).get("outputs") {
-            self.states.drv_builds[id].phase = DrvPhase::GotOutputsList;
+            self.states[id].drv_builds().phase = DrvPhase::GotOutputsList;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
         } else {
-            self.states.drv_builds[id].outputs.push("out".into());
+            self.states[id].drv_builds().outputs.push("out".into());
             self.drv_check_args(id)?;
         }
         Ok(())
     }
 
     fn drv_next_output(&mut self, id: usize) -> Result<()> {
-        let (list_id, idx) = self.states.drv_builds[id].pending_list.unwrap();
+        let (list_id, idx) = self.states[id].drv_builds().pending_list.unwrap();
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
-            self.states.drv_builds[id].pending_list = Some((list_id, idx + 1));
-            self.states.drv_builds[id].phase = DrvPhase::OutputsItem;
+            self.states[id].drv_builds().pending_list = Some((list_id, idx + 1));
+            self.states[id].drv_builds().phase = DrvPhase::OutputsItem;
             self.stack.push(item);
             self.work.push(Task::DrvStrictStep(id));
         } else {
-            if self.states.drv_builds[id].outputs.is_empty() {
+            if self.states[id].drv_builds().outputs.is_empty() {
                 return Err("derivation must have at least one output".into());
             }
-            self.states.drv_builds[id].pending_list = None;
+            self.states[id].drv_builds().pending_list = None;
             self.drv_check_args(id)?;
         }
         Ok(())
     }
 
     fn drv_check_args(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
+        let attrs = self.states[id].drv_builds().attrs;
         if let Some(&v) = self.set_attrs(attrs).get("args") {
-            self.states.drv_builds[id].phase = DrvPhase::GotArgsList;
+            self.states[id].drv_builds().phase = DrvPhase::GotArgsList;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
         } else {
@@ -357,25 +358,25 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_next_arg(&mut self, id: usize) -> Result<()> {
-        let (list_id, idx) = self.states.drv_builds[id].pending_list.unwrap();
+        let (list_id, idx) = self.states[id].drv_builds().pending_list.unwrap();
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
-            self.states.drv_builds[id].pending_list = Some((list_id, idx + 1));
-            self.states.drv_builds[id].phase = DrvPhase::ArgsItem;
+            self.states[id].drv_builds().pending_list = Some((list_id, idx + 1));
+            self.states[id].drv_builds().phase = DrvPhase::ArgsItem;
             self.stack.push(item);
             self.work.push(Task::DrvStrictStep(id));
             self.work.push(Task::Coerce(CoerceMode::DERIVATION));
         } else {
-            self.states.drv_builds[id].pending_list = None;
+            self.states[id].drv_builds().pending_list = None;
             self.drv_check_output_hash(id)?;
         }
         Ok(())
     }
 
     fn drv_check_output_hash(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
+        let attrs = self.states[id].drv_builds().attrs;
         if let Some(&v) = self.set_attrs(attrs).get("outputHash") {
-            self.states.drv_builds[id].phase = DrvPhase::GotOutputHash;
+            self.states[id].drv_builds().phase = DrvPhase::GotOutputHash;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
         } else {
@@ -385,9 +386,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_check_output_hash_mode(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
+        let attrs = self.states[id].drv_builds().attrs;
         if let Some(&v) = self.set_attrs(attrs).get("outputHashMode") {
-            self.states.drv_builds[id].phase = DrvPhase::GotOutputHashMode;
+            self.states[id].drv_builds().phase = DrvPhase::GotOutputHashMode;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
         } else {
@@ -397,9 +398,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_start_env(&mut self, id: usize) -> Result<()> {
-        let attrs = self.states.drv_builds[id].attrs;
-        let structured = self.states.drv_builds[id].structured_attrs;
-        let ignore_nulls = self.states.drv_builds[id].ignore_nulls;
+        let attrs = self.states[id].drv_builds().attrs;
+        let structured = self.states[id].drv_builds().structured_attrs;
+        let ignore_nulls = self.states[id].drv_builds().ignore_nulls;
         if structured {
             if ignore_nulls {
                 let mut entries: Vec<_> = self
@@ -411,7 +412,7 @@ impl WorkerVm<'_, '_> {
                     .map(|(k, &v)| (k.clone(), v))
                     .collect();
                 entries.reverse();
-                self.states.drv_builds[id].pending_env = entries;
+                self.states[id].drv_builds().pending_env = entries;
                 self.drv_next_structured_filter(id);
             } else {
                 let filtered: Attrs = self
@@ -423,7 +424,7 @@ impl WorkerVm<'_, '_> {
                     .map(|(k, &v)| (k.clone(), v))
                     .collect();
                 let set_id = self.alloc_set(filtered);
-                self.states.drv_builds[id].phase = DrvPhase::GotStructuredJson;
+                self.states[id].drv_builds().phase = DrvPhase::GotStructuredJson;
                 self.start_json_render(Value::Set(set_id), Task::DrvStrictStep(id));
             }
         } else {
@@ -436,36 +437,36 @@ impl WorkerVm<'_, '_> {
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
             entries.reverse();
-            self.states.drv_builds[id].pending_env = entries;
+            self.states[id].drv_builds().pending_env = entries;
             self.drv_next_env(id)?;
         }
         Ok(())
     }
 
     fn drv_next_structured_filter(&mut self, id: usize) {
-        if let Some((k, v)) = self.states.drv_builds[id].pending_env.pop() {
-            self.states.drv_builds[id].pending_key = Some(k);
-            self.states.drv_builds[id].phase = DrvPhase::StructuredFilterCheck;
+        if let Some((k, v)) = self.states[id].drv_builds().pending_env.pop() {
+            self.states[id].drv_builds().pending_key = Some(k);
+            self.states[id].drv_builds().phase = DrvPhase::StructuredFilterCheck;
             self.stack.push(v);
             self.work.push(Task::DrvStrictStep(id));
         } else {
-            let filtered = std::mem::take(&mut self.states.drv_builds[id].structured_filtered);
+            let filtered = std::mem::take(&mut self.states[id].drv_builds().structured_filtered);
             let set_id = self.alloc_set(filtered);
-            self.states.drv_builds[id].phase = DrvPhase::GotStructuredJson;
+            self.states[id].drv_builds().phase = DrvPhase::GotStructuredJson;
             self.start_json_render(Value::Set(set_id), Task::DrvStrictStep(id));
         }
     }
 
     fn drv_next_env(&mut self, id: usize) -> Result<()> {
-        if let Some((k, v)) = self.states.drv_builds[id].pending_env.pop() {
-            let ignore_nulls = self.states.drv_builds[id].ignore_nulls;
-            self.states.drv_builds[id].pending_key = Some(k);
+        if let Some((k, v)) = self.states[id].drv_builds().pending_env.pop() {
+            let ignore_nulls = self.states[id].drv_builds().ignore_nulls;
+            self.states[id].drv_builds().pending_key = Some(k);
             self.stack.push(v);
             if ignore_nulls {
-                self.states.drv_builds[id].phase = DrvPhase::EnvCheckNull;
+                self.states[id].drv_builds().phase = DrvPhase::EnvCheckNull;
                 self.work.push(Task::DrvStrictStep(id));
             } else {
-                self.states.drv_builds[id].phase = DrvPhase::EnvGotValue;
+                self.states[id].drv_builds().phase = DrvPhase::EnvGotValue;
                 self.work.push(Task::DrvStrictStep(id));
                 self.work.push(Task::Coerce(CoerceMode::DERIVATION));
             }
@@ -485,7 +486,7 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_finalize(&mut self, id: usize) -> Result<()> {
-        let build = &self.states.drv_builds[id];
+        let super::BuiltinFrame::DrvBuild(build) = &self.states[id] else { unreachable!() };
         let mut drv = Derivation {
             outputs: BTreeMap::new(),
             input_drvs: BTreeMap::new(),
@@ -640,12 +641,13 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn start_derivation_wrapper(&mut self, drv_attrs: ArenaId) -> Result<()> {
         if let Some(&outputs_val) = self.set_attrs(drv_attrs).get("outputs") {
-            let id = self.states.drv_wrappers.len();
-            self.states.drv_wrappers.push(DrvWrapperState {
+            let id = self.states.len();
+            self.states.push(super::BuiltinFrame::DrvWrapperState(DrvWrapperState {
                 drv_attrs,
                 list: None,
                 outputs: Vec::new(),
-            });
+            }));
+            self.work.push(Task::EndBuiltin);
             self.stack.push(outputs_val);
             self.work.push(Task::DrvWrapperOutputs(id));
         } else {
@@ -659,24 +661,24 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let val = self.pop();
-        if self.states.drv_wrappers[id].list.is_none() {
+        if self.states[id].drv_wrappers().list.is_none() {
             let Value::List(list_id) = val else {
                 return Err("attribute 'outputs' must be a list".into());
             };
-            self.states.drv_wrappers[id].list = Some((list_id, 0));
+            self.states[id].drv_wrappers().list = Some((list_id, 0));
         } else {
             let out = self.string_no_context(val)?.to_string();
-            self.states.drv_wrappers[id].outputs.push(out);
+            self.states[id].drv_wrappers().outputs.push(out);
         }
-        let (list_id, idx) = self.states.drv_wrappers[id].list.unwrap();
+        let (list_id, idx) = self.states[id].drv_wrappers().list.unwrap();
         if idx < self.list_items(list_id).len() {
             let item = self.list_items(list_id)[idx];
-            self.states.drv_wrappers[id].list = Some((list_id, idx + 1));
+            self.states[id].drv_wrappers().list = Some((list_id, idx + 1));
             self.stack.push(item);
             self.work.push(Task::DrvWrapperOutputs(id));
         } else {
-            let drv_attrs = self.states.drv_wrappers[id].drv_attrs;
-            let outputs = std::mem::take(&mut self.states.drv_wrappers[id].outputs);
+            let drv_attrs = self.states[id].drv_wrappers().drv_attrs;
+            let outputs = std::mem::take(&mut self.states[id].drv_wrappers().outputs);
             self.finish_derivation_wrapper(drv_attrs, outputs)?;
         }
         Ok(())

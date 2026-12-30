@@ -389,6 +389,7 @@ impl RenderState {
 #[derive(Clone, Copy)]
 enum Task {
     Run(Frame),
+    EndBuiltin,
     ForceTop,
     DeepForce,
     EndDeepForce,
@@ -447,105 +448,43 @@ enum Task {
     ToXmlValue(usize),
 }
 
-#[derive(Default)]
-struct BuiltinStates {
-    filters: Vec<FilterState>,
-    parallel_filters: Vec<ParallelFilterState>,
-    list_to_attrs: Vec<ListToAttrsState>,
-    concat_lists: Vec<ConcatListsState>,
-    remove_attrs: Vec<RemoveAttrsState>,
-    append_contexts: Vec<AppendContextState>,
-    drv_builds: Vec<DrvBuild>,
-    drv_wrappers: Vec<DrvWrapperState>,
-    elems: Vec<ElemState>,
-    all_anys: Vec<AllAnyState>,
-    partitions: Vec<PartitionState>,
-    concat_maps: Vec<ConcatMapState>,
-    group_bys: Vec<GroupByState>,
-    cat_attrs: Vec<CatAttrsState>,
-    zip_attrs: Vec<ZipAttrsState>,
-    replace_strings: Vec<ReplaceStringsState>,
-    sorts: Vec<SortState>,
-    generic_closures: Vec<GenericClosureState>,
-    find_files: Vec<FindFileState>,
-    convert_hashes: Vec<ConvertHashState>,
-    to_xmls: Vec<ToXmlState>,
-}
-
-struct BuiltinStateMarks {
-    filters: usize,
-    parallel_filters: usize,
-    list_to_attrs: usize,
-    concat_lists: usize,
-    remove_attrs: usize,
-    append_contexts: usize,
-    drv_builds: usize,
-    drv_wrappers: usize,
-    elems: usize,
-    all_anys: usize,
-    partitions: usize,
-    concat_maps: usize,
-    group_bys: usize,
-    cat_attrs: usize,
-    zip_attrs: usize,
-    replace_strings: usize,
-    sorts: usize,
-    generic_closures: usize,
-    find_files: usize,
-    convert_hashes: usize,
-    to_xmls: usize,
-}
-
-impl BuiltinStates {
-    fn snapshot(&self) -> BuiltinStateMarks {
-        BuiltinStateMarks {
-            filters: self.filters.len(),
-            parallel_filters: self.parallel_filters.len(),
-            list_to_attrs: self.list_to_attrs.len(),
-            concat_lists: self.concat_lists.len(),
-            remove_attrs: self.remove_attrs.len(),
-            append_contexts: self.append_contexts.len(),
-            drv_builds: self.drv_builds.len(),
-            drv_wrappers: self.drv_wrappers.len(),
-            elems: self.elems.len(),
-            all_anys: self.all_anys.len(),
-            partitions: self.partitions.len(),
-            concat_maps: self.concat_maps.len(),
-            group_bys: self.group_bys.len(),
-            cat_attrs: self.cat_attrs.len(),
-            zip_attrs: self.zip_attrs.len(),
-            replace_strings: self.replace_strings.len(),
-            sorts: self.sorts.len(),
-            generic_closures: self.generic_closures.len(),
-            find_files: self.find_files.len(),
-            convert_hashes: self.convert_hashes.len(),
-            to_xmls: self.to_xmls.len(),
+// Each state lives exactly as long as its continuation chain. EndBuiltin
+// runs after the final step, including early exits, and tryEval unwinds to
+// one depth on errors.
+macro_rules! builtin_frames {
+    ($($accessor:ident => $state:ident),* $(,)?) => {
+        enum BuiltinFrame { $($state($state)),* }
+        impl BuiltinFrame {
+            $(fn $accessor(&mut self) -> &mut $state {
+                let Self::$state(state) = self else { unreachable!("wrong builtin continuation") };
+                state
+            })*
         }
-    }
+    };
+}
 
-    fn truncate(&mut self, m: BuiltinStateMarks) {
-        self.filters.truncate(m.filters);
-        self.parallel_filters.truncate(m.parallel_filters);
-        self.list_to_attrs.truncate(m.list_to_attrs);
-        self.concat_lists.truncate(m.concat_lists);
-        self.remove_attrs.truncate(m.remove_attrs);
-        self.append_contexts.truncate(m.append_contexts);
-        self.drv_builds.truncate(m.drv_builds);
-        self.drv_wrappers.truncate(m.drv_wrappers);
-        self.elems.truncate(m.elems);
-        self.all_anys.truncate(m.all_anys);
-        self.partitions.truncate(m.partitions);
-        self.concat_maps.truncate(m.concat_maps);
-        self.group_bys.truncate(m.group_bys);
-        self.cat_attrs.truncate(m.cat_attrs);
-        self.zip_attrs.truncate(m.zip_attrs);
-        self.replace_strings.truncate(m.replace_strings);
-        self.sorts.truncate(m.sorts);
-        self.generic_closures.truncate(m.generic_closures);
-        self.find_files.truncate(m.find_files);
-        self.convert_hashes.truncate(m.convert_hashes);
-        self.to_xmls.truncate(m.to_xmls);
-    }
+builtin_frames! {
+    filters => FilterState,
+    parallel_filters => ParallelFilterState,
+    list_to_attrs => ListToAttrsState,
+    concat_lists => ConcatListsState,
+    remove_attrs => RemoveAttrsState,
+    append_contexts => AppendContextState,
+    drv_builds => DrvBuild,
+    drv_wrappers => DrvWrapperState,
+    elems => ElemState,
+    all_anys => AllAnyState,
+    partitions => PartitionState,
+    concat_maps => ConcatMapState,
+    group_bys => GroupByState,
+    cat_attrs => CatAttrsState,
+    zip_attrs => ZipAttrsState,
+    replace_strings => ReplaceStringsState,
+    sorts => SortState,
+    generic_closures => GenericClosureState,
+    find_files => FindFileState,
+    convert_hashes => ConvertHashState,
+    to_xmls => ToXmlState,
 }
 
 struct SharedState<'env> {
@@ -624,7 +563,7 @@ struct WorkerVm<'scope, 'env> {
     deep_seen: Vec<HashSet<(bool, ArenaId)>>,
     comparisons: Vec<ops::Comparison>,
     order_comparisons: Vec<ops::OrderCompare>,
-    states: BuiltinStates,
+    states: Vec<BuiltinFrame>,
     /// Ancestor thunks inherited from an enclosing parallel batch (checked only
     /// on contended `InProgress` thunks owned by another worker).
     ancestor_thunks: Vec<ArenaId>,
@@ -846,7 +785,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             deep_seen: Vec::new(),
             comparisons: Vec::new(),
             order_comparisons: Vec::new(),
-            states: BuiltinStates::default(),
+            states: Vec::new(),
             ancestor_thunks: Vec::new(),
             owned_thunks: Vec::new(),
             current_program: 0,
@@ -872,7 +811,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn string_entry(&self, id: ArenaId) -> &NixString {
+    fn string_entry(&self, id: ArenaId) -> &'scope NixString {
         self.shared.heap.strings.get(id)
     }
 
@@ -882,7 +821,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn list_items(&self, id: ArenaId) -> &[Value] {
+    fn list_items(&self, id: ArenaId) -> &'scope [Value] {
         self.shared.heap.lists.get(id)
     }
 
@@ -905,14 +844,14 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         unsafe { self.shared.heap.sets.get(id).as_mut_unshared() }
     }
 
-    fn nix_string(&self, value: Value) -> Result<&NixString> {
+    fn nix_string(&self, value: Value) -> Result<&'scope NixString> {
         match value {
             Value::String(id) => Ok(self.string_entry(id)),
             _ => Err("expected a string".into()),
         }
     }
 
-    fn string_no_context(&self, value: Value) -> Result<&str> {
+    fn string_no_context(&self, value: Value) -> Result<&'scope str> {
         let s = self.nix_string(value)?;
         if !s.context.is_empty() {
             return Err(format!(
@@ -1183,7 +1122,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let deep_seen_base = self.deep_seen.len();
         let comparisons_base = self.comparisons.len();
         let order_comparisons_base = self.order_comparisons.len();
-        let state_marks = self.states.snapshot();
+        let state_depth = self.states.len();
         let owned_base = self.owned_thunks.len();
         let saved_coercing = std::mem::take(&mut self.coercing);
         let saved_program = self.current_program;
@@ -1221,7 +1160,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         self.deep_seen.truncate(deep_seen_base);
         self.comparisons.truncate(comparisons_base);
         self.order_comparisons.truncate(order_comparisons_base);
-        self.states.truncate(state_marks);
+        self.states.truncate(state_depth);
         self.coercing = saved_coercing;
         self.current_program = saved_program;
         self.offset = saved_offset;
@@ -1304,6 +1243,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     fn step(&mut self, task: Task) -> Result<()> {
         match task {
             Task::Run(frame) => return self.run(frame),
+            Task::EndBuiltin => { self.states.pop().expect("missing builtin frame"); }
             Task::ForceTop => {
                 let top = self.stack.len() - 1;
                 let _ = self.ready(top, Task::ForceTop)?;

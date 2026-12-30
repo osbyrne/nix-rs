@@ -15,7 +15,6 @@ use nix_rs_core::{
     },
     hash::HashAlgorithm,
     make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, Hash, StorePath,
-    DEFAULT_STORE_DIR,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -487,15 +486,15 @@ impl WorkerVm<'_, '_> {
     }
 
     fn load_drv(
-        heap: &super::SharedHeap,
+        shared: &super::SharedState<'_>,
         path: &StorePath,
     ) -> std::result::Result<Derivation, String> {
-        if let Some(drv) = heap.derivations.read().unwrap().get(path) {
+        if let Some(drv) = shared.heap.derivations.read().unwrap().get(path) {
             return Ok(drv.clone());
         }
-        let bytes = std::fs::read(path.as_str())
+        let bytes = std::fs::read(shared.physical_store_dir.join(path.base_name()))
             .map_err(|e| format!("cannot read derivation '{}': {e}", path.as_str()))?;
-        Derivation::parse(&bytes)
+        Derivation::parse_in(&shared.store_dir, &bytes)
     }
 
     fn drv_finalize(&mut self, id: usize) -> Result<()> {
@@ -533,7 +532,7 @@ impl WorkerVm<'_, '_> {
                         if !visited.insert(p.clone()) {
                             continue;
                         }
-                        let sub = Self::load_drv(&self.shared.heap, &p)?;
+                        let sub = Self::load_drv(self.shared, &p)?;
                         drv.input_srcs.insert(p.clone());
                         drv.input_srcs.extend(sub.input_srcs.iter().cloned());
                         drv.input_drvs
@@ -572,7 +571,7 @@ impl WorkerVm<'_, '_> {
                 None => None,
             };
             let hash = Hash::parse_nix(algo_hint, output_hash_str)?;
-            let out_path = make_fixed_output_path(DEFAULT_STORE_DIR, &name, ingestion, &hash)
+            let out_path = make_fixed_output_path(&self.shared.store_dir, &name, ingestion, &hash)
                 .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
             drv.outputs.insert(
                 "out".into(),
@@ -591,7 +590,7 @@ impl WorkerVm<'_, '_> {
                 drv.env.insert(o.as_bytes().to_vec(), Vec::new());
             }
             let modulo = drv.hash_modulo_with_cache(true, &mut self.drv_hashes, |p| {
-                Self::load_drv(&self.shared.heap, p)
+                Self::load_drv(self.shared, p)
             })?;
             let HashModulo::Regular(hash) = modulo else {
                 return Err("cannot compute output paths for deferred derivation".into());
@@ -603,7 +602,7 @@ impl WorkerVm<'_, '_> {
                     format!("{name}-{o}")
                 };
                 let out_path =
-                    make_store_path(DEFAULT_STORE_DIR, &format!("output:{o}"), &hash, &out_name)
+                    make_store_path(&self.shared.store_dir, &format!("output:{o}"), &hash, &out_name)
                         .map_err(|e| format!("invalid derivation output path '{out_name}': {e}"))?;
                 drv.outputs
                     .insert(o.clone(), DrvOutput::InputAddressed(out_path.clone()));
@@ -620,7 +619,7 @@ impl WorkerVm<'_, '_> {
             .chain(drv.input_drvs.keys())
             .cloned()
             .collect();
-        let drv_path = make_text_path(DEFAULT_STORE_DIR, &format!("{name}.drv"), &aterm, &refs)
+        let drv_path = make_text_path(&self.shared.store_dir, &format!("{name}.drv"), &aterm, &refs)
             .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
 
         self.shared

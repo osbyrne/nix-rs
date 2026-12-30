@@ -8,6 +8,24 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Native command dispatch, stores and development environments
+
+- Previously `develop --phase` embedded arbitrary text in a Bash script. Supply a Bash identifier such as `buildPhase`. Use `develop -c bash -c '...'` for intentional shell code. Generated Bash arrays now use global declarations so they survive a function returning. Use a modern Bash and remove any reliance on function-local arrays when sourcing `print-dev-env`.
+- Option parsing previously varied across commands. Long value options now accept `--flag=value`. Put the installable before `run --` and application arguments after it. Use `-c` to start the child command for `shell` and `develop`. Native help and version flags exit before execution.
+- A child killed by a signal now returns `128 + signal` instead of a generic failure. Update scripts that check for status 1. Shadow verification previously skipped `develop`, `shell` and `run` children. It now executes both commands and checks stdout and status. Disable shadow mode for interactive or side-effecting commands.
+- An explicit rooted `--store` previously reused host outputs, and `--eval-store` could replace the output store. Seed isolated roots with `copy` or build the missing paths. Give the two stores the same logical prefix when using separate roots. The default unprivileged overlay still sees host outputs.
+- Native realization now writes evaluated `.drv` files to disk, including input derivations. Expect additional collectible files in GC reports. Use `copy --derivation` to transfer the derivation closure without building outputs.
+
+### Evaluator store layout
+
+Evaluation previously assumed `/nix/store` for store identities and derivation reads.
+`nix_rs_eval::EvalConfig` now has two additional public fields. Update exhaustive
+struct literals with `..EvalConfig::default()` or set `store_dir` to the logical
+prefix and `physical_store_dir` to the directory containing the derivation files.
+The defaults are `"/nix/store".to_owned()` and `None`, which reads from the logical
+directory. A different logical prefix changes store hashes, so regenerate paths
+and derivations when changing that prefix.
+
 ### `nix-rs-eval` set construction and file evaluation
 
 Earlier bytecode left a mutable set on the operand stack after `NewSet`. The VM now keeps fields private until the new `OpCode::FinishSet` replaces the construction slot with an immutable set. Recompile existing programs from source. Handwritten emitters must end each set with `Instr::FinishSet()` after the last insertion, including empty sets. Exhaustive opcode matches must handle the new instruction. Existing opcode numbers are unchanged.

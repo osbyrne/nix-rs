@@ -27,7 +27,13 @@ Git ingestion and unsupported flags return an error. Native help, version and
 diagnostic text are local. Global Nix configuration and feature flags do not
 configure a store or gate these local operations.
 
-Derivation inspection uses the default `/nix/store` for references. It does
+Native commands accept `--flag=value` for long options that take a value.
+Use `--` to end option processing. For `run`, it starts the application
+arguments. For `shell` and `develop`, the command after `-c` is passed through
+verbatim. Development phase names must be Bash identifiers.
+
+Derivation inspection uses the selected logical store directory for references
+and the physical store directory for recursive reads. It does
 not evaluate installables or resolve output paths via the store database.
 The ATerm codec preserves byte strings. JSON printing requires UTF-8.
 Dynamic input nesting is limited to 64 levels.
@@ -38,7 +44,9 @@ Native `path-info` opens the local Nix SQLite database read-only (`mode=ro`,
 column automatically. Flake installables, `--derivation`, and remote `--store`
 URLs return a local error; use bootstrap `nix` directly for those workflows.
 
-Shadow verification compares stdout and exit status. It excludes stderr.
+Shadow verification compares stdout and exit status, excluding stderr. It
+runs both implementations, including child commands in `develop`, `shell`
+and `run`. Only use it with commands that are safe to run twice.
 See [migration notes](BREAKING_CHANGES.md) for workflows using other options.
 
 ## Local flake metadata
@@ -63,8 +71,8 @@ The stock Nix 2.35 format computes a source store path without installing it.
 The presence of a `lazy-trees` setting in the system nix.conf or `NIX_CONFIG`
 selects Determinate Nix metadata. With lazy trees enabled, the source NAR
 and store path are omitted. Use `--lazy-trees` or `--no-lazy-trees` to
-explicitly select either Determinate mode. Other Nix configuration sources,
-custom stores and remote root flakes require passthrough.
+explicitly select either Determinate mode. Other Nix configuration sources and remote
+root flakes require passthrough.
 
 ## Expression evaluation
 

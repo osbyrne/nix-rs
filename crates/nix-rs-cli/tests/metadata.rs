@@ -220,3 +220,21 @@ fn stale_input_url_is_rejected_without_fetching_or_rewriting() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("differs from flake.lock"));
     assert_eq!(fs::read_to_string(dir.0.join("flake.lock")).unwrap(), lock);
 }
+
+#[test]
+fn literal_manifest_and_dangling_symlink_in_path_flake() {
+    let dir = Fixture::new(
+        "dangling",
+        r#"{ "description" = "a\nb"; outputs = { self }: throw "not evaluated"; }"#,
+    );
+    std::os::unix::fs::symlink("missing", dir.0.join("dangling")).unwrap();
+    let result = success(
+        &dir.cli()
+            .env("NIX_CONFIG", "")
+            .arg("path:.")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["description"], "a\nb");
+    assert!(result["locked"]["narHash"].is_string());
+}

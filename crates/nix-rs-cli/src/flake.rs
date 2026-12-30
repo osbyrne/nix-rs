@@ -1,8 +1,8 @@
 //! Native explicit flake installables and read-only flake inspection.
-use nix_rs_eval::{evaluate_flake, host_system, parse_nix_path, EvalConfig, Output};
+use nix_rs_eval::{evaluate_flake, Output};
 use nix_rs_fetcher::flake::{fetch, parse_url};
 use serde_json::{json, Value};
-use std::{env, ffi::OsString, io::Write};
+use std::{env, io::Write};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Op {
@@ -18,7 +18,7 @@ pub fn explicit(s: &str) -> bool {
             .any(|prefix| s.starts_with(prefix))
 }
 
-fn attr_path(s: &str) -> Result<Vec<String>, String> {
+pub fn attr_path(s: &str) -> Result<Vec<String>, String> {
     let mut path = Vec::new();
     let mut part = String::new();
     let mut quoted = false;
@@ -36,85 +36,64 @@ fn attr_path(s: &str) -> Result<Vec<String>, String> {
     Ok(path)
 }
 
-fn candidates(fragment: &str, system: &str) -> Result<Value, String> {
-    if fragment.is_empty() {
-        return Ok(json!([
-            ["packages", system, "default"],
-            ["defaultPackage", system]
-        ]));
-    }
-    if let Some(absolute) = fragment.strip_prefix('.') {
-        return Ok(json!([attr_path(absolute)?]));
-    }
-    let path = attr_path(fragment)?;
-    let mut paths = Vec::new();
-    for prefix in ["packages", "defaultPackage", "legacyPackages"] {
-        let mut p = vec![prefix.to_string(), system.to_owned()];
-        p.extend_from_slice(&path);
-        paths.push(p);
-    }
-    paths.push(path);
-    Ok(json!(paths))
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Build,
+    Run,
+    Dev,
 }
-
-pub fn run(op: Op, args: &[OsString], out: &mut dyn Write) -> Result<(), String> {
-    let mut reference = None;
-    let mut config = EvalConfig::default();
-    let mut system = host_system();
-    let mut offline = false;
-    let mut pretty = false;
-    let mut apply = None;
-    let mut words = if op == Op::Eval { 1 } else { 2 };
-    let mut req = json!({"all":false,"legacy":false,"check":op==Op::Check,"noUpdate":false});
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let flag = arg.to_str().ok_or("expected UTF-8 argument")?;
-        let mut next = || {
-            iter.next()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| format!("missing value for {flag}"))
-        };
-        match flag {
-            "--impure" => config.impure = true,
-            "--offline" => offline = true,
-            "--no-write-lock-file" | "--no-registries" | "--no-use-registries" => {}
-            "--no-update-lock-file" => req["noUpdate"] = json!(true),
-            "--no-build" if op == Op::Check => {}
-            "--all-systems" if op != Op::Eval => req["all"] = json!(true),
-            "--legacy" if op == Op::Show => req["legacy"] = json!(true),
-            "--json" if op != Op::Check && config.output != Output::Raw => {
-                config.output = Output::Json
-            }
-            "--raw" if op == Op::Eval && config.output != Output::Json => {
-                config.output = Output::Raw
-            }
-            "--pretty" | "--no-pretty" => pretty = flag == "--pretty",
-            "--apply" if op == Op::Eval => apply = Some(next()?),
-            "--system" => system = next()?,
-            "--option" => {
-                let key = next()?;
-                let value = next()?;
-                if key == "system" {
-                    system = value;
-                }
-            }
-            "--store" | "--eval-store" => return Err(format!("unsupported flake option {flag}")),
-            _ if flag.starts_with('-') => {
-                let n = super::global_arity(flag)
-                    .ok_or_else(|| format!("unsupported flake option {flag}"))?;
-                for _ in 0..n {
-                    next()?;
-                }
-            }
-            _ if words > 0 => words -= 1,
-            _ if reference.is_none() => reference = Some(flag),
-            _ => return Err("expected one flake reference".into()),
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Run => "run",
+            Self::Dev => "dev",
         }
     }
-    let arg = reference.unwrap_or(".");
-    let (reference, fragment) = arg.split_once('#').unwrap_or((arg, ""));
-    let reference = if reference.is_empty() { "." } else { reference };
-    let (root, read_lock, label) =
+    pub fn candidates(self, fragment: &str, system: &str) -> Result<Value, String> {
+        let (prefix, default) = match self {
+            Self::Build => ("packages", "defaultPackage"),
+            Self::Run => ("apps", "defaultApp"),
+            Self::Dev => ("devShells", "devShell"),
+        };
+        if fragment.is_empty() {
+            let mut paths = vec![vec![prefix, system, "default"], vec![default, system]];
+            if self != Self::Build {
+                paths.extend([
+                    vec!["packages", system, "default"],
+                    vec!["defaultPackage", system],
+                ]);
+            }
+            return Ok(json!(paths));
+        }
+        if let Some(absolute) = fragment.strip_prefix('.') {
+            return Ok(json!([attr_path(absolute)?]));
+        }
+        let path = attr_path(fragment)?;
+        let mut paths = Vec::new();
+        for p in [
+            prefix,
+            if self == Self::Build {
+                default
+            } else {
+                "packages"
+            },
+            "legacyPackages",
+        ] {
+            let mut candidate = vec![p.to_owned(), system.to_owned()];
+            candidate.extend_from_slice(&path);
+            paths.push(candidate);
+        }
+        paths.push(path);
+        Ok(json!(paths))
+    }
+}
+
+pub fn root(
+    reference: &str,
+    offline: bool,
+) -> Result<(nix_rs_fetcher::flake::Source, bool, String), String> {
+    Ok(
         if reference.starts_with(['.', '/']) || reference.starts_with("path:") {
             super::metadata::evaluation_root(reference)?
         } else {
@@ -126,16 +105,31 @@ pub fn run(op: Op, args: &[OsString], out: &mut dyn Write) -> Result<(), String>
             )
             .map_err(|e| e.to_string())?;
             (root, true, reference.to_owned())
-        };
-    req["readLock"] = json!(read_lock);
-    req["system"] = json!(system);
-    config.current_system = Some(system.to_owned());
-    if config.impure {
-        config.nix_path = parse_nix_path(&env::var("NIX_PATH").unwrap_or_default());
-    }
+        },
+    )
+}
+
+pub fn run(
+    op: Op,
+    opts: crate::flags::EvalFlags,
+    output: Output,
+    arg: &str,
+    pretty: bool,
+    all: bool,
+    legacy: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let mut config = opts.config(output);
+    let system = &opts.system;
+    let offline = opts.offline;
+    let apply = opts.apply;
+    let (reference, fragment) = arg.split_once('#').unwrap_or((arg, ""));
+    let (root, read_lock, label) =
+        root(if reference.is_empty() { "." } else { reference }, offline)?;
+    let mut req = json!({"all":all,"legacy":legacy,"check":op==Op::Check,"noUpdate":opts.no_update_lock,"system":system,"readLock":read_lock});
     let json_output = config.output == Output::Json;
     let projection = if op == Op::Eval {
-        req["paths"] = candidates(fragment, system)?;
+        req["paths"] = Kind::Build.candidates(fragment, system)?;
         req["fragment"] = json!(fragment);
         let select = include_str!("select.nix");
         match apply {

@@ -33,6 +33,9 @@ pub struct LocalBuildStore {
     persistent: bool,
     db_lock: Mutex<Option<StoreDbWriter>>,
     backing_stores: Vec<BackingStore>,
+    // Only the sandbox and explicitly impure build input closures may
+    // consult this reader. Output validity, drv and program lookup cannot.
+    host_inputs: Option<(BackingStore, bool)>,
     in_memory_drvs: RwLock<BTreeMap<StorePath, Arc<Derivation>>>,
     registered: RwLock<BTreeMap<StorePath, BuiltPathInfo>>,
 }
@@ -72,6 +75,7 @@ impl LocalBuildStore {
             persistent: true,
             db_lock: Mutex::new(Some(writer)),
             backing_stores: Vec::new(),
+            host_inputs: None,
             in_memory_drvs: RwLock::new(BTreeMap::new()),
             registered: RwLock::new(BTreeMap::new()),
         };
@@ -100,6 +104,7 @@ impl LocalBuildStore {
             persistent: false,
             db_lock: Mutex::new(None),
             backing_stores: Vec::new(),
+            host_inputs: None,
             in_memory_drvs: RwLock::new(BTreeMap::new()),
             registered: RwLock::new(BTreeMap::new()),
         })
@@ -109,6 +114,13 @@ impl LocalBuildStore {
     /// if available) as a read-only backing store for input path resolution and
     /// transitive runtime closure expansion.
     pub fn with_host_backing_store(mut self) -> BuildResult<Self> {
+        if let Some(host) = self.host_backing()? {
+            self.backing_stores.push(host);
+        }
+        Ok(self)
+    }
+
+    fn host_backing(&self) -> BuildResult<Option<BackingStore>> {
         let host_store_dir = PathBuf::from(&self.layout.store_dir);
         if host_store_dir.is_dir() && host_store_dir != self.layout.physical_store_dir {
             let config = StoreConfig::from_env();
@@ -121,11 +133,18 @@ impl LocalBuildStore {
             } else {
                 None
             };
-            self.backing_stores.push(BackingStore {
+            return Ok(Some(BackingStore {
                 physical_store_dir: host_store_dir,
                 reader,
-            });
+            }));
         }
+        Ok(None)
+    }
+
+    /// Allow read-only host tools for sandbox mappings such as NixOS
+    /// /bin/sh and optionally declared impure inputs, never output reuse.
+    pub fn with_host_build_inputs(mut self, impure: bool) -> BuildResult<Self> {
+        self.host_inputs = self.host_backing()?.map(|host| (host, impure));
         Ok(self)
     }
 
@@ -341,16 +360,28 @@ impl LocalBuildStore {
         drv: Option<&StorePath>,
         roots: impl IntoIterator<Item = StorePath>,
     ) -> BuildResult<BTreeMap<StorePath, PathBuf>> {
+        let host = self
+            .host_inputs
+            .as_ref()
+            .filter(|(_, impure)| drv.is_none() || *impure)
+            .map(|(store, _)| store);
         let resolve = |path: &StorePath| {
-            self.try_resolve_physical_path(path)?.ok_or_else(|| {
-                Box::new(match drv {
-                    Some(drv_path) => BuildError::MissingInput {
-                        drv_path: drv_path.clone(),
-                        input: path.clone(),
-                    },
-                    None => BuildError::Store(format!("missing closure path '{path}'")),
-                })
-            })
+            if let Some(local) = self.try_resolve_physical_path(path)? {
+                return Ok(local);
+            }
+            if let Some(store) = host {
+                let candidate = store.physical_store_dir.join(path.base_name());
+                if present(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+            Err(Box::new(match drv {
+                Some(drv_path) => BuildError::MissingInput {
+                    drv_path: drv_path.clone(),
+                    input: path.clone(),
+                },
+                None => BuildError::Store(format!("missing closure path '{path}'")),
+            }))
         };
         let mut visited: BTreeMap<StorePath, PathBuf> = BTreeMap::new();
         let mut queue: VecDeque<StorePath> = VecDeque::new();
@@ -387,7 +418,7 @@ impl LocalBuildStore {
             }
 
             if !backing_query.is_empty() {
-                for backing in &self.backing_stores {
+                for backing in self.backing_stores.iter().chain(host) {
                     let Some(reader) = &backing.reader else {
                         continue;
                     };

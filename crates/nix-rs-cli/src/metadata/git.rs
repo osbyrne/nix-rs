@@ -40,7 +40,8 @@ pub struct Revision {
     pub reference: Option<String>,
     pub modified: u64,
     pub count: Option<u64>,
-    pub fingerprint: String,
+    changed: Vec<Vec<u8>>,
+    deleted: Vec<Vec<u8>>,
 }
 
 fn number(root: &Path, args: &[&str]) -> io::Result<u64> {
@@ -89,9 +90,9 @@ pub fn revision(root: &Path) -> io::Result<Revision> {
                 .nth(8)
                 .ok_or_else(|| io::Error::other("invalid Git status"))?;
             if line[2..4].contains(&b'D') {
-                deleted.push(file);
+                deleted.push(file.to_vec());
             } else {
-                changed.push(file);
+                changed.push(file.to_vec());
             }
         } else if !line.starts_with(b"# ") {
             return Err(io::Error::other("unsupported Git index state"));
@@ -103,25 +104,9 @@ pub fn revision(root: &Path) -> io::Result<Revision> {
     } else {
         0
     };
-    let mut fingerprint = rev.clone().unwrap_or_else(|| "0".repeat(40));
     let count = if changed.is_empty() && deleted.is_empty() && rev.is_some() {
         Some(number(root, &["rev-list", "--count", "HEAD"])?)
     } else {
-        changed.sort_unstable();
-        deleted.sort_unstable();
-        let digest = HashAlgorithm::Sha512.hash_with(|out| {
-            for file in changed {
-                write_field(out, b"modified:")?;
-                write_field(out, &[b"/", file].concat())?;
-                nar::encode(&root.join(OsStr::from_bytes(file)), out)?;
-            }
-            for file in deleted {
-                write_field(out, b"deleted:")?;
-                write_field(out, &[b"/", file].concat())?;
-            }
-            Ok(())
-        })?;
-        fingerprint.push_str(&format!(";d={}", digest.to_hex()));
         None
     };
     Ok(Revision {
@@ -129,12 +114,64 @@ pub fn revision(root: &Path) -> io::Result<Revision> {
         reference,
         modified,
         count,
-        fingerprint,
+        changed,
+        deleted,
     })
+}
+
+#[cfg(test)]
+thread_local! { static FINGERPRINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+impl Revision {
+    // Evaluation only needs revision metadata. Read changed file contents
+    // exclusively for callers that expose the fingerprint.
+    pub fn fingerprint(&mut self, root: &Path) -> io::Result<String> {
+        let mut fingerprint = self.rev.clone().unwrap_or_else(|| "0".repeat(40));
+        if self.count.is_none() {
+            let Self {
+                changed, deleted, ..
+            } = self;
+            changed.sort_unstable();
+            deleted.sort_unstable();
+            #[cfg(test)]
+            FINGERPRINTS.set(FINGERPRINTS.get() + 1);
+            let digest = HashAlgorithm::Sha512.hash_with(|out| {
+                for file in changed {
+                    write_field(out, b"modified:")?;
+                    write_field(out, &[b"/", file.as_slice()].concat())?;
+                    nar::encode(&root.join(OsStr::from_bytes(file)), out)?;
+                }
+                for file in deleted {
+                    write_field(out, b"deleted:")?;
+                    write_field(out, &[b"/", file.as_slice()].concat())?;
+                }
+                Ok(())
+            })?;
+            fingerprint.push_str(&format!(";d={}", digest.to_hex()));
+        }
+        Ok(fingerprint)
+    }
 }
 
 fn write_field(out: &mut dyn Write, field: &[u8]) -> io::Result<()> {
     out.write_all(&(field.len() as u64).to_le_bytes())?;
     out.write_all(field)?;
     out.write_all(&[0; 7][..field.len().wrapping_neg() % 8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dirty_evaluation_does_not_read_files_for_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q"]).unwrap();
+        std::fs::write(root.join("flake.nix"), "{ outputs = { self }: {}; }").unwrap();
+        git(root, &["add", "flake.nix"]).unwrap();
+        super::super::evaluation_root(root.to_str().unwrap()).unwrap();
+        assert_eq!(FINGERPRINTS.get(), 0);
+        revision(root).unwrap().fingerprint(root).unwrap();
+        assert_eq!(FINGERPRINTS.get(), 1);
+    }
 }

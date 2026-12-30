@@ -36,22 +36,26 @@ impl<R: BufRead, W: Write> Write for Verifier<R, W> {
 }
 
 pub fn verify(
-    command: native::Command,
+    command: native::ParsedCommand,
     nix: &Path,
     args: &[OsString],
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     let mut child = Command::new(nix)
         .args(args)
         // The native reader relays --stdin installables to the reference.
-        .stdin(if matches!(
-            command,
-            native::Command::DerivationShow | native::Command::PathInfo | native::Command::Copy
-        ) {
-            Stdio::piped()
-        } else {
-            Stdio::inherit()
-        })
+        .stdin(
+            if matches!(
+                command,
+                native::ParsedCommand::DerivationShow(..)
+                    | native::ParsedCommand::PathInfo(_)
+                    | native::ParsedCommand::Copy(..)
+            ) {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            },
+        )
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to start shadow bootstrap: {e}"))?;
@@ -61,7 +65,7 @@ pub fn verify(
         offset: 0,
         mismatch: false,
     };
-    let result = command.run(args, &mut verifier, false, child.stdin.take());
+    let result = command.run(&mut verifier, true, child.stdin.take());
     // Check for extra reference bytes even if native execution failed. Close the
     // pipe before waiting so a mismatching producer cannot block on a full pipe.
     let eof = verifier.reference.fill_buf().map(|bytes| bytes.is_empty());
@@ -75,22 +79,11 @@ pub fn verify(
             verifier.offset
         ));
     }
-    let code = i32::from(result.is_err());
-    if status.code() != Some(code) {
+    let code = result.as_ref().copied().unwrap_or(1);
+    if crate::exit_status(status) != code {
         return Err(format!(
             "shadow exit mismatch: native {code}, bootstrap {status}"
         ));
     }
     result
-}
-
-// The verifier is the only parent of a single bootstrap child. Their wall
-// times overlap, so compare CPU time and peak resident memory after wait().
-pub fn resource_fields() -> Option<String> {
-    let (native, bootstrap) = nix_rs_build::rusage::self_and_children_usage()?;
-    Some(format!(
-        ",\"cpu_delta_us\":{},\"peak_rss_delta_kib\":{}",
-        native.cpu_us - bootstrap.cpu_us,
-        native.peak_rss_kib - bootstrap.peak_rss_kib
-    ))
 }

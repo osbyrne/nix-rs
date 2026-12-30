@@ -14,7 +14,7 @@ use super::{
     AttrBuilder, CoerceMode, RenderState, Result, Task, Value, WorkerVm,
 };
 use crate::{ast::BinaryOp, bytecode::ChunkKind};
-use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath, DEFAULT_STORE_DIR};
+use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
@@ -263,8 +263,9 @@ pub(super) fn build_globals(
     heap: &SharedHeap,
     nix_path: &[SearchPathEntry],
     current_system: Option<&str>,
+    store_dir: &str,
 ) -> AttrBuilder {
-    let store_dir = heap.strings.push(0, NixString::plain(DEFAULT_STORE_DIR));
+    let store_dir = heap.strings.push(0, NixString::plain(store_dir));
     let nix_version = heap.strings.push(0, NixString::plain("2.36.1"));
     let mut nix_path_items = Vec::with_capacity(nix_path.len());
     for entry in nix_path {
@@ -1088,7 +1089,7 @@ impl WorkerVm<'_, '_> {
                 let arg = self.pop();
                 let p = self.value_to_path(arg)?;
                 let s = p.to_string_lossy().into_owned();
-                let sp = StorePath::parse(&s)
+                let sp = StorePath::parse_in(&self.shared.store_dir, &s)
                     .map_err(|e| format!("invalid store path '{s}' in builtins.storePath: {e}"))?;
                 let ctx = StringContext::from_single(ContextElement::Plain(sp));
                 self.push_nix_string(NixString::with_context(s, ctx));
@@ -1811,7 +1812,7 @@ impl WorkerVm<'_, '_> {
                         }
                     }
                 }
-                let path = make_text_path(DEFAULT_STORE_DIR, &name, content.text.as_bytes(), &refs)
+                let path = make_text_path(&self.shared.store_dir, &name, content.text.as_bytes(), &refs)
                     .map_err(|e| format!("invalid toFile name '{name}': {e}"))?;
                 self.shared
                     .heap
@@ -1836,7 +1837,7 @@ impl WorkerVm<'_, '_> {
                 let attrs = self.set_attrs(ctx_set);
                 let mut entries = Vec::with_capacity(attrs.len());
                 for (k, &v) in attrs.iter() {
-                    let path = StorePath::parse(k)
+                    let path = StorePath::parse_in(&self.shared.store_dir, k)
                         .map_err(|e| format!("invalid store path '{k}' in appendContext: {e}"))?;
                     entries.push((path, v));
                 }
@@ -1992,9 +1993,9 @@ impl WorkerVm<'_, '_> {
         }
         let ns = if named {
             let name = self.pop();
-            super::context::named_store_string(&source, self.string_no_context(name)?)?
+            super::context::named_store_string(&self.shared.store_dir, &source, self.string_no_context(name)?)?
         } else {
-            super::context::path_to_store_string(&source)?
+            super::context::path_to_store_string(&self.shared.store_dir, &source)?
         };
         if let Some(ContextElement::Plain(sp)) = ns.context.iter().next() {
             self.shared

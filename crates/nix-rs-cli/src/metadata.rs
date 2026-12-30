@@ -3,13 +3,11 @@
 mod git;
 mod manifest;
 
-use nix_rs_core::{
-    hash::HashAlgorithm, make_fixed_output_path, nar, FileIngestionMethod, Hash, DEFAULT_STORE_DIR,
-};
+use nix_rs_core::{hash::HashAlgorithm, make_fixed_output_path, nar, FileIngestionMethod, Hash};
 use nix_rs_fetcher::{lock::LockFile, nar_hash, LazyTree, SourceFilter};
 use serde_json::{json, Value};
 use std::env;
-use std::ffi::OsString;
+
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -49,57 +47,20 @@ impl Trees {
     }
 }
 
-pub fn run(args: &[OsString], out: &mut dyn Write, mut pretty: bool) -> Result<(), String> {
-    let mut trees = Trees::configured();
-    let mut reference = None;
-    let mut words = 0;
-    let mut options = true;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str().ok_or("expected UTF-8 argument")?;
-        if options && arg.starts_with('-') {
-            match arg {
-                "--" => options = false,
-                "--json"
-                | "--no-write-lock-file"
-                | "--no-update-lock-file"
-                | "--no-registries"
-                | "--no-use-registries"
-                | "--impure" => {}
-                "--pretty" | "--no-pretty" => pretty = arg == "--pretty",
-                "--option" => {
-                    let key = args.next().ok_or("missing --option name")?;
-                    let value = args.next().ok_or("missing --option value")?;
-                    if key == "lazy-trees" {
-                        trees = match value.to_str() {
-                            Some("true" | "1" | "yes") => Trees::Lazy,
-                            Some("false" | "0" | "no") => Trees::Eager,
-                            _ => return Err("invalid lazy-trees setting".into()),
-                        };
-                    }
-                }
-                "--lazy-trees" => trees = Trees::Lazy,
-                "--no-lazy-trees" => trees = Trees::Eager,
-                "--store" | "--eval-store" => {
-                    return Err(format!("unsupported store option '{arg}'"))
-                }
-                _ => {
-                    let n = crate::global_arity(arg)
-                        .ok_or_else(|| format!("unsupported metadata flag '{arg}'"))?;
-                    for _ in 0..n {
-                        args.next()
-                            .ok_or_else(|| format!("missing value for {arg}"))?;
-                    }
-                }
-            }
-        } else if words < 2 {
-            words += 1;
-        } else if reference.replace(arg).is_some() {
-            return Err("flake metadata expects at most one flake reference".into());
-        }
-    }
-    let source = Source::find(reference.unwrap_or("."))?;
-    let metadata = source.metadata(trees)?;
+pub fn run(
+    reference: &str,
+    pretty: bool,
+    lazy: Option<bool>,
+    store_dir: &str,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let trees = match lazy {
+        Some(true) => Trees::Lazy,
+        Some(false) => Trees::Eager,
+        None => Trees::configured(),
+    };
+    let source = Source::find(reference)?;
+    let metadata = source.metadata(trees, store_dir)?;
     if pretty {
         serde_json::to_writer_pretty(&mut *out, &metadata)
     } else {
@@ -209,7 +170,7 @@ impl Source {
         })
     }
 
-    fn metadata(&self, trees: Trees) -> Result<Value, String> {
+    fn metadata(&self, trees: Trees, store_dir: &str) -> Result<Value, String> {
         let dir = self.root.join(&self.dir);
         let tree = LazyTree::new(&self.root)
             .and_then(|tree| tree.subpath(&self.dir))
@@ -256,18 +217,18 @@ impl Source {
         if let Some(description) = description {
             result["description"] = json!(description);
         }
-        self.lock_source(&mut result, trees)
+        self.lock_source(&mut result, trees, store_dir)
             .map_err(|e| format!("{root}: {e}"))?;
         result["url"] = json!(url(&result["locked"]));
         Ok(result)
     }
 
-    fn lock_source(&self, result: &mut Value, trees: Trees) -> io::Result<()> {
+    fn lock_source(&self, result: &mut Value, trees: Trees, store_dir: &str) -> io::Result<()> {
         let mut fingerprint = None;
         if self.git {
-            let git = git::revision(&self.root)?;
+            let mut git = git::revision(&self.root)?;
             let prefix = if trees == Trees::Stock { "" } else { "git:" };
-            fingerprint = Some(format!("{prefix}{}", git.fingerprint));
+            fingerprint = Some(format!("{prefix}{}", git.fingerprint(&self.root)?));
             result["lastModified"] = json!(git.modified);
             result["locked"]["lastModified"] = json!(git.modified);
             if let Some(rev) = git.rev {
@@ -298,13 +259,9 @@ impl Source {
                 }
                 hash
             };
-            let path = make_fixed_output_path(
-                DEFAULT_STORE_DIR,
-                "source",
-                FileIngestionMethod::Recursive,
-                &hash,
-            )
-            .map_err(io::Error::other)?;
+            let path =
+                make_fixed_output_path(store_dir, "source", FileIngestionMethod::Recursive, &hash)
+                    .map_err(io::Error::other)?;
             result["path"] = json!(path.as_str());
             if trees == Trees::Stock {
                 result["locked"]["narHash"] = json!(hash.to_sri());
@@ -334,7 +291,7 @@ fn path_hash(root: &Path) -> io::Result<(Hash, i64)> {
             fs::read_dir(dir)?
                 .map(|e| {
                     let entry = e?;
-                    mtime = mtime.max(entry.metadata()?.mtime());
+                    mtime = mtime.max(entry.path().symlink_metadata()?.mtime());
                     Ok(entry.file_name())
                 })
                 .collect()

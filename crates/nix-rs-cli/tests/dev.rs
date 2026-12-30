@@ -620,3 +620,34 @@ echo "$SA_HOOK|${myList[1]}|${myMap[beta]}""#,
         .is_some());
     assert_eq!(parsed["variables"]["shellHook"]["value"], "export PF_HOOK=ok");
 }
+
+#[test]
+fn rejects_phase_injection_before_running_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    create_rich_devshell_flake(dir);
+    let output = nix_rs(dir, dir).args(["develop", "--phase", "$(touch injected)", ".#minimal"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid --phase"));
+    assert!(!dir.join("injected").exists());
+}
+
+#[test]
+fn control_chars_multiline_hook_and_global_arrays_survive_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    create_rich_devshell_flake(dir);
+    let setup = dir.join("stdenv/setup");
+    let mut script = fs::read_to_string(&setup).unwrap();
+    script.push_str(r#"export CONTROL=$'\001\007\013\033[31mred\037\n\n'
+shellHook=$'export LINE_ONE=one\nexport LINE_TWO=two\n\n'
+"#);
+    fs::write(setup,script).unwrap();
+    let capture = |format: &str| success(nix_rs(dir,dir).args(["print-dev-env","--offline","--system","x86_64-linux",format,"."]).output().unwrap());
+    let json: Value = serde_json::from_str(&capture("--json")).unwrap();
+    assert_eq!(json["variables"]["CONTROL"]["value"], "\x01\x07\x0b\x1b[31mred\x1f\n\n");
+    assert_eq!(json["variables"]["shellHook"]["value"], "export LINE_ONE=one\nexport LINE_TWO=two\n\n");
+    fs::write(dir.join("env.sh"),capture("--no-pretty")).unwrap();
+    let result = Command::new("bash").current_dir(dir).args(["-c", r#"load() { source ./env.sh; }; load; printf '%s' "$LINE_ONE:$LINE_TWO:${MY_LIST[1]}:${MY_ASSOC[k2]}""#]).output().unwrap();
+    assert_eq!(success(result),"one:two:beta gamma:v 2");
+}

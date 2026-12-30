@@ -28,7 +28,7 @@ and derivations when changing that prefix.
 
 ### `nix-rs-eval` set construction and file evaluation
 
-Earlier bytecode left a mutable set on the operand stack after `NewSet`. The VM now keeps fields private until the new `OpCode::FinishSet` replaces the construction slot with an immutable set. Recompile existing programs from source. Handwritten emitters must end each set with `Instr::FinishSet()` after the last insertion, including empty sets. Exhaustive opcode matches must handle the new instruction. Existing opcode numbers are unchanged.
+Earlier bytecode left a mutable set on the operand stack after `NewSet`. The VM now keeps fields private until the new `OpCode::FinishSet` replaces the construction slot with an immutable set. Recompile existing programs from source. Handwritten emitters must end each set with `Instr::FinishSet()` after the last insertion, including empty sets. Exhaustive opcode matches must handle the new instruction. The P8-07 addition preserves the packed opcode numbers introduced in P8-06.
 
 File evaluation and imports now accept a comma after a final named formal, as in `{ x, }: x`. The standalone `parse()` API and inline expressions retain their strict grammar. Callers evaluating upstream files can stop stripping those commas before importing them.
 
@@ -46,16 +46,18 @@ Previously in `nix-rs-eval`:
 
 New behavior:
 - `__curPos` is compiled from an ordinary identifier only when no lexical binding exists, so lexical bindings shadow it. `Attr::Dynamic` is never folded to a static name, and dynamic attributes are rejected in `inherit` and in all `let` paths. `rec` sets cannot be merged with another definition, a second explicit attribute-set binding is rejected, and dotted merges extend non-recursive explicit sets as before.
-- Dynamic keys in `TrySelect` / `HasAttr` are guarded with a non-set short-circuit before key evaluation; set bases still evaluate keys. Indented strings normalize CRLF and lone CR before indentation stripping. Trailing commas in lambda pattern formals are rejected. Path lexing rejects `//` segments and trailing `/` in literal paths while accepting `~/${x}`, `./a//${x}`, and mixed interpolations. Right-associative `++`, `//`, and `->` chains are folded iteratively and support 500+ operators without nesting errors.
+- Dynamic keys in `TrySelect` / `HasAttr` are guarded with a non-set short-circuit before key evaluation; set bases still evaluate keys. Indented strings normalize CRLF and lone CR before indentation stripping. Only the standalone parser and inline expressions reject trailing commas after named formals. Path lexing rejects `//` segments and trailing `/` in literal paths while accepting `~/${x}`, `./a//${x}`, and mixed interpolations. Right-associative `++`, `//`, and `->` chains are folded iteratively and support 500+ operators without nesting errors.
 - `Node` is 24 bytes; `Param` is a packed 8-byte tagged value and patterns live in an `Ast` side table addressed by `PatternId`; `binding` and `Part::Interpolation` source spans were removed. String/path fragments decode lazily from source without copying literal slices.
 - `Op` is replaced by a 4-byte packed `Instr(u32)` (`opcode: 8`, `arg: 24`, with `SmallInt(i24)` inline); `Capture` and `Formal` are 4 bytes. `Program` owns flat `code`, `captures`, `formals`, `strings`, `numbers`, `path_constants`, `try_consts`, `local_selects`, and sparse RLE `spans` arenas; `Chunk` stores start/len ranges and accessors (`chunk.code(&program)`, `chunk.captures(&program)`, `chunk.spans(&program)`, `chunk.formals(&program)`). New superinstructions and guards include `SelectConst`, `TrySelectConst`, `HasAttrConst`, `LoadLocalSelect`, `SelectThunk`, `ApplyThunk`, `PathConst`, `CheckSetJump`, `SmallInt`, and `TailCall`. Constant path literals are pre-resolved per `Module`.
 - Thunks are elided for WHNF constants (`Integer`, `Float`, `Uri`, constant strings, `__curPos`), lambdas, and initialized non-volatile locals/upvalues; `inherit (source)` projections and simple delayed applications use `SelectThunk` / `ApplyThunk`. Right-hand sides of recursive sets still allocate thunks where evaluation order requires them.
-- Intentional semantic divergences from Nix 2.36: trailing commas in lambda pattern formals, dynamic attributes in `inherit`/`let`, and `rec`/double explicit set merges are rejected, and non-set dynamic selects/has-attr short-circuit before key evaluation. The strict trailing-comma rule applies only to standalone expressions as of P8-07.
+- Intentional semantic divergences from Nix 2.36: trailing commas in lambda pattern formals, dynamic attributes in `inherit`/`let`, and `rec`/double explicit set merges are rejected, and non-set dynamic selects/has-attr short-circuit before key evaluation. File evaluation accepts the final comma as of P8-07.
 
 Migration notes:
-- Remove matches on `Expr::CurrentPosition`, `Binding::span`, and `Part::Interpolation.span`; obtain patterns through `Ast::pattern(id)` instead of matching inline `Pattern` fields.
+- Remove matches on `Expr::CurrentPosition`, `Binding::span`, and `Part::Interpolation.span`; replace matches on `Param::Name` and `Param::Pattern` with `param.as_name()` and `param.as_pattern()`. Resolve a returned pattern ID through `Ast::pattern(id)`.
 - Replace direct field access to `Program`/`Chunk` vectors with the arena accessors (`chunk.code(&program)`, `chunk.captures(&program)`, `chunk.spans(&program)`, `chunk.formals(&program)`, `program.string(symbol)`); code that constructs `Program` literals or matches `Op` variants must use `Instr` constructors/`OpCode` and initialize the new arenas.
-- Rewrite source that relies on trailing formal commas, `${"..."}` in `inherit` or `let`, or merging a `rec`/second explicit attrset. Use a single set definition or dotted non-recursive merge instead.
+- `Op` remains a type alias for `Instr`. Replace enum destructuring with `instr.opcode()` and `instr.arg()`. Validate unsigned operands against `0xff_ffff` before encoding because release builds mask off higher bits. Use `Instr::small_int` only for signed 24-bit values.
+- Replace bytecode `Formal` literals and field access with `Formal::new`, `name()` and `optional()`. Read packed captures with `local_slot()` or `upvalue_index()` instead of enum patterns.
+- Rewrite inline source that relies on trailing formal commas, `${"..."}` in `inherit` or `let`, or merging a `rec`/second explicit attrset. Use a single set definition or dotted non-recursive merge instead.
 - Update custom bytecode consumers/producers for 32-bit packed instructions, absolute program PCs in frames/jumps, sparse RLE spans (`(pc, offset)` with `span_at` returning a zero-width range at the instruction start), and module `path_constants`.
 
 ### Hardened `nix-rs-fetcher` cache, `LazyTree` confinement, and arena `LockFile`
@@ -68,14 +70,14 @@ Previously in `nix-rs-fetcher`:
 - The fetcher pulled in `base64` directly, and `LazyTree` identity resolution used per-prefix `lstat` walks without singleflight ingestion.
 
 New behavior:
-- `STATUS` is `"native"`. Flake cache entries are published atomically with a `verified` sidecar (digest plus tree metadata manifest); trusted cached opens validate metadata via `lstat` and perform no full-tree re-hashing, while new fetches remain fully hash-verified before publish. Hash-only sidecars remain accepted for compatibility. Cache misses canonicalize `root` and `boundary`.
+- `STATUS` is `"native"`. Flake cache entries are published atomically with a `verified` sidecar (digest plus tree metadata manifest); trusted cached opens validate metadata via `lstat` and perform no full-tree re-hashing, while new fetches remain fully hash-verified before publish. Keep the cache private. The reader accepts legacy hash-only sidecars and cannot detect missing manifest entries. Cache misses canonicalize `root` and `boundary`.
 - `LazyTree` pins its root descriptor, confines traversal with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux/Android (or component-wise `O_NOFOLLOW` fallback), serializes per-path cache fills with singleflight, and publishes archives with a hard-link-or-copy+rename fallback.
 - `LockFile` is arena-indexed by `NodeId(u32)`. `nodes()` and `inputs(&str)` are removed; use `root_id()`, `node_ids()`, `node_id(name)`, `node_name(id)`, `node(name)`, `node_value(id)`, `raw_input(node, input)`, `inputs(id) -> &BTreeMap<String, NodeId>`, `input_names(id)`, `resolve_id(&[...])`, and `resolve(&[...])`. Lock validation recognizes `"mercurial"` (not `"hg"`) for built-in fetcher types.
 - `parse_url` strictly percent-decodes query keys/values, validates `rev`/`ref`/`narHash`, validates GitHub owner/repo, and normalizes uppercase hex revisions to lowercase. Git checkout/fetch also normalize uppercase revisions. `fetch` rejects invalid references before invoking Git.
 - Empty `XDG_CACHE_HOME` falls back to `$HOME/.cache`; GitHub tarballs use symlink-safe timestamp extraction and `--no-same-permissions`; Git index parsing rejects malformed headers and skips unmerged stages; replaced gitlink files/symlinks are excluded; `nix-rs-fetcher` no longer depends on `base64`. The additive `nix_rs_core::nar::encode_at` encodes one descriptor-relative node.
 
 Migration notes:
-- Replace `lock.nodes()` / `lock.inputs(node_name)` / `lock.resolve(...)` uses with the `NodeId` accessors above (`inputs` now takes `NodeId`; `resolve` still accepts `&[&str]`).
+- Iterate `lock.node_ids()` and call `lock.node_value(id)` to inspect nodes. Replace `lock.inputs(name)` with `lock.node_id(name).map(|id| lock.inputs(id))`. The string-based `lock.resolve(path)` remains available.
 - Update `flake.lock` fetcher entries from `"type": "hg"` to `"type": "mercurial"`.
 - Encode flake URL query values (for example encoded slashes in `dir` or `ref`) and provide valid 40/64-hex revisions and valid `narHash` values.
 - Remove any direct `base64` dependency assumptions from `nix-rs-fetcher` consumers; use `nix_rs_core::Hash` / hash parsing instead.
@@ -85,8 +87,8 @@ Migration notes:
 - Linux namespace builds now require `close_range(2)` for descriptor isolation. On older kernels or under filters that deny the syscall, setup fails. Use a kernel and syscall policy that support `close_range`.
 - Linux sandbox working directories and mapping targets must be absolute, below the root and free of `..` components. Replace relative paths or traversal with their intended absolute targets.
 - Builders can no longer override generated file paths, assigned output paths, `NIX_STORE`, `NIX_BUILD_CORES`, `NIX_LOG_FD`, `NIX_BUILD_TOP` or temporary directory variables. Use the values provided by the builder. Malformed structured JSON now fails setup. Supply a JSON object and source `$NIX_ATTRS_SH_FILE` for Bash declarations.
-
-- Replace `ReferenceScanner::scan_reader` with `RefScanSink::new(&mut writer, &candidates)`, feed it via `Write`, then read `references()`. Bare candidate hashes in the entire NAR now count. Unknown policy tokens and references in fixed outputs are errors. Divergent rebuilds fail and leave the installed output intact.
+- Completion hooks previously ran under the scheduler lock. They can now overlap after results are published. Synchronize shared callback state and use the build report for final ordering-independent results.
+- `ReferenceScanner` and its `scan_bytes` and `scan_reader` methods were removed. Construct `RefScanSink::new(&mut writer, &candidates)`, pass it to `nar::encode` or `Write::write_all`, then read `references()`. Use `std::io::sink()` when discarding the stream. Bare candidate hashes in the entire NAR now count. Unknown policy tokens and references in fixed outputs are errors. Divergent rebuilds fail and leave the installed output intact.
 - `LocalBuildStore::with_host_backing_store` and `is_valid_path` previously hid database errors. Both now return `BuildResult`. Propagate errors with `?`. Closure expansion also reports missing transitive inputs.
 - `DrvNode::derivation` now shares an `Arc<Derivation>`. Borrow it via deref or call `load_derivation` for an owned copy.
 - `BuiltPathInfo` now names the store's `ValidPathInfo`. Replace old struct literals with `BuiltPathInfo::local(path, hash, size)` and set references, deriver and typed `ContentAddress` as needed.
@@ -110,7 +112,7 @@ New behavior:
 
 Migration notes:
 - Replace `let mut buf = Vec::new(); while chunker.next_chunk(&mut buf)? { ... }` with `while let Some(chunk) = chunker.next_chunk()? { ... }`.
-- Replace direct field access `dir.entries` with `dir.iter()`, `dir.len()`, `dir.entry(i)`, `dir.get(name)`, or `dir.to_entries()`.
+- Replace directory literals with `DirectoryNode::from_entries(entries)?` and direct field access `dir.entries` with `dir.iter()`, `dir.len()`, `dir.entry(i)`, `dir.get(name)`, or `dir.to_entries()`.
 
 ### Hardened `nix-rs-store` types, unified `StoreLayout`/`StoreDbWriter`, and strict cache/serve security
 
@@ -131,6 +133,7 @@ New behavior:
 
 Migration notes:
 - Replace `nix_rs_store::StoreHash` with `nix_rs_core::Hash` (`Hash::parse_nix(None, s)`, `Hash::sha256(...)`, `Hash::from_bytes(...)`).
+- The daemon previously enforced only per-operation timeouts. Its default total session deadline is now 300 seconds. Split long transfers or configure `daemon::run_with_config` with an appropriate `DaemonConfig`. Use `ServeClient::handshake_with_limits` for custom client bounds.
 - Replace `ca.as_raw()` with `ca.to_nix_string()` or format `ca` via `Display`.
 - Add `state_dir: None` (or `Some(state_dir)`) to `RealizeConfig` struct literals, and use `CopyConfig::new(...)` or set `request_timeout` on `CopyConfig` literals.
 
@@ -152,6 +155,8 @@ New behavior:
 - `nar::encode` now uses safe `dirfd`-relative `rustix::fs` traversal (`openat(..., O_NOFOLLOW | O_NONBLOCK)` + `fstat` + `readlinkat`) and fails with `InvalidData` if a regular file grows during encoding rather than silently truncating.
 
 Migration notes:
+- Store directories previously had no explicit length bound. The compact `StorePath` stores the basename offset in a `u16`. Keep logical prefixes below 65,535 bytes or parsing returns `InvalidStoreDir`.
+- Regenerate dynamic ATerms with `Derivation::serialize`. Emit a pair even for a leaf with an empty dynamic-output list. Remove duplicate fields and signed hex digits before parsing.
 - Update pattern matches on `Output::Fixed { .. }` to `Output::Fixed(fixed)` or call `output.fixed_path()` when only the predetermined `StorePath` is needed.
 - Construct `ContentAlgorithm` with `ContentIngestionMethod` and `HashAlgorithm` (e.g. `ContentAlgorithm::new(ContentIngestionMethod::Nar, HashAlgorithm::Sha256)`).
 - Replace `Input { outputs: BTreeSet::from(["out".into()]), dynamic_outputs: BTreeMap::new() }` with `Input::out()`, check `input.has_dynamic_outputs()`, and call `input.outputs.to_btree_set()` where an owned `BTreeSet<String>` is required.

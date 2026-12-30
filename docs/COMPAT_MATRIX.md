@@ -115,6 +115,23 @@ compare native stdout and exit status against bootstrap Nix, including
 derivations. Native mode reports unsupported operations locally without retrying
 bootstrap Nix. Registry installables and `search` remain passthrough.
 
+### Phase 8 expression differences
+
+These separate `eval --json --expr` checks are outside the 12-case benchmark.
+They compare the release binary with bootstrap disabled against Nix 2.36.1.
+See the [migration notes](BREAKING_CHANGES.md) for rewrites. File evaluation
+and imports accept a trailing comma after a named formal.
+
+| Expression | Nix 2.36.1 | Native nix-rs 0.1.13 |
+| --- | --- | --- |
+| `({ x, }: x) { x = 1; }` | `1` | Syntax error |
+| `let ${"k"} = 1; in k` | `1` | Dynamic name rejected |
+| `{ x = 3; } // { inherit ({x=1;}) ${"x"}; }` | `{"x":1}` | Dynamic name rejected |
+| `{ a = rec { x = 1; }; a.y = 2; }` | Merged | Duplicate definition |
+| `{ a = { x=1; }; a = { y=2; }; }` | Merged | Duplicate definition |
+| `(1).${abort "forced"} or 42` | Aborts | `42` |
+| `(1) ? ${abort "forced"}` | Aborts | `false` |
+
 ## Native flakes
 
 ```sh
@@ -358,3 +375,65 @@ Suite v1 ran at 2026-12-30T02:43:07+00:00 with nix (Determinate Nix 3.26.0) 2.36
 | `flake/ci` | json | match | 87.37 / 40.63 / 41472 | 3.39 / 3.03 / 6968 | 25.766× | 0.168× |
 | `flake/shell` | drv | match | 87.64 / 40.81 / 41756 | 3.81 / 3.35 / 7532 | 23.020× | 0.180× |
 <!-- /compat-bench-v1 28d551e8322a859d115c046b2b0406e87d2dfd51 Linux-x86_64 -->
+
+<!-- compat-bench-v1 7fc90f3dcf33a28945cd0d875bb4b38dee0c2007 Linux-x86_64 -->
+### nix-rs 0.1.13 · `7fc90f3dcf33` · Linux-x86_64
+
+Suite v1 ran at 2026-12-30T11:17:16+00:00 with nix (Determinate Nix 3.26.0) 2.36.1, `nixos-27.05pre1152056.08188e722768` and 3 measured runs per case.
+
+**Compatibility 12/12 (100.00%)** · JSON 5/5 (100.00%) · `.drv` 7/7 (100.00%) · nixpkgs `.drv` 4/4 (100.00%)
+
+| Case | Check | Result | Nix wall / CPU / RSS | nix-rs wall / CPU / RSS | Speedup | RSS ratio |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `expr/manifest` | json | match | 43.20 / 38.60 / 40824 | 2.85 / 2.45 / 6552 | 15.132× | 0.160× |
+| `expr/wrapper` | drv | match | 87.78 / 40.00 / 40880 | 2.90 / 2.55 / 7072 | 30.227× | 0.173× |
+| `lib/services` | json | match | 46.92 / 42.54 / 41712 | 6.78 / 6.23 / 8476 | 6.920× | 0.203× |
+| `lib/build-matrix` | json | match | 47.05 / 42.20 / 41436 | 7.81 / 7.82 / 8696 | 6.027× | 0.210× |
+| `nixpkgs/versions` | json | match | 255.81 / 201.34 / 84724 | 152.36 / 198.50 / 80008 | 1.679× | 0.944× |
+| `nixpkgs/hello` | drv | match | 611.69 / 564.98 / 108572 | 531.44 / 641.90 / 111460 | 1.151× | 1.027× |
+| `nixpkgs/jq` | drv | match | 622.37 / 582.44 / 108972 | 567.76 / 636.45 / 112472 | 1.096× | 1.032× |
+| `nixpkgs/ripgrep` | drv | match | 928.27 / 1186.36 / 166216 | 1127.53 / 1279.07 / 227180 | 0.823× | 1.367× |
+| `nixpkgs/direnv` | drv | match | 998.96 / 1388.19 / 173764 | 1320.64 / 1496.55 / 237064 | 0.756× | 1.364× |
+| `flake/manifest` | drv | match | 87.71 / 41.11 / 41424 | 3.44 / 3.08 / 7248 | 25.474× | 0.175× |
+| `flake/ci` | json | match | 89.00 / 41.42 / 41364 | 3.71 / 3.32 / 7076 | 24.016× | 0.171× |
+| `flake/shell` | drv | match | 88.24 / 41.24 / 41756 | 3.81 / 3.43 / 7608 | 23.171× | 0.182× |
+<!-- /compat-bench-v1 7fc90f3dcf33a28945cd0d875bb4b38dee0c2007 Linux-x86_64 -->
+
+### Phase 8 release comparison on air
+
+**Compatibility rose from 10/12 to 12/12.** On `nixpkgs/versions`, v0.1.13
+was 3.43× as fast as v0.1.5 with 66.8% lower peak RSS, and 1.68× as fast
+as upstream Nix with 5.6% lower peak RSS.
+
+Against upstream, v0.1.13 finished faster in 10 of 12 cases and used less
+memory in eight. All four package derivations used more memory than Nix.
+`ripgrep` and `direnv` also took longer. Against v0.1.5, all three comparable
+nixpkgs workloads improved on both metrics. The small expression, library
+and flake cases used more memory, and all three flake cases took longer.
+
+Both binaries were built with `forge build --release` and measured
+sequentially with the same suite, pinned inputs and three-sample method
+above. The v0.1.5 build used an archive of tag `433be283a792`. Its run
+finished at 2026-12-30 11:16:22 UTC. Both missing results were Python
+version errors in `mk-python-derivation.nix`. Changes are
+`100 × (v0.1.13 / v0.1.5 − 1)` from the JSON medians. Negative is better.
+
+| Case | v0.1.5 wall (ms) | v0.1.5 RSS (KiB) | Wall change | RSS change |
+| --- | ---: | ---: | ---: | ---: |
+| `expr/manifest` | 2.44 | 5,672 | +17.0% | +15.5% |
+| `expr/wrapper` | 4.06 | 5,904 | -28.4% | +19.8% |
+| `lib/services` | 7.90 | 8,212 | -14.1% | +3.2% |
+| `lib/build-matrix` | 9.81 | 8,664 | -20.4% | +0.4% |
+| `nixpkgs/versions` | 523.06 | 241,048 | -70.9% | -66.8% |
+| `nixpkgs/hello` | 3684.74 | 329,464 | -85.6% | -66.2% |
+| `nixpkgs/jq` | 4123.80 | 331,644 | -86.2% | -66.1% |
+| `nixpkgs/ripgrep` | no match | — | — | — |
+| `nixpkgs/direnv` | no match | — | — | — |
+| `flake/manifest` | 3.13 | 6,464 | +10.0% | +12.1% |
+| `flake/ci` | 3.39 | 6,528 | +9.3% | +8.4% |
+| `flake/shell` | 3.48 | 6,712 | +9.3% | +13.3% |
+
+The separate five-sample `bench/run_bench.py` run on the same release
+measured 5.42 ms for tree hashing, 2.87 ms for NAR dumping, 5.00 ms for
+the large attribute set and 2.60 ms for the derivation expression. These
+synthetic cases do not contribute to the compatibility score.

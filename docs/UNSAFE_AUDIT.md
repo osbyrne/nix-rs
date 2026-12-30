@@ -11,17 +11,42 @@ Every `unsafe` occurrence in this repository must:
 
 ---
 
-## 1. Crate-Level & Module-Level Enforcement Summary
+## 1. Phase 8 inventory
 
-| Crate | Enforcement | `src/` `unsafe` sites (Before -> After) | Test `unsafe` sites (Before -> After) | Notes |
-| --- | --- | --- | --- | --- |
-| `nix-rs-core` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `0 -> 0` | `0 -> 0` | 100% safe Rust across library and tests. |
-| `nix-rs-fetcher` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `0 -> 0` | `3 -> 0` | Replaced Linux `libc::inotify_*` / `from_raw_fd` in `lazy_tree/tests.rs` with safe `rustix::fs::inotify`. |
-| `nix-rs-cli` | `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"` | `1 -> 0` | `0 -> 0` | Dropped `libc` dependency; shadow telemetry calls audited `nix_rs_build::rusage::self_and_children_usage()`. |
-| `nix-rs-store` | `#![forbid(unsafe_code)]` in `src/lib.rs` | `2 -> 0` | `1 -> 1` (non-Linux only) | Replaced macOS `libc::clonefile` with safe `rustix::fs::fclonefileat` shared in `unpack/share.rs`; replaced Linux `getrusage` in `tests/unpack/benchmark.rs` with safe `/proc/self/status` `VmHWM` parsing. |
-| `nix-rs-eval` | Pure modules including `vm::attrs` and `vm::value` forbid unsafe code | `27 -> 16` | `0 -> 0` | P8-07 reduced the previous 25 sites to 16. Only the segmented arena and atomic thunk in `vm/heap.rs` use unsafe code. |
-| `nix-rs-build` | `#[forbid(unsafe_code)]` on `attrs`, `dag`, `error`, `scheduler`, `store`, `verify`, `sandbox_macos` and non-Linux `sandbox` | `20 -> 7` | `0 -> 0` | Eliminated 14 `unsafe` sites (`verify.rs` `renameat2`/`utimensat`, `sandbox.rs` `kill` and `pre_exec`, and all parent-side `sandbox_linux.rs` syscalls) via safe standard library and `rustix` wrappers. Added 1 audited `rusage.rs` wrapper. |
-| **Workspace Total** | **4/6 crate libraries `#![forbid(unsafe_code)]`** | **`50 -> 23`** | **`4 -> 1`** | **30 `unsafe` sites eliminated (54 -> 24 total).** |
+Count each explicit block, unsafe function and unsafe trait implementation once
+in tracked Rust sources, including tests and all target configurations. Calls
+inside an unsafe function share that function's contract. The comparison starts
+at v0.1.5 (`433be283a792`).
+
+| Scope | v0.1.5 sites | Blocks now | Functions now | Impls now | Total now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Core, fetcher, CLI and store production code | 0 | 0 | 0 | 0 | 0 |
+| Build | 7 | 3 | 4 | 0 | 7 |
+| Eval | 25 | 12 | 0 | 3 | 15 |
+| Tests, including the non-Linux RSS probe | 1 | 1 | 0 | 0 | 1 |
+| **Workspace** | **33** | **16** | **4** | **3** | **23** |
+
+P8-07 removed nine sites, leaving 24. Five were in `SetSlot` (two marker
+impls, two access blocks and one unsafe method). Four were in `vm/mod.rs`
+(the mutable accessor, its block and two callers). P8-09 removed the manual
+`Send` impl for `AtomicThunk`. Rust derives it automatically because
+`UnsafeCell<ThunkPayload>` is `Send` when its payload is. Only sharing a
+thunk needs a manual synchronization argument. Production sites fell from
+32 to 22. The older removals in section 2 predate this baseline.
+
+Reproduce the inventory with the following commands. Inspect each hit with
+its surrounding safety comment and check the four function contracts.
+
+```sh
+git grep -n -w unsafe v0.1.5 -- '*.rs'
+git grep -n -w unsafe -- '*.rs'
+```
+
+Core, fetcher and CLI forbid unsafe code at the crate and Cargo lint levels.
+The store library forbids it at the crate root. Eval forbids it in the
+frontend, compiler and VM submodules other than `heap`. Build forbids it in
+`attrs`, `dag`, `error`, `scheduler`, `store`, `verify` and the non-Linux
+sandbox. The inventory includes source reviewed on Linux for other platforms.
 
 ---
 
@@ -78,13 +103,13 @@ within the store library's `forbid(unsafe_code)` boundary through the safe
 | `crates/nix-rs-build/src/sandbox_linux.rs:698` | `unsafe fn fail_child` | Post-fork syscall | Async-signal-safe error reporter in the forked child; reads `*libc::__errno_location()`, writes an 8-byte stack buffer to `err_fd` with retry on interruption, and calls `libc::_exit(126)`. |
 | `crates/nix-rs-build/src/sandbox_linux.rs:716` | `unsafe fn write_proc_file` | Post-fork syscall | Writes pre-formatted `setgroups`/`uid_map`/`gid_map` bytes to a static NUL-terminated `/proc/self/*` path using only async-signal-safe `open`/`write`/`close`. Interrupted opens and writes retry, zero-length writes fail and close is never retried. |
 | `crates/nix-rs-build/src/sandbox_linux.rs:759` | `unsafe fn bring_up_lo` | Post-fork syscall | Brings up loopback `lo` inside the newly unshared `CLONE_NEWNET` namespace via `socket`/`ioctl(SIOCGIFFLAGS/SIOCSIFFLAGS)`/`close` on a zero-initialized C POD `libc::ifreq`. |
-| `crates/nix-rs-build/src/sandbox_linux.rs:796` | `unsafe fn sandbox_helper_main` | Post-fork syscall | Zero-allocation Linux namespace setup (`setpgid`, `unshare`, `write_proc_file`, `bring_up_lo`, `sethostname`/`setdomainname`, `mount`, nested `fork` for PID 1, `prctl`, `SYS_pivot_root`, `umount2`, `rmdir`, `chdir`, `umask`, `open`/`dup2`, `execve`, `waitpid`, `_exit`). Every pointer comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated tables owned by `PreparedSandbox`. |
+| `crates/nix-rs-build/src/sandbox_linux.rs:796` | `unsafe fn sandbox_helper_main` | Post-fork syscall | Zero-allocation Linux namespace setup (`setpgid`, `unshare`, `write_proc_file`, `bring_up_lo`, `sethostname`/`setdomainname`, `mount`, nested `fork` for PID 1, `prctl`, `SYS_pivot_root`, `umount2`, `rmdir`, `chdir`, `umask`, `open`/`dup2`, `execve`, `waitpid`, `_exit`). Path and argument pointers refer to static strings or tables owned by `PreparedSandbox`. Signal, wait and status buffers live on the child stack through each call. |
 
-### 3.2 `nix-rs-eval` (Lock-Free Parallel VM Heap — 16 sites)
+### 3.2 `nix-rs-eval` (Lock-Free Parallel VM Heap — 15 sites)
 
-P8-07 removed all five `SetSlot` sites and four mutable access sites in `vm/mod.rs`. Workers now publish immutable slices after construction. NaN boxing, symbol interning and the one-word atomic cell use safe Rust. See [ADR 0026](ADRs/0026-compact-evaluator.md).
+Workers publish immutable slices only after construction. NaN boxing, symbol interning and the one-word atomic cell use safe Rust. See [ADR 0026](ADRs/0026-compact-evaluator.md).
 
-The remaining sites implement non-moving segmented arenas and the atomic thunk state machine from [ADR 0014](ADRs/0014-parallel-thunk-evaluation.md). Worker shards have a single writer. The shared imported-module arena has a single shard whose writes are serialized under the import cache mutex. Symbol chains publish initialized arena handles by release CAS.
+The remaining sites implement non-moving segmented arenas and the atomic thunk state machine from [ADR 0014](ADRs/0014-parallel-thunk-evaluation.md). Worker shards have a single writer. A bucket pointer alone does not publish its elements. Readers must receive initialized handles through synchronized publication. Cyclic constructors may embed reserved handles but must neither read them nor re-enter the same shard before construction finishes. The shared imported-module arena has a single shard whose writes are serialized under the import cache mutex. Symbol chains publish initialized arena handles by release CAS.
 
 | Location | Construct | Category | Safety Justification |
 | --- | --- | --- | --- |
@@ -94,16 +119,15 @@ The remaining sites implement non-moving segmented arenas and the atomic thunk s
 | `crates/nix-rs-eval/src/vm/heap.rs:199` | `unsafe` block (`Shard::drop`, `Box::from_raw`) | Lock-free arena | Reconstructs the exact `Box<[UnsafeCell<MaybeUninit<T>>]>` created by `Box::into_raw(vec.into_boxed_slice())` in `ensure_bucket` with length `cap` under exclusive `&mut self`. |
 | `crates/nix-rs-eval/src/vm/heap.rs:203` | `unsafe` block (`Shard::drop`, `assume_init_drop`) | Lock-free arena | Drops initialized slots `0..init_count` in bucket `b` exactly once under exclusive `&mut self`. |
 | `crates/nix-rs-eval/src/vm/heap.rs:220` | `unsafe impl Sync for ShardedArena<T>` | Send/Sync marker | Requires `T: Send + Sync`; single writer per shard + Release/Acquire publication guarantees concurrent readers only observe immutable initialized `T` references. |
-| `crates/nix-rs-eval/src/vm/heap.rs:221` | `unsafe impl Send for ShardedArena<T>` | Send/Sync marker | Requires `T: Send`; owned heap buckets can safely move across threads and drop on another thread. |
-| `crates/nix-rs-eval/src/vm/heap.rs:345` | `unsafe impl Send for AtomicThunk` | Send/Sync marker | `ThunkPayload` is synchronized by `state_owner` (`AtomicU32`) and contains only `Send + Sync` values (`ThunkExpr`, `Value`, `u32`, `Arc<str>`). |
-| `crates/nix-rs-eval/src/vm/heap.rs:346` | `unsafe impl Sync for AtomicThunk` | Send/Sync marker | Strict state machine (`Unevaluated -> Pending -> Awaited -> Evaluated\|Failed`) ensures exclusive owner write before `AcqRel` publication and immutable reads thereafter. |
-| `crates/nix-rs-eval/src/vm/heap.rs:391` | `unsafe` block (`AtomicThunk::try_read_finished`, `STATE_EVALUATED`) | Lock-free thunk | `Acquire` load observed `STATE_EVALUATED`, synchronizing with `finish_ok`'s `AcqRel` swap; `payload` is immutable. |
-| `crates/nix-rs-eval/src/vm/heap.rs:397` | `unsafe` block (`AtomicThunk::try_read_finished`, `STATE_FAILED`) | Lock-free thunk | `Acquire` load observed `STATE_FAILED`, synchronizing with `finish_err`'s `AcqRel` swap; `payload` is immutable. |
-| `crates/nix-rs-eval/src/vm/heap.rs:416` | `unsafe` block (`AtomicThunk::try_claim`, `STATE_EVALUATED`) | Lock-free thunk | `Acquire` load observed `STATE_EVALUATED`; `payload` is finalized and immutable. |
-| `crates/nix-rs-eval/src/vm/heap.rs:424` | `unsafe` block (`AtomicThunk::try_claim`, `STATE_FAILED`) | Lock-free thunk | `Acquire` load observed `STATE_FAILED`; `payload` is finalized and immutable. |
-| `crates/nix-rs-eval/src/vm/heap.rs:444` | `unsafe` block (`AtomicThunk::try_claim`, CAS winner) | Lock-free thunk | Unique `AcqRel` CAS winner from `STATE_UNEVALUATED -> STATE_PENDING` has exclusive access to `payload` until `finish_ok`/`finish_err`. |
-| `crates/nix-rs-eval/src/vm/heap.rs:495` | `unsafe` block (`AtomicThunk::finish_ok`) | Lock-free thunk | Single owner writes `ThunkPayload::Evaluated` while state is `Pending`/`Awaited` (no other thread may read `payload`), then publishes via `AcqRel` swap. |
-| `crates/nix-rs-eval/src/vm/heap.rs:517` | `unsafe` block (`AtomicThunk::finish_err`) | Lock-free thunk | Single owner writes `ThunkPayload::Failed` while state is `Pending`/`Awaited`, then publishes via `AcqRel` swap. |
+| `crates/nix-rs-eval/src/vm/heap.rs:223` | `unsafe impl Send for ShardedArena<T>` | Send/Sync marker | Requires `T: Send`; owned heap buckets can safely move across threads and drop on another thread. |
+| `crates/nix-rs-eval/src/vm/heap.rs:347` | `unsafe impl Sync for AtomicThunk` | Send/Sync marker | Strict state machine (`Unevaluated -> Pending -> Awaited -> Evaluated\|Failed`) ensures exclusive owner write before `AcqRel` publication and immutable reads thereafter. |
+| `crates/nix-rs-eval/src/vm/heap.rs:392` | `unsafe` block (`AtomicThunk::try_read_finished`, `STATE_EVALUATED`) | Lock-free thunk | `Acquire` load observed `STATE_EVALUATED`, synchronizing with `finish_ok`'s `AcqRel` swap; `payload` is immutable. |
+| `crates/nix-rs-eval/src/vm/heap.rs:398` | `unsafe` block (`AtomicThunk::try_read_finished`, `STATE_FAILED`) | Lock-free thunk | `Acquire` load observed `STATE_FAILED`, synchronizing with `finish_err`'s `AcqRel` swap; `payload` is immutable. |
+| `crates/nix-rs-eval/src/vm/heap.rs:417` | `unsafe` block (`AtomicThunk::try_claim`, `STATE_EVALUATED`) | Lock-free thunk | `Acquire` load observed `STATE_EVALUATED`; `payload` is finalized and immutable. |
+| `crates/nix-rs-eval/src/vm/heap.rs:425` | `unsafe` block (`AtomicThunk::try_claim`, `STATE_FAILED`) | Lock-free thunk | `Acquire` load observed `STATE_FAILED`; `payload` is finalized and immutable. |
+| `crates/nix-rs-eval/src/vm/heap.rs:445` | `unsafe` block (`AtomicThunk::try_claim`, CAS winner) | Lock-free thunk | Unique `AcqRel` CAS winner from `STATE_UNEVALUATED -> STATE_PENDING` has exclusive access to `payload` until `finish_ok`/`finish_err`. |
+| `crates/nix-rs-eval/src/vm/heap.rs:496` | `unsafe` block (`AtomicThunk::finish_ok`) | Lock-free thunk | Single owner writes `ThunkPayload::Evaluated` while state is `Pending`/`Awaited` (no other thread may read `payload`), then publishes via `AcqRel` swap. |
+| `crates/nix-rs-eval/src/vm/heap.rs:518` | `unsafe` block (`AtomicThunk::finish_err`) | Lock-free thunk | Single owner writes `ThunkPayload::Failed` while state is `Pending`/`Awaited`, then publishes via `AcqRel` swap. |
 
 ### 3.3 `nix-rs-store` Integration Benchmark Test (Non-Linux Only — 1 site)
 

@@ -214,10 +214,12 @@ pub(super) struct ShardedArena<T> {
     shards: Box<[Shard<T>]>,
 }
 
-// SAFETY: Each shard is written exclusively by its owning worker thread
-// (single writer), and published pointers use Release/Acquire ordering so
-// concurrent readers only observe fully initialized `T: Sync` values.
+// SAFETY: Each shard has one writer at a time. Readers acquire the published
+// handle only after initialization and share immutable references to T: Sync.
+// A worker can leave its T: Send values for the arena owner to drop.
 unsafe impl<T: Send + Sync> Sync for ShardedArena<T> {}
+// SAFETY: Moving the arena transfers ownership of its stable buckets and
+// their T: Send elements, including responsibility for dropping them.
 unsafe impl<T: Send> Send for ShardedArena<T> {}
 
 impl<T> ShardedArena<T> {
@@ -342,7 +344,6 @@ pub(super) struct AtomicThunk {
 //   `Evaluated` or `Failed`.
 // - After `Evaluated` or `Failed`, `payload` is immutable and read only after
 //   an Acquire load observes the terminal state.
-unsafe impl Send for AtomicThunk {}
 unsafe impl Sync for AtomicThunk {}
 
 #[inline]

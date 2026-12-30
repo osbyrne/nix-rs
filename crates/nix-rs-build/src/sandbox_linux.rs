@@ -179,13 +179,13 @@ pub(super) fn run_in_linux_sandbox(
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
         {
-            return Err(BuildError::SandboxSetup {
+            return Err(Box::new(BuildError::SandboxSetup {
                 drv_path: req.drv_path.clone(),
                 reason: format!(
                     "expected absolute sandbox path without '..': '{}'",
                     path.display()
                 ),
-            });
+            }));
         }
     }
     let mut temp = SandboxTempDir::create(config.work_dir.as_deref(), req.drv_path.name())?;
@@ -266,10 +266,10 @@ pub(super) fn run_in_linux_sandbox(
             if optional {
                 continue;
             }
-            return Err(BuildError::SandboxSetup {
+            return Err(Box::new(BuildError::SandboxSetup {
                 drv_path: req.drv_path.clone(),
                 reason: format!("host device '{}' is missing", host_dev.display()),
-            });
+            }));
         }
         let target_dev = dev_dir.join(dev_name);
         File::create(&target_dev)
@@ -373,13 +373,13 @@ pub(super) fn run_in_linux_sandbox(
         for part in rel.components() {
             target.push(part);
             if target.is_symlink() {
-                return Err(BuildError::SandboxSetup {
+                return Err(Box::new(BuildError::SandboxSetup {
                     drv_path: req.drv_path.clone(),
                     reason: format!(
                         "sandbox mount target traverses a symlink: '{}'",
                         mapping.target.display()
                     ),
-                });
+                }));
             }
         }
         if let Some(parent) = target.parent() {
@@ -533,10 +533,10 @@ pub(super) fn run_in_linux_sandbox(
     // inside `prepared` were pre-allocated prior to `fork()`.
     let helper_pid_raw = unsafe { libc::fork() };
     if helper_pid_raw < 0 {
-        return Err(BuildError::io(
+        return Err(Box::new(BuildError::io(
             "forking Linux namespace sandbox helper",
             io::Error::last_os_error(),
-        ));
+        )));
     }
     if helper_pid_raw == 0 {
         // SAFETY: We are in the newly forked child process; closing inherited
@@ -578,14 +578,14 @@ pub(super) fn run_in_linux_sandbox(
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::SandboxSetup {
+        return Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: format!(
                 "{} failed: {}",
                 describe_stage(stage),
                 io::Error::from_raw_os_error(errno)
             ),
-        });
+        }));
     }
 
     // A successful helper must always return an explicit builder status.
@@ -595,12 +595,12 @@ pub(super) fn run_in_linux_sandbox(
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::SandboxSetup {
+        return Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: format!(
                 "sandbox helper failed or supplied no builder status ({helper_status:?})"
             ),
-        });
+        }));
     }
     let builder_wstatus = i32::from_ne_bytes(st_payload);
     if libc::WIFEXITED(builder_wstatus) {
@@ -609,34 +609,34 @@ pub(super) fn run_in_linux_sandbox(
             if config.keep_failed {
                 temp.keep();
             }
-            return Err(BuildError::BuilderFailed {
+            return Err(Box::new(BuildError::BuilderFailed {
                 drv_path: req.drv_path.clone(),
                 exit_code: Some(code),
                 signal: None,
                 log,
-            });
+            }));
         }
     } else if libc::WIFSIGNALED(builder_wstatus) {
         let sig = libc::WTERMSIG(builder_wstatus);
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::BuilderFailed {
+        return Err(Box::new(BuildError::BuilderFailed {
             drv_path: req.drv_path.clone(),
             exit_code: None,
             signal: Some(sig),
             log,
-        });
+        }));
     } else {
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::BuilderFailed {
+        return Err(Box::new(BuildError::BuilderFailed {
             drv_path: req.drv_path.clone(),
             exit_code: None,
             signal: None,
             log,
-        });
+        }));
     }
 
     Ok(SandboxOutcome {

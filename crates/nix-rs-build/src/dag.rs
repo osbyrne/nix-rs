@@ -91,10 +91,10 @@ impl BuildDag {
                 };
                 for out_name in &to_add {
                     if !node.derivation.outputs.contains_key(out_name) {
-                        return Err(BuildError::DerivationLoad {
+                        return Err(Box::new(BuildError::DerivationLoad {
                             path: drv_path.clone(),
                             reason: format!("derivation has no output named '{out_name}'"),
-                        });
+                        }));
                     }
                     node.requested_outputs.insert(out_name.clone());
                 }
@@ -115,10 +115,10 @@ impl BuildDag {
                 .values()
                 .any(nix_rs_core::derivation::Input::has_dynamic_outputs)
             {
-                return Err(BuildError::UnsupportedDerivation {
+                return Err(Box::new(BuildError::UnsupportedDerivation {
                     drv_path: drv_path.clone(),
                     reason: "dynamic derivation outputs (xp-dyn-drv) are not yet supported".into(),
-                });
+                }));
             }
 
             let resolved_outputs: BTreeSet<String> = if requested.is_empty() {
@@ -126,10 +126,10 @@ impl BuildDag {
             } else {
                 for out_name in requested {
                     if !drv.outputs.contains_key(out_name) {
-                        return Err(BuildError::DerivationLoad {
+                        return Err(Box::new(BuildError::DerivationLoad {
                             path: drv_path.clone(),
                             reason: format!("derivation has no output named '{out_name}'"),
-                        });
+                        }));
                     }
                 }
                 requested.clone()
@@ -322,7 +322,7 @@ fn detect_cycles(nodes: &[DrvNode]) -> BuildResult<()> {
                             .map(|&id| nodes[id].drv_path.clone())
                             .collect();
                         cycle.push(nodes[dep].drv_path.clone());
-                        return Err(BuildError::CycleDetected { cycle });
+                        return Err(Box::new(BuildError::CycleDetected { cycle }));
                     }
                     _ => {}
                 }

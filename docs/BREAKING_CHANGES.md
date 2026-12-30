@@ -18,7 +18,7 @@ Every breaking change must be recorded here before merge.
 - `LocalBuildStore::with_host_backing_store` and `is_valid_path` previously hid database errors. Both now return `BuildResult`. Propagate errors with `?`. Closure expansion also reports missing transitive inputs.
 - `DrvNode::derivation` now shares an `Arc<Derivation>`. Borrow it via deref or call `load_derivation` for an owned copy.
 - `BuiltPathInfo` now names the store's `ValidPathInfo`. Replace old struct literals with `BuiltPathInfo::local(path, hash, size)` and set references, deriver and typed `ContentAddress` as needed.
-- Failed keep-going builds previously returned just the failure. Match `BuildError::Partial(report)` for the boxed report with errors and completed roots. Fail-fast behavior and CLI exit status are unchanged. The two hash strings in `OutputHashMismatch` are now boxed slices. Use `.into()` when constructing them.
+- Failed keep-going builds previously returned just the failure. Match `BuildError::Partial(report)` for the boxed report with errors and completed roots. Fail-fast behavior and CLI exit status are unchanged. `BuildResult<T>` now carries `Box<BuildError>` in place of an inline error. Dereference the box when matching variants or propagate with `?`.
 
 ### Hardened and accelerated `nix-rs-store::cas` (`StreamingChunker`, `DirectoryNode`, FastCDC warmup, strict `sync_from` / zstd bounds)
 

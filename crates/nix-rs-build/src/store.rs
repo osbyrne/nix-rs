@@ -342,14 +342,15 @@ impl LocalBuildStore {
         roots: impl IntoIterator<Item = StorePath>,
     ) -> BuildResult<BTreeMap<StorePath, PathBuf>> {
         let resolve = |path: &StorePath| {
-            self.try_resolve_physical_path(path)?
-                .ok_or_else(|| match drv {
+            self.try_resolve_physical_path(path)?.ok_or_else(|| {
+                Box::new(match drv {
                     Some(drv_path) => BuildError::MissingInput {
                         drv_path: drv_path.clone(),
                         input: path.clone(),
                     },
                     None => BuildError::Store(format!("missing closure path '{path}'")),
                 })
+            })
         };
         let mut visited: BTreeMap<StorePath, PathBuf> = BTreeMap::new();
         let mut queue: VecDeque<StorePath> = VecDeque::new();
@@ -431,7 +432,10 @@ fn present(path: &Path) -> BuildResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(BuildError::io(format!("checking {}", path.display()), e)),
+        Err(e) => Err(Box::new(BuildError::io(
+            format!("checking {}", path.display()),
+            e,
+        ))),
     }
 }
 

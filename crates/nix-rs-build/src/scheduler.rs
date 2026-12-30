@@ -255,9 +255,9 @@ impl BuildScheduler {
 
         if !self.config.keep_going && !failed.is_empty() {
             if failed.len() == 1 {
-                return Err(failed.into_iter().next().unwrap().1);
+                return Err(Box::new(failed.into_iter().next().unwrap().1));
             }
-            return Err(BuildError::Multiple(failed));
+            return Err(Box::new(BuildError::Multiple(failed)));
         }
 
         // Assemble resolved output store paths for every requested root target.
@@ -292,7 +292,7 @@ impl BuildScheduler {
         if report.failed.is_empty() {
             Ok(report)
         } else {
-            Err(BuildError::Partial(Box::new(report)))
+            Err(Box::new(BuildError::Partial(Box::new(report))))
         }
     }
 }
@@ -365,7 +365,7 @@ fn worker_loop(
                     .collect(),
                 duration: built.duration,
             }),
-            Err(BuildError::Cancelled { .. }) => None,
+            Err(err) if matches!(**err, BuildError::Cancelled { .. }) => None,
             Err(err) => Some(BuildEvent::Failed {
                 drv_path: node.drv_path.clone(),
                 error: err.to_string(),
@@ -391,8 +391,8 @@ fn worker_loop(
                 }
             }
             Err(err) => {
-                if !matches!(err, BuildError::Cancelled { .. }) {
-                    st.failed.push((node.drv_path.clone(), err));
+                if !matches!(*err, BuildError::Cancelled { .. }) {
+                    st.failed.push((node.drv_path.clone(), *err));
                 }
                 if config.keep_going {
                     st.mark_dependents_blocked(node_id, dag);
@@ -427,10 +427,10 @@ fn build_single_node(
             &dag.nodes[dep_id].derivation
         } else {
             // Shouldn't happen because DAG resolved all input_drvs of non-valid nodes.
-            return Err(BuildError::MissingInput {
+            return Err(Box::new(BuildError::MissingInput {
                 drv_path: drv_path.clone(),
                 input: dep_drv_path.clone(),
-            });
+            }));
         };
         for out_name in &inp.outputs {
             let out_spec =
@@ -444,12 +444,12 @@ fn build_single_node(
             if let Some(p) = out_spec.fixed_path() {
                 direct_inputs.insert(p.clone());
             } else {
-                return Err(BuildError::UnsupportedDerivation {
+                return Err(Box::new(BuildError::UnsupportedDerivation {
                     drv_path: drv_path.clone(),
                     reason: format!(
                         "input derivation '{dep_drv_path}' output '{out_name}' has no fixed path"
                     ),
-                });
+                }));
             }
         }
     }

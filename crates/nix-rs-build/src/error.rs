@@ -6,7 +6,7 @@ use std::io;
 use std::time::Duration;
 
 /// Result alias for build operations.
-pub type BuildResult<T> = Result<T, BuildError>;
+pub type BuildResult<T> = Result<T, Box<BuildError>>;
 
 /// Errors produced during derivation loading, DAG scheduling, sandbox execution,
 /// or output verification.
@@ -60,8 +60,8 @@ pub enum BuildError {
     OutputHashMismatch {
         drv_path: StorePath,
         output: String,
-        expected: Box<str>,
-        actual: Box<str>,
+        expected: String,
+        actual: String,
     },
     DisallowedReference {
         drv_path: StorePath,

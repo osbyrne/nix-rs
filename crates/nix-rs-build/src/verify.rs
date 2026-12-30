@@ -179,12 +179,12 @@ pub fn verify_and_publish_outputs(
 
     for (name, output) in &drv.outputs {
         let Some(store_path) = output.fixed_path().cloned() else {
-            return Err(BuildError::UnsupportedDerivation {
+            return Err(Box::new(BuildError::UnsupportedDerivation {
                 drv_path: drv_path.clone(),
                 reason: format!(
                     "output '{name}' does not have a predetermined store path (deferred/floating/impure CA outputs are not yet supported)"
                 ),
-            });
+            }));
         };
         candidate_refs.insert(store_path.clone());
         output_specs.push((name.clone(), store_path, output));
@@ -227,7 +227,7 @@ pub fn verify_and_publish_outputs(
                 copy_tree_no_follow(&produced, &staged)
                     .map_err(|e| BuildError::io("copying staged output", e))?;
             }
-            Err(e) => return Err(BuildError::io("staging output", e)),
+            Err(e) => return Err(Box::new(BuildError::io("staging output", e))),
         }
 
         // Canonicalize permissions (0o555/0o444) and mtime (1).
@@ -246,20 +246,20 @@ pub fn verify_and_publish_outputs(
                     let meta = fs::symlink_metadata(&staged)
                         .map_err(|e| BuildError::io("stat flat output", e))?;
                     if !meta.is_file() || meta.mode() & 0o100 != 0 {
-                        return Err(BuildError::InvalidOutput {
+                        return Err(Box::new(BuildError::InvalidOutput {
                             drv_path: drv_path.clone(),
                             output: out_name.clone(),
                             reason: "flat output must be a non-executable regular file".into(),
-                        });
+                        }));
                     }
                     let start = nar::FLAT_CONTENTS_OFFSET;
                     Some((algorithm, start..start + meta.len()))
                 }
                 other => {
-                    return Err(BuildError::UnsupportedDerivation {
+                    return Err(Box::new(BuildError::UnsupportedDerivation {
                         drv_path: drv_path.clone(),
                         reason: format!("unsupported fixed-output ingestion method '{other}'"),
-                    })
+                    }))
                 }
             }
         } else {
@@ -276,11 +276,11 @@ pub fn verify_and_publish_outputs(
                 || disallowed_refs.as_ref().is_some_and(|set| set.contains(r))
                 || allowed_refs.as_ref().is_some_and(|set| !set.contains(r))
             {
-                return Err(BuildError::DisallowedReference {
+                return Err(Box::new(BuildError::DisallowedReference {
                     drv_path: drv_path.clone(),
                     output: out_name.clone(),
                     reference: r.clone(),
-                });
+                }));
             }
         }
         let mut ca = None;
@@ -295,12 +295,12 @@ pub fn verify_and_publish_outputs(
                 }
             })?;
             if actual != expected {
-                return Err(BuildError::OutputHashMismatch {
+                return Err(Box::new(BuildError::OutputHashMismatch {
                     drv_path: drv_path.clone(),
                     output: out_name.clone(),
-                    expected: expected.to_sri().into(),
-                    actual: actual.to_sri().into(),
-                });
+                    expected: expected.to_sri(),
+                    actual: actual.to_sri(),
+                }));
             }
             ca = Some(nix_rs_store::ContentAddress::new(
                 fixed.algo.method,
@@ -331,11 +331,11 @@ pub fn verify_and_publish_outputs(
             let existing = hash_nar_with_size(&dest)
                 .map_err(|e| BuildError::io("checking existing store output", e))?;
             if existing != (out.info.nar_hash, out.info.nar_size) {
-                return Err(BuildError::InvalidOutput {
+                return Err(Box::new(BuildError::InvalidOutput {
                     drv_path: drv_path.clone(),
                     output: out.name,
                     reason: format!("rebuilt output differs from existing '{}'", dest.display()),
-                });
+                }));
             }
             if let Some(info) = store.query_built_info(&out.info.path) {
                 if (info.nar_hash, info.nar_size) == existing {
@@ -378,10 +378,10 @@ fn parse_ref_policy(
         } else if let Some(p) = drv.outputs.get(token).and_then(DrvOutput::fixed_path) {
             set.insert(p.clone());
         } else {
-            return Err(BuildError::UnsupportedDerivation {
+            return Err(Box::new(BuildError::UnsupportedDerivation {
                 drv_path: drv_path.clone(),
                 reason: format!("unknown {} entry '{token}'", String::from_utf8_lossy(key)),
-            });
+            }));
         }
     }
     Ok(Some(set))
@@ -435,16 +435,16 @@ fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<bool> {
         match renameat_with(CWD, staged, CWD, dest, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::EXIST) => Ok(false),
-            Err(err) => Err(BuildError::io(
+            Err(err) => Err(Box::new(BuildError::io(
                 format!("publishing '{}'", dest.display()),
                 err.into(),
-            )),
+            ))),
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    Err(BuildError::Store(
+    Err(Box::new(BuildError::Store(
         "exclusive rename unavailable on this platform".into(),
-    ))
+    )))
 }
 
 /// Canonicalize permissions (`0o444`/`0o555`, stripping SUID/SGID/write bits) and

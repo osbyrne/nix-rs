@@ -190,35 +190,37 @@ pub fn run_builder(
     req: &SandboxRequest<'_>,
 ) -> BuildResult<SandboxOutcome> {
     if req.drv.builder.starts_with(b"builtin:") {
-        return Err(BuildError::UnsupportedDerivation {
+        return Err(Box::new(BuildError::UnsupportedDerivation {
             drv_path: req.drv_path.clone(),
             reason: format!(
                 "builtin builder '{}' is not yet supported in local sandbox",
                 String::from_utf8_lossy(&req.drv.builder)
             ),
-        });
+        }));
     }
 
     match config.mode {
         #[cfg(target_os = "linux")]
         SandboxMode::LinuxNamespaces => linux::run_in_linux_sandbox(config, req),
         #[cfg(not(target_os = "linux"))]
-        SandboxMode::LinuxNamespaces => Err(BuildError::SandboxSetup {
+        SandboxMode::LinuxNamespaces => Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: "Linux namespace sandbox is only supported on Linux".into(),
-        }),
+        })),
         #[cfg(target_os = "macos")]
         SandboxMode::DarwinSeatbelt => run_staged(config, req, |root| {
-            macos::command(config, req, root).map_err(|e| BuildError::SandboxSetup {
-                drv_path: req.drv_path.clone(),
-                reason: format!("preparing Seatbelt sandbox: {e}"),
+            macos::command(config, req, root).map_err(|e| {
+                Box::new(BuildError::SandboxSetup {
+                    drv_path: req.drv_path.clone(),
+                    reason: format!("preparing Seatbelt sandbox: {e}"),
+                })
             })
         }),
         #[cfg(not(target_os = "macos"))]
-        SandboxMode::DarwinSeatbelt => Err(BuildError::SandboxSetup {
+        SandboxMode::DarwinSeatbelt => Err(Box::new(BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: "Seatbelt sandbox is only supported on macOS".into(),
-        }),
+        })),
         SandboxMode::Disabled => run_staged(config, req, |_| {
             Ok(Command::new(OsStr::from_bytes(&req.drv.builder)))
         }),
@@ -380,9 +382,9 @@ fn prepare_build_env(
     vars.insert(b"NIX_LOG_FD".to_vec(), b"2".to_vec());
     for (key, value) in &vars {
         if key.is_empty() || key.contains(&b'=') || key.contains(&0) || value.contains(&0) {
-            return Err(invalid(
+            return Err(Box::new(invalid(
                 "invalid builder environment key or NUL in value".into(),
-            ));
+            )));
         }
     }
     let args = drv
@@ -565,12 +567,12 @@ fn run_staged(
         if config.keep_failed {
             temp.keep();
         }
-        return Err(BuildError::BuilderFailed {
+        return Err(Box::new(BuildError::BuilderFailed {
             drv_path: req.drv_path.clone(),
             exit_code: status.exit_status(),
             signal: status.terminating_signal(),
             log,
-        });
+        }));
     }
 
     Ok(SandboxOutcome {
@@ -657,7 +659,7 @@ fn nonblocking(fd: impl AsFd) -> BuildResult<()> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     fcntl_getfl(&fd)
         .and_then(|flags| fcntl_setfl(fd, flags | OFlags::NONBLOCK))
-        .map_err(|e| BuildError::io("setting nonblocking pipe", e.into()))
+        .map_err(|e| Box::new(BuildError::io("setting nonblocking pipe", e.into())))
 }
 
 fn kill_and_reap(pid: Pid) {
@@ -709,14 +711,17 @@ fn monitor(
                 if e != Errno::CHILD {
                     kill_and_reap(pid);
                 }
-                return Err(BuildError::io("waiting for sandbox process", e.into()));
+                return Err(Box::new(BuildError::io(
+                    "waiting for sandbox process",
+                    e.into(),
+                )));
             }
         }
         if req.cancel.load(Ordering::Acquire) {
             kill_and_reap(pid);
-            return Err(BuildError::Cancelled {
+            return Err(Box::new(BuildError::Cancelled {
                 drv_path: req.drv_path.clone(),
-            });
+            }));
         }
 
         // Cancellation is an atomic flag without a wakeup fd. Bound its
@@ -734,12 +739,12 @@ fn monitor(
                 if age >= limit {
                     kill_and_reap(pid);
                     let _ = log.drain(pipe, 256);
-                    return Err(BuildError::TimedOut {
+                    return Err(Box::new(BuildError::TimedOut {
                         drv_path: req.drv_path.clone(),
                         timeout: limit,
                         silent,
                         log: log.finish(),
-                    });
+                    }));
                 }
                 sleep = sleep.min(limit - age);
             }
@@ -759,7 +764,10 @@ fn monitor(
             Ok(_) | Err(Errno::INTR) => {}
             Err(e) => {
                 kill_and_reap(pid);
-                return Err(BuildError::io("polling sandbox process", e.into()));
+                return Err(Box::new(BuildError::io(
+                    "polling sandbox process",
+                    e.into(),
+                )));
             }
         }
     }

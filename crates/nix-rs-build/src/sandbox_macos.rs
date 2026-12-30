@@ -354,7 +354,7 @@ mod tests {
             }
             assert!(matches!(
                 super::super::run_builder(&config, &req),
-                Err(crate::BuildError::SandboxSetup { .. })
+                Err(e) if matches!(*e, crate::BuildError::SandboxSetup { .. })
             ));
         });
     }

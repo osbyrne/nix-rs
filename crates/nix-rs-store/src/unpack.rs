@@ -4,6 +4,7 @@
 mod files;
 mod share;
 
+use crate::gc::remove_path_force;
 use crate::NarInfo;
 use files::{write_files, FileJob};
 use nix_rs_core::nar::{self, Event};
@@ -14,9 +15,48 @@ use std::io::{self, BufReader, Read};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-const BLOCK: usize = 128 * 1024;
+pub(super) const BLOCK: usize = 128 * 1024;
+const MAX_POOLED_BUFFERS: usize = 24;
+
+/// Lock-light recycling pool of `BLOCK`-sized (`128 KiB`) byte buffers shared
+/// across the decompressor, NAR reader, and file writer threads to eliminate
+/// steady-state 128 KiB allocations and OS page-fault overhead.
+pub(super) struct BufPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufPool {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            free: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS)),
+        })
+    }
+
+    pub(super) fn take(&self, len: usize) -> Vec<u8> {
+        let mut buf = self
+            .free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(BLOCK.max(len)));
+        buf.resize(len, 0);
+        buf
+    }
+
+    pub(super) fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > BLOCK * 2 {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_BUFFERS {
+            guard.push(buf);
+        }
+    }
+}
 
 /// Sharing policy for equal regular files with the same executable bit.
 /// Sharing is confined to this import. Unsupported operations fall back to
@@ -38,6 +78,9 @@ fn invalid(message: &'static str) -> io::Error {
 /// directory, using the base name from verified metadata. Never replaces an
 /// existing object. The caller handles store DB registration and references.
 ///
+/// Unpacked directories are sealed to `0o555` in post-order after all file
+/// writes complete.
+///
 /// This is a blocking operation. On an async runtime use a blocking worker
 /// and a reader with an appropriate transport timeout.
 pub fn unpack_nar(
@@ -55,31 +98,57 @@ pub fn unpack_nar(
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(store_dir)?;
     let root = stage.path().join("root");
+    let pool = BufPool::new();
 
-    thread::scope(|scope| {
+    let dirs_to_seal = thread::scope(|scope| {
         let (tx, rx) = sync_channel(4);
-        let decoder =
-            thread::Builder::new().spawn_scoped(scope, move || decompress(input, info, tx))?;
+        let dec_pool = Arc::clone(&pool);
+        let decoder = thread::Builder::new()
+            .spawn_scoped(scope, move || decompress(input, info, tx, &dec_pool))?;
         let mut reader = Blocks {
             rx,
+            pool: Arc::clone(&pool),
             current: Vec::new(),
             offset: 0,
             hash: Context::new(&SHA256),
         };
-        let result = restore(&mut reader, &root, dedup);
+        let result = restore(&mut reader, &root, dedup, &pool);
         // Release a producer blocked on a full queue after a parse/disk error.
-        drop(reader.rx);
+        let hash = reader.finish();
         decoder
             .join()
             .map_err(|_| io::Error::other("NAR decoder panicked"))??;
-        result?;
-        if reader.hash.finish().as_ref() != info.nar_hash.as_bytes() {
+        let dirs = result?;
+        if hash.finish().as_ref() != info.nar_hash.as_bytes() {
             return Err(invalid("NarHash mismatch"));
         }
-        Ok::<_, io::Error>(())
+        Ok::<_, io::Error>(dirs)
     })?;
 
-    renameat_with(CWD, &root, CWD, &destination, RenameFlags::NOREPLACE)?;
+    // Post-order chmod 0o555 on all unpacked subdirectories BEFORE publication.
+    // The top-level `root` directory itself is sealed right after `renameat_with`
+    // because moving a directory across parents on Linux updates its `..` entry,
+    // which requires write permission on `root`.
+    let mut root_is_dir = false;
+    for dir in dirs_to_seal {
+        if dir == root {
+            root_is_dir = true;
+            continue;
+        }
+        if let Err(err) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)) {
+            let _ = remove_path_force(&root);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = renameat_with(CWD, &root, CWD, &destination, RenameFlags::NOREPLACE) {
+        // Ensure TempDir::drop can remove sealed 0o555 staged directories cleanly.
+        let _ = remove_path_force(&root);
+        return Err(err.into());
+    }
+    if root_is_dir {
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o555))?;
+    }
     Ok(destination)
 }
 
@@ -102,7 +171,12 @@ impl<R: Read> Read for Transport<R> {
     }
 }
 
-fn decompress(input: impl Read, info: &NarInfo, tx: SyncSender<Vec<u8>>) -> io::Result<()> {
+fn decompress(
+    input: impl Read,
+    info: &NarInfo,
+    tx: SyncSender<Vec<u8>>,
+    pool: &BufPool,
+) -> io::Result<()> {
     let mut transport = Transport {
         inner: input,
         size: 0,
@@ -134,7 +208,8 @@ fn decompress(input: impl Read, info: &NarInfo, tx: SyncSender<Vec<u8>>) -> io::
     // checksum or trailing compressed garbage must fail the import.
     let mut remaining = info.nar_size;
     while remaining > 0 {
-        let mut block = vec![0; remaining.min(BLOCK as u64) as usize];
+        let take_len = remaining.min(BLOCK as u64) as usize;
+        let mut block = pool.take(take_len);
         decoder.read_exact(&mut block)?;
         remaining -= block.len() as u64;
         if tx.send(block).is_err() {
@@ -160,15 +235,28 @@ fn decompress(input: impl Read, info: &NarInfo, tx: SyncSender<Vec<u8>>) -> io::
 // though the NAR event decoder may read just one byte at a time.
 struct Blocks {
     rx: Receiver<Vec<u8>>,
+    pool: Arc<BufPool>,
     current: Vec<u8>,
     offset: usize,
     hash: Context,
 }
 
+impl Blocks {
+    fn finish(mut self) -> Context {
+        let buf = std::mem::take(&mut self.current);
+        self.pool.recycle(buf);
+        drop(self.rx);
+        self.hash
+    }
+}
+
 impl Read for Blocks {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.offset == self.current.len() && !buf.is_empty() {
+            let old = std::mem::take(&mut self.current);
+            self.pool.recycle(old);
             let Ok(block) = self.rx.recv() else {
+                self.offset = 0;
                 return Ok(0);
             };
             self.hash.update(&block);
@@ -181,18 +269,30 @@ impl Read for Blocks {
     }
 }
 
-fn restore(input: &mut dyn Read, root: &Path, dedup: Deduplication) -> io::Result<()> {
+fn restore(
+    input: &mut dyn Read,
+    root: &Path,
+    dedup: Deduplication,
+    pool: &Arc<BufPool>,
+) -> io::Result<Vec<PathBuf>> {
     thread::scope(|scope| {
         let (a, rx_a) = sync_channel(8);
         let (b, rx_b) = sync_channel(8);
         // A private clone destination per worker, outside the NAR namespace.
-        let stage = root.parent().expect("restore root is inside a staging directory");
-        let first = thread::Builder::new()
-            .spawn_scoped(scope, move || write_files(rx_a, dedup, &stage.join("share-a")))?;
-        let second = thread::Builder::new()
-            .spawn_scoped(scope, move || write_files(rx_b, dedup, &stage.join("share-b")))?;
+        let stage = root
+            .parent()
+            .expect("restore root is inside a staging directory");
+        let pool_a = Arc::clone(pool);
+        let pool_b = Arc::clone(pool);
+        let first = thread::Builder::new().spawn_scoped(scope, move || {
+            write_files(rx_a, dedup, &stage.join("share-a"), &pool_a)
+        })?;
+        let second = thread::Builder::new().spawn_scoped(scope, move || {
+            write_files(rx_b, dedup, &stage.join("share-b"), &pool_b)
+        })?;
         let writers = [a, b];
         let mut path = root.to_path_buf();
+        let mut dirs_post_order = Vec::new();
         let result = nar::decode(input, |event| {
             match event {
                 Event::Directory => {
@@ -203,14 +303,17 @@ fn restore(input: &mut dyn Read, root: &Path, dedup: Deduplication) -> io::Resul
                     path.push(name);
                     return Ok(());
                 }
-                Event::EndDirectory => {}
+                Event::EndDirectory => {
+                    // Post-order: deepest directories recorded before their parents.
+                    dirs_post_order.push(path.clone());
+                }
                 Event::Symlink(target) => symlink(target, &path)?,
                 Event::Regular {
                     executable,
                     size,
                     contents,
                 } => {
-                    FileJob::queue(&writers, &path, executable, size, contents)?;
+                    FileJob::queue(&writers, &path, executable, size, contents, pool)?;
                 }
             }
             path.pop();
@@ -222,6 +325,7 @@ fn restore(input: &mut dyn Read, root: &Path, dedup: Deduplication) -> io::Resul
                 .join()
                 .map_err(|_| io::Error::other("NAR writer panicked"))??;
         }
-        result
+        result?;
+        Ok(dirs_post_order)
     })
 }

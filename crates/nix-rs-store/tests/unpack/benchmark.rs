@@ -73,7 +73,7 @@ fn peak_kib() -> i64 {
 
 fn sample(mode: &str) -> io::Result<()> {
     let mut meta = info(&[], &env::var("CODEC").unwrap());
-    meta.nar_hash = StoreHash::parse(&env::var("NAR_HASH").unwrap()).unwrap();
+    meta.nar_hash = Hash::parse_nix(None, &env::var("NAR_HASH").unwrap()).unwrap();
     meta.nar_size = env::var("NAR_SIZE").unwrap().parse().unwrap();
     let input = File::open(env::var_os("ARCHIVE").unwrap())?;
     let store = tempdir()?;

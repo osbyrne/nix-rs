@@ -1,33 +1,42 @@
 //! Native `nix-rs copy` engine supporting local stores, `file://` binary caches,
-//! HTTP(S) binary caches (GET pull and PUT push), and `ssh://` / `ssh-ng://`
-//! remote stores via the Nix `nix-store --serve` wire protocol.
+//! HTTP(S) binary caches (GET pull, concurrent PUT push, and direct cache-to-cache
+//! blob copy), and `ssh://` / `ssh-ng://` remote stores via the Nix
+//! `nix-store --serve` wire protocol.
 
+use crate::gc::remove_path_force;
+use crate::layout::StoreLayout;
 use crate::narinfo::compute_fingerprint;
 use crate::ssh_serve::{
-    decode_nar_and_hash, open_or_init_store_db, register_valid_paths_in_sqlite, ServeClient,
-    SshOptions, SshServeSession,
+    decode_nar_and_hash_with_limits, ServeClient, ServeLimits, SshOptions, SshServeSession,
 };
+use crate::util::{hex_nibble, publish_noclobber, verify_on_disk_nar};
 use crate::{
     topo_sort_paths, unpack_nar, Deduplication, LocalStoreReader, NarInfo, NarInfoClient,
-    NarInfoConfig, NarInfoHit, SecretKey, StoreConfig, StoreHash, TrustedKey, ValidPathInfo,
+    NarInfoConfig, NarInfoHit, SecretKey, StoreConfig, TrustedKey, ValidPathInfo,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri};
-use hyper_rustls::HttpsConnectorBuilder;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::{TokioExecutor, TokioTimer},
 };
 use nix_rs_core::{nar, Hash, StorePath, DEFAULT_STORE_DIR};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+const PIPE_CHUNK: usize = 128 * 1024;
+const PIPE_SLOTS: usize = 4;
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// NAR compression algorithm for binary cache writes (`file://` and `http(s)://`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -68,8 +77,9 @@ impl CopyCompression {
 
     fn compress(self, nar_bytes: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Self::Zstd => zstd::encode_all(nar_bytes, 3)
-                .map_err(|e| format!("zstd compressing NAR: {e}")),
+            Self::Zstd => {
+                zstd::encode_all(nar_bytes, 3).map_err(|e| format!("zstd compressing NAR: {e}"))
+            }
             Self::Xz => {
                 let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 6);
                 encoder
@@ -289,19 +299,17 @@ impl StoreEndpoint {
         Err(format!("unsupported store URI '{raw}' for native copy"))
     }
 
-    fn local_paths(&self) -> Option<(PathBuf, PathBuf, String)> {
+    fn local_layout(&self) -> Option<StoreLayout> {
         if let Self::Local { root, store_dir } = self {
-            let (phys, db) = match root {
-                Some(r) => {
-                    let rel = store_dir.trim_start_matches('/');
-                    (r.join(rel), r.join("nix/var/nix/db/db.sqlite"))
-                }
+            Some(match root {
+                Some(r) => StoreLayout::with_root(r, Some(store_dir.clone())),
                 None => {
-                    let cfg = StoreConfig::from_env();
-                    (PathBuf::from(store_dir), cfg.db_path)
+                    let mut l = StoreLayout::from_env();
+                    l.store_dir = store_dir.clone();
+                    l.physical_store_dir = PathBuf::from(store_dir);
+                    l
                 }
-            };
-            Some((phys, db, store_dir.clone()))
+            })
         } else {
             None
         }
@@ -335,7 +343,7 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
@@ -345,15 +353,6 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn parse_ssh_authority(authority: &str) -> Result<(String, Option<u16>), String> {
@@ -411,6 +410,8 @@ pub struct CopyConfig {
     pub deduplication: Deduplication,
     /// Maximum concurrent HTTP transfers.
     pub concurrency: usize,
+    /// Per-request HTTP timeout (used for HEAD/GET/PUT on binary caches).
+    pub request_timeout: Duration,
     /// Optional explicit SSH binary path (defaults to `NIX_RS_SSH` or `"ssh"`).
     pub ssh_program: Option<String>,
 }
@@ -427,6 +428,7 @@ impl CopyConfig {
             trusted_keys: Vec::new(),
             deduplication: Deduplication::default(),
             concurrency: 16,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             ssh_program: None,
         }
     }
@@ -466,6 +468,11 @@ pub fn copy_paths(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport
         (StoreEndpoint::Local { .. }, StoreEndpoint::HttpBinaryCache { .. }) => {
             copy_local_to_http_cache(config, roots)
         }
+        // Direct cache-to-cache compressed blob transfers (no local unpack/re-encode!).
+        (
+            StoreEndpoint::FileBinaryCache { .. } | StoreEndpoint::HttpBinaryCache { .. },
+            StoreEndpoint::FileBinaryCache { .. } | StoreEndpoint::HttpBinaryCache { .. },
+        ) => copy_cache_to_cache(config, roots),
         (StoreEndpoint::Local { .. }, StoreEndpoint::Unix(_) | StoreEndpoint::Ssh { .. }) => {
             copy_serve(config, roots, true)
         }
@@ -473,7 +480,7 @@ pub fn copy_paths(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport
             copy_serve(config, roots, false)
         }
         _ => {
-            // General N×N bridge (e.g. HTTP -> file://, SSH -> HTTP, SSH -> SSH):
+            // General N×N bridge (e.g. SSH -> HTTP, SSH -> SSH):
             // stage through a temporary local store and push to destination.
             let stage = tempfile::Builder::new()
                 .prefix("nix-rs-copy-stage-")
@@ -496,11 +503,10 @@ pub fn copy_paths(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport
 
 /// Enumerate all valid paths in a local source store (used by `nix-rs copy --all`).
 pub fn query_all_local_paths(endpoint: &StoreEndpoint) -> Result<Vec<StorePath>, String> {
-    let (_, db_path, store_dir) = endpoint
-        .local_paths()
+    let layout = endpoint
+        .local_layout()
         .ok_or("--all is currently supported only when --from is a local store")?;
-    let reader = LocalStoreReader::open(StoreConfig::new(store_dir, db_path))
-        .map_err(|e| e.to_string())?;
+    let reader = layout.open_reader().map_err(|e| e.to_string())?;
     let all = reader.query_all_valid_paths().map_err(|e| e.to_string())?;
     Ok(all.into_iter().collect())
 }
@@ -509,12 +515,11 @@ fn load_local_source_graph(
     endpoint: &StoreEndpoint,
     roots: &[StorePath],
     recursive: bool,
-) -> Result<(PathBuf, Vec<StorePath>, BTreeMap<StorePath, ValidPathInfo>), String> {
-    let (src_phys, src_db, store_dir) = endpoint
-        .local_paths()
+) -> Result<(StoreLayout, Vec<StorePath>, BTreeMap<StorePath, ValidPathInfo>), String> {
+    let layout = endpoint
+        .local_layout()
         .ok_or("expected local source store")?;
-    let reader = LocalStoreReader::open(StoreConfig::new(&store_dir, &src_db))
-        .map_err(|e| e.to_string())?;
+    let reader = layout.open_reader().map_err(|e| e.to_string())?;
     let infos = if recursive {
         reader.query_closure(roots).map_err(|e| e.to_string())?
     } else {
@@ -526,23 +531,19 @@ fn load_local_source_graph(
         }
     }
     let ordered = topo_sort_paths(&infos);
-    Ok((src_phys, ordered, infos))
+    Ok((layout, ordered, infos))
 }
 
-fn query_local_existing(
-    dst_phys: &Path,
-    dst_db: &Path,
-    store_dir: &str,
-    candidates: &[StorePath],
-) -> BTreeSet<StorePath> {
+fn query_local_existing(layout: &StoreLayout, candidates: &[StorePath]) -> BTreeSet<StorePath> {
     let mut existing = BTreeSet::new();
-    if !dst_db.exists() {
+    let db_path = layout.db_path();
+    if !db_path.exists() {
         return existing;
     }
-    if let Ok(reader) = LocalStoreReader::open(StoreConfig::new(store_dir, dst_db)) {
+    if let Ok(reader) = LocalStoreReader::open(StoreConfig::new(&layout.store_dir, &db_path)) {
         if let Ok(infos) = reader.query_path_infos(candidates) {
             for sp in infos.into_keys() {
-                if fs::symlink_metadata(dst_phys.join(sp.base_name())).is_ok() {
+                if fs::symlink_metadata(layout.physical_path(&sp)).is_ok() {
                     existing.insert(sp);
                 }
             }
@@ -552,16 +553,21 @@ fn query_local_existing(
 }
 
 fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport, String> {
-    let (src_phys, ordered, infos) =
+    let (src_layout, ordered, infos) =
         load_local_source_graph(&config.from, roots, config.recursive)?;
-    let (dst_phys, dst_db, dst_store_dir) = config
+    let dst_layout = config
         .to
-        .local_paths()
+        .local_layout()
         .ok_or("expected local destination store")?;
 
-    fs::create_dir_all(&dst_phys)
-        .map_err(|e| format!("creating destination store '{}': {e}", dst_phys.display()))?;
-    let existing = query_local_existing(&dst_phys, &dst_db, &dst_store_dir, &ordered);
+    let _gc_lock = dst_layout.lock_shared().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dst_layout.physical_store_dir).map_err(|e| {
+        format!(
+            "creating destination store '{}': {e}",
+            dst_layout.physical_store_dir.display()
+        )
+    })?;
+    let existing = query_local_existing(&dst_layout, &ordered);
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();
@@ -572,7 +578,7 @@ fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
             continue;
         }
         let info = &infos[&sp];
-        let src_path = src_phys.join(sp.base_name());
+        let src_path = src_layout.physical_path(&sp);
         if fs::symlink_metadata(&src_path).is_err() {
             return Err(format!(
                 "source store path '{}' is missing on disk at '{}'",
@@ -581,11 +587,23 @@ fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
             ));
         }
 
-        let dst_path = dst_phys.join(sp.base_name());
-        if fs::symlink_metadata(&dst_path).is_err() {
+        let dst_path = dst_layout.physical_path(&sp);
+        let mut effective_info = info.clone();
+        if fs::symlink_metadata(&dst_path).is_ok() {
+            // Destination already exists on disk (unregistered): verify NAR hash before registering!
+            let (actual_hash, actual_size) = verify_on_disk_nar(
+                &dst_path,
+                Some(info.nar_hash),
+                (info.nar_size > 0).then_some(info.nar_size),
+            )?;
+            if effective_info.nar_size == 0 {
+                effective_info.nar_size = actual_size;
+            }
+            effective_info.nar_hash = actual_hash;
+        } else {
             let nar_info = NarInfo {
                 path: sp.clone(),
-                nar_hash: info.nar_hash.clone(),
+                nar_hash: info.nar_hash,
                 nar_size: info.nar_size,
                 references: info.references.clone(),
                 url: String::new(),
@@ -593,42 +611,237 @@ fn copy_local_to_local(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyR
                 file_hash: None,
                 file_size: None,
                 deriver: info.deriver.clone(),
-                ca: info.ca.clone(),
+                ca: info.ca,
                 signature: info.signatures.iter().next().cloned().unwrap_or_default(),
             };
-            stream_local_nar_to_unpack(&src_path, &nar_info, &dst_phys, config.deduplication)?;
+            let unpacked_size = stream_local_nar_to_unpack(
+                &src_path,
+                &nar_info,
+                &dst_layout.physical_store_dir,
+                config.deduplication,
+            )?;
+            if effective_info.nar_size == 0 {
+                effective_info.nar_size = unpacked_size;
+            }
         }
 
-        report.bytes_transferred = report.bytes_transferred.saturating_add(info.nar_size);
+        report.bytes_transferred = report
+            .bytes_transferred
+            .saturating_add(effective_info.nar_size);
         report.copied_paths.push(sp.clone());
-        newly_copied.push(info.clone());
+        newly_copied.push(effective_info);
     }
 
     if !newly_copied.is_empty() {
-        let mut conn = open_or_init_store_db(&dst_db)?;
-        register_valid_paths_in_sqlite(&mut conn, &newly_copied)?;
+        let mut writer = dst_layout.open_writer().map_err(|e| e.to_string())?;
+        writer
+            .register_valid_paths(&newly_copied)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(report)
 }
 
+/// Bounded in-process pipe backed by a fixed pool of `PIPE_SLOTS` × `PIPE_CHUNK`
+/// recycled buffers so `nar::encode` streams straight into `unpack_nar` or
+/// `nar::decode_one` with O(1) RAM (<= 512 KiB) and zero full-NAR buffering.
+struct PipeWriter {
+    tx: SyncSender<Vec<u8>>,
+    recycle_rx: Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl PipeWriter {
+    fn new(tx: SyncSender<Vec<u8>>, recycle_rx: Receiver<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            recycle_rx,
+            buf: Vec::with_capacity(PIPE_CHUNK),
+        }
+    }
+
+    fn flush_chunk(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let next = self
+            .recycle_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(PIPE_CHUNK));
+        let full = std::mem::replace(&mut self.buf, next);
+        self.tx
+            .send(full)
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            let space = PIPE_CHUNK.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_chunk()?;
+                continue;
+            }
+            let take = space.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() >= PIPE_CHUNK {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_chunk()
+    }
+}
+
+struct PipeReader {
+    rx: Receiver<Vec<u8>>,
+    recycle_tx: SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl PipeReader {
+    fn new(rx: Receiver<Vec<u8>>, recycle_tx: SyncSender<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            recycle_tx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            let mut old = std::mem::take(&mut self.buf);
+            if old.capacity() >= PIPE_CHUNK {
+                old.clear();
+                let _ = self.recycle_tx.try_send(old);
+            }
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = &self.buf[self.pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Stream a local store object directly from `src_path` into `dst_store_dir`
+/// over a bounded recycled-buffer pipe without buffering the full NAR in RAM.
 fn stream_local_nar_to_unpack(
     src_path: &Path,
     info: &NarInfo,
     dst_store_dir: &Path,
     dedup: Deduplication,
-) -> Result<(), String> {
-    let mut nar_bytes = Vec::new();
-    nar::encode(src_path, &mut nar_bytes)
-        .map_err(|e| format!("encoding NAR for '{}': {e}", src_path.display()))?;
-    let mut effective = info.clone();
-    if effective.nar_size == 0 {
-        effective.nar_size = nar_bytes.len() as u64;
+) -> Result<u64, String> {
+    let dest = dst_store_dir.join(info.path.base_name());
+    let (data_tx, data_rx) = sync_channel::<Vec<u8>>(PIPE_SLOTS);
+    let (rec_tx, rec_rx) = sync_channel::<Vec<u8>>(PIPE_SLOTS + 2);
+
+    if info.nar_size > 0 && info.nar_hash.algorithm() == "sha256" {
+        let res = thread::scope(|scope| {
+            let encoder = thread::Builder::new()
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    let mut pw = PipeWriter::new(data_tx, rec_rx);
+                    nar::encode(src_path, &mut pw)
+                        .map_err(|e| format!("encoding NAR for '{}': {e}", src_path.display()))?;
+                    pw.flush()
+                        .map_err(|e| format!("flushing NAR pipe for '{}': {e}", src_path.display()))
+                })
+                .map_err(|e| format!("spawning NAR encoder thread: {e}"))?;
+
+            let pr = PipeReader::new(data_rx, rec_tx);
+            let unpack_res = unpack_nar(pr, info, dst_store_dir, dedup);
+            let enc_res = encoder
+                .join()
+                .map_err(|_| "NAR encoder thread panicked".to_owned())?;
+
+            match unpack_res {
+                Ok(_) => {
+                    enc_res?;
+                    Ok(info.nar_size)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Concurrent writer published `dest`: verify its NAR hash!
+                    verify_on_disk_nar(&dest, Some(info.nar_hash), Some(info.nar_size))?;
+                    Ok(info.nar_size)
+                }
+                Err(e) => {
+                    // Prefer surfacing encoder error if it failed first.
+                    enc_res?;
+                    Err(format!("unpacking '{}' into store: {e}", info.path))
+                }
+            }
+        });
+        return res;
     }
-    match unpack_nar(io::Cursor::new(nar_bytes), &effective, dst_store_dir, dedup) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(format!("unpacking '{}' into store: {e}", info.path)),
+
+    // Fallback when `nar_size == 0` (minimal DB entry) or non-SHA256: stream
+    // directly through `decode_nar_and_hash_with_limits` (`nar::decode_one`) over
+    // the same bounded pipe and publish with `renameat_with(..., NOREPLACE)`.
+    let stage = tempfile::Builder::new()
+        .prefix(".nix-rs-local-")
+        .tempdir_in(dst_store_dir)
+        .map_err(|e| format!("creating staging dir: {e}"))?;
+    let staged_root = stage.path().join("root");
+
+    let (actual_hash, actual_size) = thread::scope(|scope| {
+        let encoder = thread::Builder::new()
+            .spawn_scoped(scope, move || -> Result<(), String> {
+                let mut pw = PipeWriter::new(data_tx, rec_rx);
+                nar::encode(src_path, &mut pw)
+                    .map_err(|e| format!("encoding NAR for '{}': {e}", src_path.display()))?;
+                pw.flush()
+                    .map_err(|e| format!("flushing NAR pipe for '{}': {e}", src_path.display()))
+            })
+            .map_err(|e| format!("spawning NAR encoder thread: {e}"))?;
+
+        let mut pr = PipeReader::new(data_rx, rec_tx);
+        let dec_res =
+            decode_nar_and_hash_with_limits(&mut pr, &staged_root, &ServeLimits::default());
+        drop(pr);
+        let enc_res = encoder
+            .join()
+            .map_err(|_| "NAR encoder thread panicked".to_owned())?;
+        let decoded = dec_res?;
+        enc_res?;
+        Ok::<_, String>(decoded)
+    })?;
+
+    if info.nar_hash.algorithm() == "sha256"
+        && info.nar_hash.as_bytes().iter().any(|&b| b != 0)
+        && info.nar_hash != actual_hash
+    {
+        let _ = remove_path_force(&staged_root);
+        return Err(format!("NAR hash mismatch for '{}'", info.path));
+    }
+
+    match publish_noclobber(&staged_root, &dest) {
+        Ok(true) => Ok(actual_size),
+        Ok(false) => {
+            let _ = remove_path_force(&staged_root);
+            verify_on_disk_nar(&dest, Some(actual_hash), Some(actual_size))?;
+            Ok(actual_size)
+        }
+        Err(e) => {
+            let _ = remove_path_force(&staged_root);
+            Err(format!("publishing '{}': {e}", dest.display()))
+        }
     }
 }
 
@@ -641,8 +854,7 @@ fn prepare_cache_nar_and_info(
     let mut nar_bytes = Vec::new();
     nar::encode(src_path, &mut nar_bytes)
         .map_err(|e| format!("encoding NAR for '{}': {e}", src_path.display()))?;
-    let nar_hash_core = Hash::sha256(&nar_bytes);
-    let nar_hash = StoreHash::new("sha256", nar_hash_core.as_bytes().to_vec())?;
+    let nar_hash = Hash::sha256(&nar_bytes);
     let nar_size = nar_bytes.len() as u64;
 
     if info.nar_size > 0 && info.nar_size != nar_size {
@@ -651,13 +863,12 @@ fn prepare_cache_nar_and_info(
             info.path, info.nar_size
         ));
     }
-    if info.nar_hash.algorithm() == "sha256" && info.nar_hash.as_bytes() != nar_hash.as_bytes() {
+    if info.nar_hash.algorithm() == "sha256" && info.nar_hash != nar_hash {
         return Err(format!("NAR hash mismatch for '{}'", info.path));
     }
 
     let compressed = compression.compress(&nar_bytes)?;
-    let file_hash_core = Hash::sha256(&compressed);
-    let file_hash = StoreHash::new("sha256", file_hash_core.as_bytes().to_vec())?;
+    let file_hash = Hash::sha256(&compressed);
     let nar_rel_url = format!("nar/{}{}", file_hash.to_base32(), compression.extension());
 
     let mut sigs: Vec<String> = info.signatures.iter().cloned().collect();
@@ -676,7 +887,7 @@ fn prepare_cache_nar_and_info(
         file_hash: Some(file_hash),
         file_size: Some(compressed.len() as u64),
         deriver: info.deriver.clone(),
-        ca: info.ca.clone(),
+        ca: info.ca,
         signature: String::new(),
     };
 
@@ -701,11 +912,30 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn build_http_client() -> Result<Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>, String> {
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_connect_timeout(Some(Duration::from_secs(10)));
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let https = HttpsConnectorBuilder::new()
+        .with_provider_and_webpki_roots(provider)
+        .map_err(|e| e.to_string())?
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(tcp);
+    let http: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .build(https);
+    Ok(Arc::new(http))
+}
+
 fn copy_local_to_file_cache(
     config: &CopyConfig,
     roots: &[StorePath],
 ) -> Result<CopyReport, String> {
-    let (src_phys, ordered, infos) =
+    let (src_layout, ordered, infos) =
         load_local_source_graph(&config.from, roots, config.recursive)?;
     let StoreEndpoint::FileBinaryCache {
         dir,
@@ -726,7 +956,10 @@ fn copy_local_to_file_cache(
 
     let cache_info_path = dir.join("nix-cache-info");
     if !cache_info_path.exists() {
-        let info_txt = format!("StoreDir: {}\nWantMassQuery: 1\nPriority: 40\n", config.store_dir);
+        let info_txt = format!(
+            "StoreDir: {}\nWantMassQuery: 1\nPriority: 40\n",
+            config.store_dir
+        );
         atomic_write_file(&cache_info_path, info_txt.as_bytes())?;
     }
 
@@ -739,7 +972,7 @@ fn copy_local_to_file_cache(
             continue;
         }
         let info = &infos[&sp];
-        let src_path = src_phys.join(sp.base_name());
+        let src_path = src_layout.physical_path(&sp);
         let (nar_rel_url, compressed, narinfo_text) =
             prepare_cache_nar_and_info(&src_path, info, *compression, signing_key.as_ref())?;
 
@@ -758,26 +991,20 @@ fn copy_local_to_file_cache(
     Ok(report)
 }
 
-fn copy_file_cache_to_local(
-    config: &CopyConfig,
+fn discover_file_cache_closure(
+    dir: &Path,
     roots: &[StorePath],
-) -> Result<CopyReport, String> {
-    let StoreEndpoint::FileBinaryCache { dir, .. } = &config.from else {
-        return Err("expected file binary cache source".into());
-    };
-    let (dst_phys, dst_db, dst_store_dir) = config
-        .to
-        .local_paths()
-        .ok_or("expected local destination store")?;
-
-    if config.check_sigs && config.trusted_keys.is_empty() {
+    recursive: bool,
+    check_sigs: bool,
+    trusted_keys: &[TrustedKey],
+) -> Result<(BTreeMap<StorePath, NarInfo>, BTreeMap<StorePath, ValidPathInfo>), String> {
+    if check_sigs && trusted_keys.is_empty() {
         return Err(
             "no trusted public keys configured for signature verification (pass --trusted-public-keys or --no-check-sigs)"
                 .into(),
         );
     }
 
-    // BFS closure discovery via `<hash>.narinfo`.
     let mut narinfos: BTreeMap<StorePath, NarInfo> = BTreeMap::new();
     let mut graph: BTreeMap<StorePath, ValidPathInfo> = BTreeMap::new();
     let mut queue: VecDeque<StorePath> = roots.iter().cloned().collect();
@@ -791,15 +1018,17 @@ fn copy_file_cache_to_local(
                 dir.display()
             )
         })?;
-        let ni = if config.check_sigs {
-            NarInfo::parse_and_verify(&text, &sp, &config.trusted_keys)
+        let ni = if check_sigs {
+            NarInfo::parse_and_verify(&text, &sp, trusted_keys)
                 .map_err(|e| format!("verifying '{sp}' from '{}': {e}", dir.display()))?
         } else {
             NarInfo::parse_unverified(&text, &sp)
                 .map_err(|e| format!("parsing '{sp}' from '{}': {e}", dir.display()))?
         };
+        // Reject unsigned `NarInfo.url` traversal / absolute / NUL attacks immediately.
+        let _ = ni.validate_file_cache_url()?;
 
-        if config.recursive {
+        if recursive {
             for r in &ni.references {
                 if seen.insert(r.clone()) {
                     queue.push_back(r.clone());
@@ -810,10 +1039,38 @@ fn copy_file_cache_to_local(
         narinfos.insert(sp, ni);
     }
 
+    Ok((narinfos, graph))
+}
+
+fn copy_file_cache_to_local(
+    config: &CopyConfig,
+    roots: &[StorePath],
+) -> Result<CopyReport, String> {
+    let StoreEndpoint::FileBinaryCache { dir, .. } = &config.from else {
+        return Err("expected file binary cache source".into());
+    };
+    let dst_layout = config
+        .to
+        .local_layout()
+        .ok_or("expected local destination store")?;
+
+    let (narinfos, graph) = discover_file_cache_closure(
+        dir,
+        roots,
+        config.recursive,
+        config.check_sigs,
+        &config.trusted_keys,
+    )?;
+
     let ordered = topo_sort_paths(&graph);
-    fs::create_dir_all(&dst_phys)
-        .map_err(|e| format!("creating destination store '{}': {e}", dst_phys.display()))?;
-    let existing = query_local_existing(&dst_phys, &dst_db, &dst_store_dir, &ordered);
+    let _gc_lock = dst_layout.lock_shared().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dst_layout.physical_store_dir).map_err(|e| {
+        format!(
+            "creating destination store '{}': {e}",
+            dst_layout.physical_store_dir.display()
+        )
+    })?;
+    let existing = query_local_existing(&dst_layout, &ordered);
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();
@@ -824,27 +1081,44 @@ fn copy_file_cache_to_local(
             continue;
         }
         let ni = &narinfos[&sp];
-        let nar_file_path = dir.join(ni.url.trim_start_matches('/'));
-        let file = File::open(&nar_file_path).map_err(|e| {
-            format!(
-                "opening NAR '{}' for '{sp}': {e}",
-                nar_file_path.display()
-            )
-        })?;
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(ni.nar_size);
-        match unpack_nar(file, ni, &dst_phys, config.deduplication) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("unpacking '{sp}': {e}")),
+        let rel_url = ni.validate_file_cache_url()?;
+        let nar_file_path = dir.join(&rel_url);
+        let dst_path = dst_layout.physical_path(&sp);
+
+        if fs::symlink_metadata(&dst_path).is_ok() {
+            verify_on_disk_nar(&dst_path, Some(ni.nar_hash), Some(ni.nar_size))?;
+        } else {
+            let file = File::open(&nar_file_path).map_err(|e| {
+                format!(
+                    "opening NAR '{}' for '{sp}': {e}",
+                    nar_file_path.display()
+                )
+            })?;
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(ni.nar_size);
+            match unpack_nar(
+                file,
+                ni,
+                &dst_layout.physical_store_dir,
+                config.deduplication,
+            ) {
+                Ok(_) => {
+                    report.bytes_transferred = report.bytes_transferred.saturating_add(file_len);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    verify_on_disk_nar(&dst_path, Some(ni.nar_hash), Some(ni.nar_size))?;
+                }
+                Err(e) => return Err(format!("unpacking '{sp}': {e}")),
+            }
         }
-        report.bytes_transferred = report.bytes_transferred.saturating_add(file_len);
         report.copied_paths.push(sp.clone());
         newly_copied.push(graph[&sp].clone());
     }
 
     if !newly_copied.is_empty() {
-        let mut conn = open_or_init_store_db(&dst_db)?;
-        register_valid_paths_in_sqlite(&mut conn, &newly_copied)?;
+        let mut writer = dst_layout.open_writer().map_err(|e| e.to_string())?;
+        writer
+            .register_valid_paths(&newly_copied)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(report)
@@ -857,9 +1131,9 @@ fn copy_http_cache_to_local(
     let StoreEndpoint::HttpBinaryCache { base_url, .. } = &config.from else {
         return Err("expected HTTP binary cache source".into());
     };
-    let (dst_phys, dst_db, dst_store_dir) = config
+    let dst_layout = config
         .to
-        .local_paths()
+        .local_layout()
         .ok_or("expected local destination store")?;
 
     let sub_cfg = NarInfoConfig {
@@ -867,6 +1141,7 @@ fn copy_http_cache_to_local(
         trusted_keys: config.trusted_keys.clone(),
         check_sigs: config.check_sigs,
         concurrency: config.concurrency.max(1),
+        request_timeout: config.request_timeout,
         ..Default::default()
     };
     let client = Arc::new(NarInfoClient::new(sub_cfg)?);
@@ -912,9 +1187,14 @@ fn copy_http_cache_to_local(
         .collect();
     let ordered = topo_sort_paths(&graph);
 
-    fs::create_dir_all(&dst_phys)
-        .map_err(|e| format!("creating destination store '{}': {e}", dst_phys.display()))?;
-    let existing = query_local_existing(&dst_phys, &dst_db, &dst_store_dir, &ordered);
+    let _gc_lock = dst_layout.lock_shared().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dst_layout.physical_store_dir).map_err(|e| {
+        format!(
+            "creating destination store '{}': {e}",
+            dst_layout.physical_store_dir.display()
+        )
+    })?;
+    let existing = query_local_existing(&dst_layout, &ordered);
 
     let mut report = CopyReport::default();
     let mut to_download: Vec<StorePath> = Vec::new();
@@ -929,7 +1209,7 @@ fn copy_http_cache_to_local(
     if !to_download.is_empty() {
         let dedup = config.deduplication;
         let concurrency = config.concurrency.max(1);
-        let dst_dir = dst_phys.clone();
+        let dst_dir = dst_layout.physical_store_dir.clone();
 
         rt.block_on(async {
             let mut pending = to_download.iter().cloned();
@@ -939,8 +1219,23 @@ fn copy_http_cache_to_local(
                             hit: NarInfoHit,
                             client: Arc<NarInfoClient>,
                             dir: PathBuf| async move {
-                let res = client.download_and_unpack(&hit, &dir, dedup).await;
-                (sp, hit, res)
+                let dst_path = dir.join(sp.base_name());
+                let existed_before = fs::symlink_metadata(&dst_path).is_ok();
+                let res = if existed_before {
+                    // Already present on disk (unregistered): verify its NAR hash!
+                    let expected_hash = hit.info.nar_hash;
+                    let expected_size = hit.info.nar_size;
+                    tokio::task::spawn_blocking(move || {
+                        verify_on_disk_nar(&dst_path, Some(expected_hash), Some(expected_size))
+                            .map(|_| PathBuf::new())
+                    })
+                    .await
+                    .map_err(|e| format!("verification task panicked: {e}"))
+                    .and_then(|r| r)
+                } else {
+                    client.download_and_unpack(&hit, &dir, dedup).await
+                };
+                (sp, hit, existed_before, res)
             };
 
             for _ in 0..concurrency {
@@ -949,10 +1244,12 @@ fn copy_http_cache_to_local(
                 active.push(spawn_dl(sp, hit, Arc::clone(&client), dst_dir.clone()));
             }
 
-            while let Some((sp, hit, res)) = active.next().await {
+            while let Some((_sp, hit, existed_before, res)) = active.next().await {
                 res?;
-                let bytes = hit.info.file_size.unwrap_or(hit.info.nar_size);
-                report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
+                if !existed_before {
+                    let bytes = hit.info.file_size.unwrap_or(hit.info.nar_size);
+                    report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
+                }
                 if let Some(next_sp) = pending.next() {
                     let next_hit = hits[&next_sp].clone();
                     active.push(spawn_dl(
@@ -962,28 +1259,214 @@ fn copy_http_cache_to_local(
                         dst_dir.clone(),
                     ));
                 }
-                let _ = sp;
             }
             Ok::<_, String>(())
         })?;
 
-        let newly_copied: Vec<ValidPathInfo> = to_download
-            .iter()
-            .map(|sp| graph[sp].clone())
-            .collect();
-        let mut conn = open_or_init_store_db(&dst_db)?;
-        register_valid_paths_in_sqlite(&mut conn, &newly_copied)?;
+        let newly_copied: Vec<ValidPathInfo> =
+            to_download.iter().map(|sp| graph[sp].clone()).collect();
+        let mut writer = dst_layout.open_writer().map_err(|e| e.to_string())?;
+        writer
+            .register_valid_paths(&newly_copied)
+            .map_err(|e| e.to_string())?;
         report.copied_paths = to_download;
     }
 
     Ok(report)
 }
 
+async fn http_head_exists(
+    http: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    uri: &Uri,
+    req_timeout: Duration,
+) -> Result<bool, String> {
+    let head_req = Request::builder()
+        .method(Method::HEAD)
+        .uri(uri.clone())
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| e.to_string())?;
+    let resp = timeout(req_timeout, http.request(head_req))
+        .await
+        .map_err(|_| format!("HEAD '{uri}' timed out"))?
+        .map_err(|e| format!("HEAD '{uri}': {e}"))?;
+    let found = resp.status() == StatusCode::OK;
+    let _ = timeout(req_timeout, resp.into_body().collect()).await;
+    Ok(found)
+}
+
+async fn http_put_bytes(
+    http: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    uri: &Uri,
+    content_type: &'static str,
+    body: Bytes,
+    req_timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(uri.clone())
+        .header("content-type", content_type)
+        .body(Full::new(body))
+        .map_err(|e| e.to_string())?;
+    let resp = timeout(req_timeout, http.request(req))
+        .await
+        .map_err(|_| format!("PUT {label} '{uri}' timed out"))?
+        .map_err(|e| format!("PUT {label} '{uri}': {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "uploading {label} '{uri}' failed: HTTP {}",
+            resp.status()
+        ));
+    }
+    let _ = timeout(req_timeout, resp.into_body().collect()).await;
+    Ok(())
+}
+
+async fn ensure_remote_cache_info(
+    http: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    base_url: &str,
+    store_dir: &str,
+    req_timeout: Duration,
+) -> Result<(), String> {
+    let cache_info_uri: Uri = format!("{base_url}/nix-cache-info")
+        .parse()
+        .map_err(|e| format!("invalid URI: {e}"))?;
+    let head_req = Request::builder()
+        .method(Method::HEAD)
+        .uri(cache_info_uri.clone())
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| e.to_string())?;
+    if let Ok(Ok(resp)) = timeout(req_timeout, http.request(head_req)).await {
+        if resp.status() == StatusCode::NOT_FOUND {
+            let body = format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 40\n");
+            let put_req = Request::builder()
+                .method(Method::PUT)
+                .uri(cache_info_uri)
+                .header("content-type", "text/x-nix-cache-info")
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|e| e.to_string())?;
+            let _ = timeout(req_timeout, http.request(put_req)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Publish `.narinfo` records to an HTTP binary cache concurrently while
+/// preserving topological dependency order (a path's `.narinfo` is only PUT
+/// once all of its in-batch dependencies have been published).
+async fn publish_narinfos_in_topo_waves(
+    http: &Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+    base_url: &str,
+    ordered: &[StorePath],
+    narinfo_texts: &mut HashMap<StorePath, String>,
+    deps_of: &HashMap<StorePath, Vec<StorePath>>,
+    concurrency: usize,
+    req_timeout: Duration,
+) -> Result<(), String> {
+    let to_publish: HashSet<StorePath> = narinfo_texts.keys().cloned().collect();
+    if to_publish.is_empty() {
+        return Ok(());
+    }
+
+    let mut remaining_deps: HashMap<StorePath, usize> = HashMap::with_capacity(to_publish.len());
+    let mut dependents: HashMap<StorePath, Vec<StorePath>> = HashMap::with_capacity(to_publish.len());
+    let mut ready: VecDeque<StorePath> = VecDeque::new();
+
+    for sp in ordered {
+        if !to_publish.contains(sp) {
+            continue;
+        }
+        let mut count = 0usize;
+        if let Some(refs) = deps_of.get(sp) {
+            for r in refs {
+                if r != sp && to_publish.contains(r) {
+                    count += 1;
+                    dependents.entry(r.clone()).or_default().push(sp.clone());
+                }
+            }
+        }
+        remaining_deps.insert(sp.clone(), count);
+        if count == 0 {
+            ready.push_back(sp.clone());
+        }
+    }
+
+    // Handle any mutual cycles in the batch by seeding remaining nodes if `ready` is empty.
+    let mut published = 0usize;
+    let total = to_publish.len();
+    let mut active = FuturesUnordered::new();
+
+    let spawn_put = |sp: StorePath,
+                     text: String,
+                     http: Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+                     base: String| async move {
+        let uri: Uri = format!("{base}/{}.narinfo", sp.hash_part())
+            .parse()
+            .map_err(|e| format!("invalid narinfo URI: {e}"))?;
+        http_put_bytes(
+            &http,
+            &uri,
+            "text/x-nix-narinfo",
+            Bytes::from(text),
+            req_timeout,
+            "narinfo",
+        )
+        .await?;
+        Ok::<StorePath, String>(sp)
+    };
+
+    while published < total {
+        if ready.is_empty() && active.is_empty() {
+            // Break cycle deterministically using topological order.
+            for sp in ordered {
+                if let Some(text) = narinfo_texts.remove(sp) {
+                    active.push(spawn_put(
+                        sp.clone(),
+                        text,
+                        Arc::clone(http),
+                        base_url.to_owned(),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        while active.len() < concurrency {
+            let Some(sp) = ready.pop_front() else { break };
+            if let Some(text) = narinfo_texts.remove(&sp) {
+                active.push(spawn_put(
+                    sp,
+                    text,
+                    Arc::clone(http),
+                    base_url.to_owned(),
+                ));
+            }
+        }
+
+        if let Some(res) = active.next().await {
+            let done_sp = res?;
+            published += 1;
+            if let Some(children) = dependents.get(&done_sp) {
+                for child in children {
+                    if let Some(deg) = remaining_deps.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push_back(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn copy_local_to_http_cache(
     config: &CopyConfig,
     roots: &[StorePath],
 ) -> Result<CopyReport, String> {
-    let (src_phys, ordered, infos) =
+    let (src_layout, ordered, infos) =
         load_local_source_graph(&config.from, roots, config.recursive)?;
     let StoreEndpoint::HttpBinaryCache {
         base_url,
@@ -1007,124 +1490,597 @@ fn copy_local_to_http_cache(
     let base_url = base_url.trim_end_matches('/').to_owned();
     let compression = *compression;
     let concurrency = config.concurrency.max(1);
+    let req_timeout = config.request_timeout;
     let store_dir = config.store_dir.clone();
 
     rt.block_on(async {
-        let mut tcp = HttpConnector::new();
-        tcp.enforce_http(false);
-        tcp.set_connect_timeout(Some(Duration::from_secs(10)));
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let https = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(provider)
-            .map_err(|e| e.to_string())?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(tcp);
-        let http: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .build(https);
-        let http = Arc::new(http);
-        let sem = Arc::new(Semaphore::new(concurrency));
+        let http = build_http_client()?;
+        ensure_remote_cache_info(&http, &base_url, &store_dir, req_timeout).await?;
 
-        // Best-effort ensure `/nix-cache-info` exists on the target binary cache.
-        let cache_info_uri: Uri = format!("{base_url}/nix-cache-info")
-            .parse()
-            .map_err(|e| format!("invalid URI: {e}"))?;
-        let head_req = Request::builder()
-            .method(Method::HEAD)
-            .uri(cache_info_uri.clone())
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| e.to_string())?;
-        if let Ok(resp) = http.request(head_req).await {
-            if resp.status() == StatusCode::NOT_FOUND {
-                let body = format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 40\n");
-                let put_req = Request::builder()
-                    .method(Method::PUT)
-                    .uri(cache_info_uri)
-                    .header("content-type", "text/x-nix-cache-info")
-                    .body(Full::new(Bytes::from(body)))
-                    .map_err(|e| e.to_string())?;
-                let _ = http.request(put_req).await;
+        // Phase 1: Concurrent HEAD checks to skip paths already present on the cache.
+        let mut present: HashSet<StorePath> = HashSet::new();
+        {
+            let mut pending = ordered.iter().cloned();
+            let mut active = FuturesUnordered::new();
+
+            let spawn_head = |sp: StorePath,
+                              http: Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+                              base: String| async move {
+                let uri: Uri = format!("{base}/{}.narinfo", sp.hash_part())
+                    .parse()
+                    .map_err(|e| format!("invalid narinfo URI: {e}"))?;
+                let exists = http_head_exists(&http, &uri, req_timeout).await?;
+                Ok::<(StorePath, bool), String>((sp, exists))
+            };
+
+            for _ in 0..concurrency {
+                let Some(sp) = pending.next() else { break };
+                active.push(spawn_head(sp, Arc::clone(&http), base_url.clone()));
+            }
+            while let Some(res) = active.next().await {
+                let (sp, exists) = res?;
+                if exists {
+                    present.insert(sp);
+                }
+                if let Some(next_sp) = pending.next() {
+                    active.push(spawn_head(next_sp, Arc::clone(&http), base_url.clone()));
+                }
             }
         }
 
         let mut report = CopyReport::default();
+        let mut missing: Vec<StorePath> = Vec::new();
+        for sp in &ordered {
+            if present.contains(sp) {
+                report.skipped_paths.push(sp.clone());
+            } else {
+                missing.push(sp.clone());
+            }
+        }
 
-        // Check presence & upload missing paths in topological order so every
-        // `.narinfo` published has its dependencies already uploaded.
-        for sp in ordered {
-            let _permit = sem.acquire().await.expect("semaphore open");
-            let narinfo_uri: Uri = format!("{base_url}/{}.narinfo", sp.hash_part())
-                .parse()
-                .map_err(|e| format!("invalid narinfo URI: {e}"))?;
-            let head_req = Request::builder()
-                .method(Method::HEAD)
-                .uri(narinfo_uri.clone())
-                .body(Full::new(Bytes::new()))
-                .map_err(|e| e.to_string())?;
-            let head_resp = http
-                .request(head_req)
+        if missing.is_empty() {
+            return Ok(report);
+        }
+
+        // Phase 2: Concurrently encode+compress+sign (on blocking pool) and PUT NAR blobs.
+        let mut narinfo_texts: HashMap<StorePath, String> = HashMap::with_capacity(missing.len());
+        {
+            let mut pending = missing.iter().cloned();
+            let mut active = FuturesUnordered::new();
+
+            let spawn_blob = |sp: StorePath,
+                              src_path: PathBuf,
+                              info: ValidPathInfo,
+                              sk: Option<Arc<SecretKey>>,
+                              http: Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+                              base: String| async move {
+                let (nar_rel_url, compressed, narinfo_text) = tokio::task::spawn_blocking(move || {
+                    prepare_cache_nar_and_info(&src_path, &info, compression, sk.as_deref())
+                })
                 .await
-                .map_err(|e| format!("HEAD '{narinfo_uri}': {e}"))?;
-            if head_resp.status() == StatusCode::OK {
+                .map_err(|e| format!("NAR compression task panicked: {e}"))??;
+                let comp_len = compressed.len() as u64;
+                let nar_uri: Uri = format!("{base}/{nar_rel_url}")
+                    .parse()
+                    .map_err(|e| format!("invalid NAR URI: {e}"))?;
+                http_put_bytes(
+                    &http,
+                    &nar_uri,
+                    "application/octet-stream",
+                    Bytes::from(compressed),
+                    req_timeout,
+                    "NAR",
+                )
+                .await?;
+                Ok::<(StorePath, u64, String), String>((sp, comp_len, narinfo_text))
+            };
+
+            for _ in 0..concurrency {
+                let Some(sp) = pending.next() else { break };
+                let src_path = src_layout.physical_path(&sp);
+                let info = infos[&sp].clone();
+                active.push(spawn_blob(
+                    sp,
+                    src_path,
+                    info,
+                    signing_key.clone(),
+                    Arc::clone(&http),
+                    base_url.clone(),
+                ));
+            }
+            while let Some(res) = active.next().await {
+                let (sp, comp_len, text) = res?;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(comp_len);
+                narinfo_texts.insert(sp, text);
+                if let Some(next_sp) = pending.next() {
+                    let src_path = src_layout.physical_path(&next_sp);
+                    let info = infos[&next_sp].clone();
+                    active.push(spawn_blob(
+                        next_sp,
+                        src_path,
+                        info,
+                        signing_key.clone(),
+                        Arc::clone(&http),
+                        base_url.clone(),
+                    ));
+                }
+            }
+        }
+
+        // Phase 3: Concurrently PUT `.narinfo` records in topological dependency waves.
+        let deps_of: HashMap<StorePath, Vec<StorePath>> = missing
+            .iter()
+            .map(|sp| (sp.clone(), infos[sp].references.iter().cloned().collect()))
+            .collect();
+        publish_narinfos_in_topo_waves(
+            &http,
+            &base_url,
+            &ordered,
+            &mut narinfo_texts,
+            &deps_of,
+            concurrency,
+            req_timeout,
+        )
+        .await?;
+
+        report.copied_paths = missing;
+        Ok(report)
+    })
+}
+
+/// Direct binary-cache-to-binary-cache compressed blob transfer across all
+/// combinations of `file://` and `http(s)://` caches without unpacking to a
+/// staging store or re-encoding NARs.
+fn copy_cache_to_cache(config: &CopyConfig, roots: &[StorePath]) -> Result<CopyReport, String> {
+    let dst_secret_key = match &config.to {
+        StoreEndpoint::FileBinaryCache { secret_key, .. }
+        | StoreEndpoint::HttpBinaryCache { secret_key, .. } => match secret_key {
+            Some(p) => Some(Arc::new(SecretKey::from_file(p)?)),
+            None => None,
+        },
+        _ => return Err("expected binary cache destination".into()),
+    };
+
+    // 1. Discover verified source `.narinfo` closure.
+    let (src_narinfos, src_graph): (BTreeMap<StorePath, NarInfo>, BTreeMap<StorePath, ValidPathInfo>) =
+        match &config.from {
+            StoreEndpoint::FileBinaryCache { dir, .. } => discover_file_cache_closure(
+                dir,
+                roots,
+                config.recursive,
+                config.check_sigs,
+                &config.trusted_keys,
+            )?,
+            StoreEndpoint::HttpBinaryCache { base_url, .. } => {
+                let sub_cfg = NarInfoConfig {
+                    substituters: vec![base_url.clone()],
+                    trusted_keys: config.trusted_keys.clone(),
+                    check_sigs: config.check_sigs,
+                    concurrency: config.concurrency.max(1),
+                    request_timeout: config.request_timeout,
+                    ..Default::default()
+                };
+                let client = Arc::new(NarInfoClient::new(sub_cfg)?);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("starting async runtime for cache copy: {e}"))?;
+                let hits: BTreeMap<StorePath, NarInfo> = rt.block_on(async {
+                    let mut found = BTreeMap::new();
+                    if config.recursive {
+                        let mut stream =
+                            std::pin::pin!(client.lookup_closure(roots.iter().cloned()));
+                        while let Some((sp, res)) = stream.next().await {
+                            match res? {
+                                Some(hit) => {
+                                    // Validate unsigned URL against SSRF immediately.
+                                    let _ = hit.info.resolve_http_url(base_url)?;
+                                    found.insert(sp, (*hit.info).clone());
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "path '{sp}' not found on binary cache '{base_url}'"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let mut stream = std::pin::pin!(client.lookup_many(roots.iter().cloned()));
+                        while let Some((sp, res)) = stream.next().await {
+                            match res? {
+                                Some(hit) => {
+                                    let _ = hit.info.resolve_http_url(base_url)?;
+                                    found.insert(sp, (*hit.info).clone());
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "path '{sp}' not found on binary cache '{base_url}'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok::<_, String>(found)
+                })?;
+                let graph = hits
+                    .iter()
+                    .map(|(sp, ni)| (sp.clone(), narinfo_to_valid_path_info(ni)))
+                    .collect();
+                (hits, graph)
+            }
+            _ => return Err("expected binary cache source".into()),
+        };
+
+    let ordered = topo_sort_paths(&src_graph);
+
+    let verify_blob_and_format_narinfo = |ni: &NarInfo, blob: &[u8]| -> Result<(String, String), String> {
+        if let Some(exp_size) = ni.file_size {
+            if blob.len() as u64 != exp_size {
+                return Err(format!(
+                    "compressed NAR size mismatch for '{}': expected {exp_size}, got {}",
+                    ni.path,
+                    blob.len()
+                ));
+            }
+        }
+        let actual_file_hash = if let Some(exp_hash) = ni.file_hash {
+            let computed = exp_hash.algorithm_kind().hash_bytes(blob);
+            if computed != exp_hash {
+                return Err(format!("compressed NAR FileHash mismatch for '{}'", ni.path));
+            }
+            exp_hash
+        } else {
+            Hash::sha256(blob)
+        };
+
+        let ext = match ni.compression.as_str() {
+            "zstd" | "zst" => ".nar.zst",
+            "xz" => ".nar.xz",
+            "bzip2" | "bz2" => ".nar.bz2",
+            "gzip" | "gz" => ".nar.gz",
+            "none" => ".nar",
+            _ => ".nar",
+        };
+        let dst_rel_url = format!("nar/{}{ext}", actual_file_hash.to_base32());
+        let mut out_ni = ni.clone();
+        out_ni.url = dst_rel_url.clone();
+        out_ni.file_hash = Some(actual_file_hash);
+        out_ni.file_size = Some(blob.len() as u64);
+
+        let mut extra_sigs = Vec::new();
+        if let Some(sk) = &dst_secret_key {
+            let fp = out_ni.fingerprint();
+            extra_sigs.push(sk.sign_fingerprint(&fp));
+        }
+        let narinfo_text = out_ni.to_narinfo_string(&extra_sigs);
+        Ok((dst_rel_url, narinfo_text))
+    };
+
+    // Fast path: FileBinaryCache -> FileBinaryCache (pure local synchronous blob copy).
+    if let (
+        StoreEndpoint::FileBinaryCache { dir: src_dir, .. },
+        StoreEndpoint::FileBinaryCache { dir: dst_dir, .. },
+    ) = (&config.from, &config.to)
+    {
+        fs::create_dir_all(dst_dir.join("nar")).map_err(|e| {
+            format!(
+                "creating binary cache directory '{}': {e}",
+                dst_dir.display()
+            )
+        })?;
+        let cache_info_path = dst_dir.join("nix-cache-info");
+        if !cache_info_path.exists() {
+            let info_txt = format!(
+                "StoreDir: {}\nWantMassQuery: 1\nPriority: 40\n",
+                config.store_dir
+            );
+            atomic_write_file(&cache_info_path, info_txt.as_bytes())?;
+        }
+
+        let mut report = CopyReport::default();
+        for sp in ordered {
+            let dst_ni_path = dst_dir.join(format!("{}.narinfo", sp.hash_part()));
+            if dst_ni_path.exists() {
                 report.skipped_paths.push(sp);
                 continue;
             }
-            let _ = head_resp.into_body().collect().await;
-
-            let info = &infos[&sp];
-            let src_path = src_phys.join(sp.base_name());
-            let (nar_rel_url, compressed, narinfo_text) =
-                prepare_cache_nar_and_info(&src_path, info, compression, signing_key.as_deref())?;
-            let comp_len = compressed.len() as u64;
-
-            // Upload NAR blob first.
-            let nar_uri: Uri = format!("{base_url}/{nar_rel_url}")
-                .parse()
-                .map_err(|e| format!("invalid NAR URI: {e}"))?;
-            let nar_req = Request::builder()
-                .method(Method::PUT)
-                .uri(nar_uri.clone())
-                .header("content-type", "application/octet-stream")
-                .body(Full::new(Bytes::from(compressed)))
-                .map_err(|e| e.to_string())?;
-            let nar_resp = http
-                .request(nar_req)
-                .await
-                .map_err(|e| format!("PUT '{nar_uri}': {e}"))?;
-            if !nar_resp.status().is_success() {
-                return Err(format!(
-                    "uploading NAR '{nar_uri}' failed: HTTP {}",
-                    nar_resp.status()
-                ));
+            let ni = &src_narinfos[&sp];
+            let src_rel = ni.validate_file_cache_url()?;
+            let blob = fs::read(src_dir.join(&src_rel)).map_err(|e| {
+                format!(
+                    "reading NAR blob '{}' for '{sp}': {e}",
+                    src_rel.display()
+                )
+            })?;
+            let (dst_rel_url, narinfo_text) = verify_blob_and_format_narinfo(ni, &blob)?;
+            let dst_blob_path = dst_dir.join(&dst_rel_url);
+            if !dst_blob_path.exists() {
+                atomic_write_file(&dst_blob_path, &blob)?;
             }
-            let _ = nar_resp.into_body().collect().await;
-
-            // Upload `.narinfo` record second so references never dangle.
-            let ni_req = Request::builder()
-                .method(Method::PUT)
-                .uri(narinfo_uri.clone())
-                .header("content-type", "text/x-nix-narinfo")
-                .body(Full::new(Bytes::from(narinfo_text)))
-                .map_err(|e| e.to_string())?;
-            let ni_resp = http
-                .request(ni_req)
-                .await
-                .map_err(|e| format!("PUT '{narinfo_uri}': {e}"))?;
-            if !ni_resp.status().is_success() {
-                return Err(format!(
-                    "uploading narinfo '{narinfo_uri}' failed: HTTP {}",
-                    ni_resp.status()
-                ));
-            }
-            let _ = ni_resp.into_body().collect().await;
-
-            report.bytes_transferred = report.bytes_transferred.saturating_add(comp_len);
+            atomic_write_file(&dst_ni_path, narinfo_text.as_bytes())?;
+            report.bytes_transferred = report
+                .bytes_transferred
+                .saturating_add(blob.len() as u64);
             report.copied_paths.push(sp);
         }
+        return Ok(report);
+    }
 
+    // Async path: at least one side is HTTP(S) (`Http -> File`, `File -> Http`, `Http -> Http`).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting async runtime for cache-to-cache copy: {e}"))?;
+    let concurrency = config.concurrency.max(1);
+    let req_timeout = config.request_timeout;
+
+    rt.block_on(async {
+        let http = build_http_client()?;
+
+        if let StoreEndpoint::FileBinaryCache { dir: dst_dir, .. } = &config.to {
+            fs::create_dir_all(dst_dir.join("nar")).map_err(|e| {
+                format!(
+                    "creating binary cache directory '{}': {e}",
+                    dst_dir.display()
+                )
+            })?;
+            let cache_info_path = dst_dir.join("nix-cache-info");
+            if !cache_info_path.exists() {
+                let info_txt = format!(
+                    "StoreDir: {}\nWantMassQuery: 1\nPriority: 40\n",
+                    config.store_dir
+                );
+                atomic_write_file(&cache_info_path, info_txt.as_bytes())?;
+            }
+        } else if let StoreEndpoint::HttpBinaryCache { base_url, .. } = &config.to {
+            ensure_remote_cache_info(&http, base_url, &config.store_dir, req_timeout).await?;
+        }
+
+        // Check presence on destination.
+        let mut present: HashSet<StorePath> = HashSet::new();
+        match &config.to {
+            StoreEndpoint::FileBinaryCache { dir: dst_dir, .. } => {
+                for sp in &ordered {
+                    if dst_dir.join(format!("{}.narinfo", sp.hash_part())).exists() {
+                        present.insert(sp.clone());
+                    }
+                }
+            }
+            StoreEndpoint::HttpBinaryCache { base_url, .. } => {
+                let mut pending = ordered.iter().cloned();
+                let mut active = FuturesUnordered::new();
+                let base = base_url.trim_end_matches('/').to_owned();
+                let spawn_head = |sp: StorePath,
+                                  http: Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+                                  base: String| async move {
+                    let uri: Uri = format!("{base}/{}.narinfo", sp.hash_part())
+                        .parse()
+                        .map_err(|e| format!("invalid narinfo URI: {e}"))?;
+                    let exists = http_head_exists(&http, &uri, req_timeout).await?;
+                    Ok::<(StorePath, bool), String>((sp, exists))
+                };
+                for _ in 0..concurrency {
+                    let Some(sp) = pending.next() else { break };
+                    active.push(spawn_head(sp, Arc::clone(&http), base.clone()));
+                }
+                while let Some(res) = active.next().await {
+                    let (sp, exists) = res?;
+                    if exists {
+                        present.insert(sp);
+                    }
+                    if let Some(next_sp) = pending.next() {
+                        active.push(spawn_head(next_sp, Arc::clone(&http), base.clone()));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let mut report = CopyReport::default();
+        let mut missing: Vec<StorePath> = Vec::new();
+        for sp in &ordered {
+            if present.contains(sp) {
+                report.skipped_paths.push(sp.clone());
+            } else {
+                missing.push(sp.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(report);
+        }
+
+        // Concurrently fetch/read blobs and write/PUT blobs to destination.
+        let mut narinfo_texts: HashMap<StorePath, String> = HashMap::with_capacity(missing.len());
+        {
+            let mut pending = missing.iter().cloned();
+            let mut active = FuturesUnordered::new();
+
+            let spawn_transfer = |sp: StorePath,
+                                  ni: NarInfo,
+                                  from: StoreEndpoint,
+                                  to: StoreEndpoint,
+                                  http: Arc<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>| async move {
+                    // Fetch raw compressed blob from source cache.
+                    let blob: Bytes = match &from {
+                        StoreEndpoint::FileBinaryCache { dir, .. } => {
+                            let rel = ni.validate_file_cache_url()?;
+                            let path = dir.join(&rel);
+                            let data = tokio::task::spawn_blocking(move || {
+                                fs::read(&path).map_err(|e| {
+                                    format!("reading NAR blob '{}': {e}", path.display())
+                                })
+                            })
+                            .await
+                            .map_err(|e| format!("read task panicked: {e}"))??;
+                            Bytes::from(data)
+                        }
+                        StoreEndpoint::HttpBinaryCache { base_url, .. } => {
+                            let uri = ni.resolve_http_url(base_url)?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri(uri.clone())
+                                .body(Full::new(Bytes::new()))
+                                .map_err(|e| e.to_string())?;
+                            let resp = timeout(req_timeout, http.request(req))
+                                .await
+                                .map_err(|_| format!("GET '{uri}' timed out"))?
+                                .map_err(|e| format!("GET '{uri}': {e}"))?;
+                            if resp.status() != StatusCode::OK {
+                                return Err(format!(
+                                    "fetching NAR blob '{uri}' failed: HTTP {}",
+                                    resp.status()
+                                ));
+                            }
+                            let collected = timeout(req_timeout, resp.into_body().collect())
+                                .await
+                                .map_err(|_| format!("reading body '{uri}' timed out"))?
+                                .map_err(|e| format!("reading body '{uri}': {e}"))?;
+                            collected.to_bytes()
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    // Verify file size/hash and compute destination URL + narinfo text.
+                    let blob_len = blob.len() as u64;
+                    if let Some(exp_size) = ni.file_size {
+                        if blob_len != exp_size {
+                            return Err(format!(
+                                "compressed NAR size mismatch for '{}': expected {exp_size}, got {blob_len}",
+                                ni.path
+                            ));
+                        }
+                    }
+                    let actual_file_hash = if let Some(exp_hash) = ni.file_hash {
+                        let computed = exp_hash.algorithm_kind().hash_bytes(&blob);
+                        if computed != exp_hash {
+                            return Err(format!(
+                                "compressed NAR FileHash mismatch for '{}'",
+                                ni.path
+                            ));
+                        }
+                        exp_hash
+                    } else {
+                        Hash::sha256(&blob)
+                    };
+                    let ext = match ni.compression.as_str() {
+                        "zstd" | "zst" => ".nar.zst",
+                        "xz" => ".nar.xz",
+                        "bzip2" | "bz2" => ".nar.bz2",
+                        "gzip" | "gz" => ".nar.gz",
+                        "none" => ".nar",
+                        _ => ".nar",
+                    };
+                    let dst_rel_url = format!("nar/{}{ext}", actual_file_hash.to_base32());
+
+                    // Upload/write raw blob to destination cache.
+                    match &to {
+                        StoreEndpoint::FileBinaryCache { dir, .. } => {
+                            let dst_blob = dir.join(&dst_rel_url);
+                            let blob_clone = blob.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if !dst_blob.exists() {
+                                    atomic_write_file(&dst_blob, &blob_clone)?;
+                                }
+                                Ok::<(), String>(())
+                            })
+                            .await
+                            .map_err(|e| format!("write task panicked: {e}"))??;
+                        }
+                        StoreEndpoint::HttpBinaryCache { base_url, .. } => {
+                            let nar_uri: Uri =
+                                format!("{}/{dst_rel_url}", base_url.trim_end_matches('/'))
+                                    .parse()
+                                    .map_err(|e| format!("invalid NAR URI: {e}"))?;
+                            http_put_bytes(
+                                &http,
+                                &nar_uri,
+                                "application/octet-stream",
+                                blob,
+                                req_timeout,
+                                "NAR",
+                            )
+                            .await?;
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    Ok::<(StorePath, u64, String, Hash), String>((
+                        sp,
+                        blob_len,
+                        dst_rel_url,
+                        actual_file_hash,
+                    ))
+            };
+
+            for _ in 0..concurrency {
+                let Some(sp) = pending.next() else { break };
+                active.push(spawn_transfer(
+                    sp.clone(),
+                    src_narinfos[&sp].clone(),
+                    config.from.clone(),
+                    config.to.clone(),
+                    Arc::clone(&http),
+                ));
+            }
+            while let Some(res) = active.next().await {
+                let (sp, blob_len, dst_rel_url, actual_file_hash) = res?;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(blob_len);
+                let mut out_ni = src_narinfos[&sp].clone();
+                out_ni.url = dst_rel_url;
+                out_ni.file_hash = Some(actual_file_hash);
+                out_ni.file_size = Some(blob_len);
+                let mut extra_sigs = Vec::new();
+                if let Some(sk) = &dst_secret_key {
+                    extra_sigs.push(sk.sign_fingerprint(&out_ni.fingerprint()));
+                }
+                narinfo_texts.insert(sp, out_ni.to_narinfo_string(&extra_sigs));
+                if let Some(next_sp) = pending.next() {
+                    active.push(spawn_transfer(
+                        next_sp.clone(),
+                        src_narinfos[&next_sp].clone(),
+                        config.from.clone(),
+                        config.to.clone(),
+                        Arc::clone(&http),
+                    ));
+                }
+            }
+        }
+
+        // Publish `.narinfo` records in topological order.
+        match &config.to {
+            StoreEndpoint::FileBinaryCache { dir, .. } => {
+                for sp in &missing {
+                    if let Some(text) = narinfo_texts.get(sp) {
+                        let dst_ni = dir.join(format!("{}.narinfo", sp.hash_part()));
+                        atomic_write_file(&dst_ni, text.as_bytes())?;
+                    }
+                }
+            }
+            StoreEndpoint::HttpBinaryCache { base_url, .. } => {
+                let deps_of: HashMap<StorePath, Vec<StorePath>> = missing
+                    .iter()
+                    .map(|sp| {
+                        (
+                            sp.clone(),
+                            src_narinfos[sp].references.iter().cloned().collect(),
+                        )
+                    })
+                    .collect();
+                publish_narinfos_in_topo_waves(
+                    &http,
+                    base_url.trim_end_matches('/'),
+                    &ordered,
+                    &mut narinfo_texts,
+                    &deps_of,
+                    concurrency,
+                    req_timeout,
+                )
+                .await?;
+            }
+            _ => unreachable!(),
+        }
+
+        report.copied_paths = missing;
         Ok(report)
     })
 }
@@ -1181,7 +2137,7 @@ fn push_paths(
     roots: &[StorePath],
     client: &mut ServeClient<impl io::Read, impl Write>,
 ) -> Result<CopyReport, String> {
-    let (src_phys, ordered, infos) =
+    let (src_layout, ordered, infos) =
         load_local_source_graph(&config.from, roots, config.recursive)?;
     let existing = client.query_valid_paths(
         &config.store_dir,
@@ -1204,7 +2160,7 @@ fn push_paths(
         client.import_paths(missing.len(), |idx, writer| {
             let sp = &missing[idx];
             let info = infos[sp].clone();
-            let src_path = src_phys.join(sp.base_name());
+            let src_path = src_layout.physical_path(sp);
             let mut counter = CountingWriter {
                 inner: writer,
                 written: 0,
@@ -1226,9 +2182,9 @@ fn pull_paths(
     roots: &[StorePath],
     client: &mut ServeClient<impl io::Read, impl Write>,
 ) -> Result<CopyReport, String> {
-    let (dst_phys, dst_db, dst_store_dir) = config
+    let dst_layout = config
         .to
-        .local_paths()
+        .local_layout()
         .ok_or("expected local destination store")?;
 
     let closure_vec: Vec<StorePath> = if config.recursive {
@@ -1239,20 +2195,22 @@ fn pull_paths(
     } else {
         roots.to_vec()
     };
-    let infos = client
-        .query_path_infos(&config.store_dir, &closure_vec)?;
+    let infos = client.query_path_infos(&config.store_dir, &closure_vec)?;
     for root in roots {
         if !infos.contains_key(root) {
-            return Err(format!(
-                "path '{root}' is not valid on the remote store"
-            ));
+            return Err(format!("path '{root}' is not valid on the remote store"));
         }
     }
 
     let ordered = topo_sort_paths(&infos);
-    fs::create_dir_all(&dst_phys)
-        .map_err(|e| format!("creating destination store '{}': {e}", dst_phys.display()))?;
-    let existing = query_local_existing(&dst_phys, &dst_db, &dst_store_dir, &ordered);
+    let _gc_lock = dst_layout.lock_shared().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dst_layout.physical_store_dir).map_err(|e| {
+        format!(
+            "creating destination store '{}': {e}",
+            dst_layout.physical_store_dir.display()
+        )
+    })?;
+    let existing = query_local_existing(&dst_layout, &ordered);
 
     let mut report = CopyReport::default();
     let mut newly_copied: Vec<ValidPathInfo> = Vec::new();
@@ -1263,11 +2221,37 @@ fn pull_paths(
             continue;
         }
         let mut info = infos[&sp].clone();
-        let dest = dst_phys.join(sp.base_name());
-        if fs::symlink_metadata(&dest).is_err() {
-            let mut nar_buf = Vec::new();
-            let (actual_hash, actual_size) = client.dump_store_path_to(&sp, &mut nar_buf)?;
+        let dest = dst_layout.physical_path(&sp);
+
+        if fs::symlink_metadata(&dest).is_ok() {
+            // Destination already exists on disk (unregistered): verify its NAR hash before registering!
+            let (actual_hash, actual_size) = verify_on_disk_nar(
+                &dest,
+                Some(info.nar_hash),
+                (info.nar_size > 0).then_some(info.nar_size),
+            )?;
+            info.nar_hash = actual_hash;
+            info.nar_size = actual_size;
+        } else {
+            // Stream directly from the serve socket/pipe onto disk via `nar::decode_one`
+            // in O(1) memory (eliminating 2x full-NAR RAM buffering!).
+            let stage = tempfile::Builder::new()
+                .prefix(".nix-rs-serve-")
+                .tempdir_in(&dst_layout.physical_store_dir)
+                .map_err(|e| format!("creating staging dir: {e}"))?;
+            let staged_root = stage.path().join("root");
+
+            let (actual_hash, actual_size) =
+                match client.dump_store_path_into_dir(&sp, &staged_root) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = remove_path_force(&staged_root);
+                        return Err(e);
+                    }
+                };
+
             if info.nar_size > 0 && info.nar_size != actual_size {
+                let _ = remove_path_force(&staged_root);
                 return Err(format!(
                     "Remote NAR size mismatch for '{sp}': expected {}, got {actual_size}",
                     info.nar_size
@@ -1275,23 +2259,25 @@ fn pull_paths(
             }
             if info.nar_hash.algorithm() == "sha256"
                 && info.nar_hash.as_bytes().iter().any(|&b| b != 0)
-                && info.nar_hash.as_bytes() != actual_hash.as_bytes()
+                && info.nar_hash != actual_hash
             {
+                let _ = remove_path_force(&staged_root);
                 return Err(format!("Remote NAR hash mismatch for '{sp}'"));
             }
             info.nar_hash = actual_hash;
             info.nar_size = actual_size;
 
-            let stage = tempfile::Builder::new()
-                .prefix(".nix-rs-serve-")
-                .tempdir_in(&dst_phys)
-                .map_err(|e| format!("creating staging dir: {e}"))?;
-            let staged_root = stage.path().join("root");
-            let mut cursor = io::Cursor::new(&nar_buf);
-            let _ = decode_nar_and_hash(&mut cursor, &staged_root)?;
-            if fs::symlink_metadata(&dest).is_err() {
-                fs::rename(&staged_root, &dest)
-                    .map_err(|e| format!("publishing '{}': {e}", dest.display()))?;
+            match publish_noclobber(&staged_root, &dest) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Concurrent writer published `dest`: verify existing contents before registering!
+                    let _ = remove_path_force(&staged_root);
+                    verify_on_disk_nar(&dest, Some(actual_hash), Some(actual_size))?;
+                }
+                Err(e) => {
+                    let _ = remove_path_force(&staged_root);
+                    return Err(format!("publishing '{}': {e}", dest.display()));
+                }
             }
             report.bytes_transferred = report.bytes_transferred.saturating_add(actual_size);
         }
@@ -1301,8 +2287,10 @@ fn pull_paths(
     }
 
     if !newly_copied.is_empty() {
-        let mut conn = open_or_init_store_db(&dst_db)?;
-        register_valid_paths_in_sqlite(&mut conn, &newly_copied)?;
+        let mut writer = dst_layout.open_writer().map_err(|e| e.to_string())?;
+        writer
+            .register_valid_paths(&newly_copied)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(report)
@@ -1315,14 +2303,14 @@ fn narinfo_to_valid_path_info(ni: &NarInfo) -> ValidPathInfo {
     }
     ValidPathInfo {
         path: ni.path.clone(),
-        nar_hash: ni.nar_hash.clone(),
+        nar_hash: ni.nar_hash,
         nar_size: ni.nar_size,
         registration_time: 0,
         deriver: ni.deriver.clone(),
         references: ni.references.clone(),
         ultimate: false,
         signatures,
-        ca: ni.ca.clone(),
+        ca: ni.ca,
         provenance: None,
         has_provenance_field: false,
     }

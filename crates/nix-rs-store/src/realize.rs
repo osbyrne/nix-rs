@@ -1,7 +1,13 @@
 //! Realize required store paths via local store fast-path and concurrent
-//! binary cache substitution (`narinfo` closure lookup + streaming NAR unpack).
+//! binary cache substitution (`narinfo` closure lookup + streaming NAR unpack),
+//! with `gc.lock` coordination and automatic SQLite registration.
 
-use crate::{Deduplication, NarInfo, NarInfoClient, NarInfoConfig, NarInfoHit, TrustedKey, NIXOS_CACHE_KEY};
+use crate::layout::StoreLayout;
+use crate::util::verify_on_disk_nar;
+use crate::{
+    topo_sort_paths, Deduplication, NarInfo, NarInfoClient, NarInfoConfig, NarInfoHit, TrustedKey,
+    ValidPathInfo, NIXOS_CACHE_KEY,
+};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use nix_rs_core::{StorePath, DEFAULT_STORE_DIR};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,6 +24,10 @@ pub struct RealizeConfig {
     pub host_store_dir: PathBuf,
     /// Writable local store directory where newly substituted paths are unpacked.
     pub writable_store_dir: PathBuf,
+    /// Optional state directory (`<state_dir>/db/db.sqlite` and `<state_dir>/gc.lock`).
+    /// When set, `realize_paths` acquires a shared `gc.lock` and registers
+    /// newly substituted paths into SQLite automatically.
+    pub state_dir: Option<PathBuf>,
     /// Logical Nix store prefix (typically `/nix/store`).
     pub store_dir: String,
     /// When `true`, skip all network substituter queries.
@@ -29,10 +39,14 @@ pub struct RealizeConfig {
 }
 
 impl RealizeConfig {
-    pub fn local_only(host_store_dir: impl Into<PathBuf>, writable_store_dir: impl Into<PathBuf>) -> Self {
+    pub fn local_only(
+        host_store_dir: impl Into<PathBuf>,
+        writable_store_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             host_store_dir: host_store_dir.into(),
             writable_store_dir: writable_store_dir.into(),
+            state_dir: None,
             store_dir: DEFAULT_STORE_DIR.to_owned(),
             offline: true,
             substituter_config: None,
@@ -86,9 +100,72 @@ pub fn narinfo_config_from_nix_conf() -> NarInfoConfig {
     parse_nix_conf_substituters(&texts)
 }
 
+const DEFAULT_SUBSTITUTER_PRIORITY: i64 = 40;
+
+#[derive(Clone, Debug)]
+struct ParsedSubstituter {
+    base_url: String,
+    priority: i64,
+}
+
+fn parse_http_substituter(raw: &str) -> Option<ParsedSubstituter> {
+    if raw.contains('#') {
+        return None;
+    }
+    let (base_part, query_opt) = match raw.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (raw, None),
+    };
+    if !(base_part.starts_with("http://") || base_part.starts_with("https://")) {
+        return None;
+    }
+    if base_part.contains('@') {
+        return None;
+    }
+    let base_url = base_part.trim_end_matches('/').to_owned();
+    let uri: hyper::Uri = base_url.parse().ok()?;
+    if uri.host().is_none() {
+        return None;
+    }
+
+    let mut priority = DEFAULT_SUBSTITUTER_PRIORITY;
+    if let Some(query) = query_opt {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "priority" {
+                    if let Ok(p) = v.parse::<i64>() {
+                        priority = p;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(ParsedSubstituter { base_url, priority })
+}
+
+fn push_substituter(list: &mut Vec<ParsedSubstituter>, entry: ParsedSubstituter) {
+    if let Some(existing) = list.iter_mut().find(|e| e.base_url == entry.base_url) {
+        existing.priority = entry.priority;
+    } else {
+        list.push(entry);
+    }
+}
+
 /// Pure parser helper for Nix substituter configuration lines.
+///
+/// Honors explicit empty overrides (`substituters =`, `trusted-public-keys =`)
+/// and supports `?priority=N` query parameters on HTTP(S) substituter URLs,
+/// stripping query parameters from the returned base URLs and sorting stably
+/// by ascending priority (default 40).
 pub fn parse_nix_conf_substituters(configs: &[String]) -> NarInfoConfig {
-    let mut substituters = vec!["https://cache.nixos.org".to_owned()];
+    let mut substituters = vec![ParsedSubstituter {
+        base_url: "https://cache.nixos.org".to_owned(),
+        priority: DEFAULT_SUBSTITUTER_PRIORITY,
+    }];
     let mut trusted_keys = vec![TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()];
 
     for text in configs {
@@ -106,15 +183,15 @@ pub fn parse_nix_conf_substituters(configs: &[String]) -> NarInfoConfig {
                 "substituters" => {
                     substituters.clear();
                     for tok in tokens {
-                        if is_http_substituter(tok) && !substituters.iter().any(|s| s == tok) {
-                            substituters.push(tok.to_owned());
+                        if let Some(parsed) = parse_http_substituter(tok) {
+                            push_substituter(&mut substituters, parsed);
                         }
                     }
                 }
                 "extra-substituters" => {
                     for tok in tokens {
-                        if is_http_substituter(tok) && !substituters.iter().any(|s| s == tok) {
-                            substituters.push(tok.to_owned());
+                        if let Some(parsed) = parse_http_substituter(tok) {
+                            push_substituter(&mut substituters, parsed);
                         }
                     }
                 }
@@ -138,21 +215,13 @@ pub fn parse_nix_conf_substituters(configs: &[String]) -> NarInfoConfig {
         }
     }
 
-    let mut cfg = NarInfoConfig::default();
-    if !substituters.is_empty() {
-        cfg.substituters = substituters;
-    }
-    if !trusted_keys.is_empty() {
-        cfg.trusted_keys = trusted_keys;
-    }
-    cfg
-}
+    // Rust's `sort_by_key` is stable, preserving config order for equal priorities.
+    substituters.sort_by_key(|s| s.priority);
 
-fn is_http_substituter(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && !url.contains('@')
-        && !url.contains('?')
-        && !url.contains('#')
+    let mut cfg = NarInfoConfig::default();
+    cfg.substituters = substituters.into_iter().map(|s| s.base_url).collect();
+    cfg.trusted_keys = trusted_keys;
+    cfg
 }
 
 fn find_local(config: &RealizeConfig, path: &StorePath) -> Option<PathBuf> {
@@ -194,7 +263,12 @@ pub fn realize_paths(
     if to_fetch.is_empty() {
         return Ok(report);
     }
-    if config.offline || config.substituter_config.is_none() {
+    if config.offline
+        || config
+            .substituter_config
+            .as_ref()
+            .is_none_or(|c| c.substituters.is_empty())
+    {
         for sp in to_fetch {
             report.missing.insert(sp);
         }
@@ -233,7 +307,12 @@ pub async fn realize_paths_async(
     if to_fetch.is_empty() {
         return Ok(report);
     }
-    if config.offline || config.substituter_config.is_none() {
+    if config.offline
+        || config
+            .substituter_config
+            .as_ref()
+            .is_none_or(|c| c.substituters.is_empty())
+    {
         for sp in to_fetch {
             report.missing.insert(sp);
         }
@@ -250,8 +329,29 @@ async fn substitute_missing_async(
     report: &mut RealizeReport,
 ) -> Result<(), String> {
     let sub_cfg = config.substituter_config.clone().unwrap();
+    if sub_cfg.substituters.is_empty() {
+        for sp in roots {
+            report.missing.insert(sp.clone());
+        }
+        return Ok(());
+    }
     let concurrency = sub_cfg.concurrency.max(1);
     let client = Arc::new(NarInfoClient::new(sub_cfg)?);
+
+    // Hold a shared `gc.lock` across substitution + DB registration whenever a
+    // state directory is configured, preventing concurrent GC from sweeping
+    // newly unpacked objects before registration completes.
+    let layout = config.state_dir.as_ref().map(|sd| {
+        StoreLayout::new(
+            config.store_dir.clone(),
+            config.writable_store_dir.clone(),
+            sd.clone(),
+        )
+    });
+    let _gc_lock = match &layout {
+        Some(l) => Some(l.lock_shared().map_err(|e| e.to_string())?),
+        None => None,
+    };
 
     let mut hits: HashMap<StorePath, NarInfoHit> = HashMap::new();
     let mut stream = std::pin::pin!(client.lookup_closure(roots.iter().cloned()));
@@ -302,8 +402,31 @@ async fn substitute_missing_async(
                      hit: NarInfoHit,
                      client: Arc<NarInfoClient>,
                      dir: PathBuf| async move {
+        let existed_before = fs::symlink_metadata(dir.join(sp.base_name())).is_ok();
         let res = client.download_and_unpack(&hit, &dir, dedup).await;
-        (sp, res)
+        match res {
+            Ok(phys) => {
+                if existed_before {
+                    // Verify pre-existing unregistered on-disk object matches the signed NarHash.
+                    let check_phys = phys.clone();
+                    let expected_hash = hit.info.nar_hash;
+                    let expected_size = hit.info.nar_size;
+                    let verified = tokio::task::spawn_blocking(move || {
+                        verify_on_disk_nar(&check_phys, Some(expected_hash), Some(expected_size))
+                    })
+                    .await
+                    .map_err(|e| format!("verification task panicked: {e}"))
+                    .and_then(|r| r);
+                    match verified {
+                        Ok(_) => (sp, Ok(phys)),
+                        Err(e) => (sp, Err(e)),
+                    }
+                } else {
+                    (sp, Ok(phys))
+                }
+            }
+            Err(e) => (sp, Err(e)),
+        }
     };
 
     for _ in 0..concurrency {
@@ -334,6 +457,47 @@ async fn substitute_missing_async(
                 Arc::clone(&client),
                 target_dir.clone(),
             ));
+        }
+    }
+
+    // Register newly substituted paths in SQLite in topological order when a
+    // state directory is configured.
+    if let Some(ref layout) = layout {
+        if !report.substituted.is_empty() {
+            let mut graph: BTreeMap<StorePath, ValidPathInfo> = BTreeMap::new();
+            for sp in &report.substituted {
+                if let Some(ni) = report.narinfos.get(sp) {
+                    let mut signatures = BTreeSet::new();
+                    if !ni.signature.is_empty() {
+                        signatures.insert(ni.signature.clone());
+                    }
+                    graph.insert(
+                        sp.clone(),
+                        ValidPathInfo {
+                            path: ni.path.clone(),
+                            nar_hash: ni.nar_hash,
+                            nar_size: ni.nar_size,
+                            registration_time: 0,
+                            deriver: ni.deriver.clone(),
+                            references: ni.references.clone(),
+                            ultimate: false,
+                            signatures,
+                            ca: ni.ca,
+                            provenance: None,
+                            has_provenance_field: false,
+                        },
+                    );
+                }
+            }
+            let ordered = topo_sort_paths(&graph);
+            let entries: Vec<ValidPathInfo> =
+                ordered.into_iter().filter_map(|sp| graph.remove(&sp)).collect();
+            if !entries.is_empty() {
+                let mut writer = layout.open_writer().map_err(|e| e.to_string())?;
+                writer
+                    .register_valid_paths(&entries)
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
 
@@ -381,6 +545,7 @@ pub fn exists_in_store(store_dir: &Path, path: &StorePath) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LocalStoreReader, StoreConfig};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use nix_rs_core::{make_fixed_output_path, nar, FileIngestionMethod, Hash};
     use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -437,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_nix_conf_substituters_and_keys() {
+    fn parses_nix_conf_substituters_empty_override_and_priorities() {
         let cfg = parse_nix_conf_substituters(&[
             "substituters = https://cache.nixos.org https://custom.example/cache\n\
              extra-substituters = https://extra.example\n\
@@ -453,13 +618,37 @@ mod tests {
             ]
         );
         assert!(!cfg.trusted_keys.is_empty());
+
+        // Explicit empty override must clear defaults instead of falling back to cache.nixos.org.
+        let empty = parse_nix_conf_substituters(&[
+            "substituters =\ntrusted-public-keys =\n".to_owned(),
+        ]);
+        assert!(empty.substituters.is_empty());
+        assert!(empty.trusted_keys.is_empty());
+
+        // `?priority=N` query URLs are accepted, stripped of query strings, and sorted by priority.
+        let prio = parse_nix_conf_substituters(&[
+            "substituters = https://slow.example?priority=50 https://default.example https://fast.example/nix/?priority=10&trusted=true\n\
+             extra-substituters = https://fastest.example?priority=5\n"
+                .to_owned(),
+        ]);
+        assert_eq!(
+            prio.substituters,
+            vec![
+                "https://fastest.example",
+                "https://fast.example/nix",
+                "https://default.example",
+                "https://slow.example",
+            ]
+        );
     }
 
     #[test]
-    fn realize_local_fast_path_and_mock_http_substitution() {
+    fn realize_local_fast_path_and_mock_http_substitution_with_db_registration() {
         let temp = tempfile::tempdir().unwrap();
         let host_store = temp.path().join("host-store");
         let writable_store = temp.path().join("writable-store");
+        let state_dir = temp.path().join("state");
         let fixture_dep = temp.path().join("dep-src");
         let fixture_root = temp.path().join("root-src");
         fs::create_dir_all(&host_store).unwrap();
@@ -567,6 +756,7 @@ mod tests {
             let cfg = RealizeConfig {
                 host_store_dir: host_store.clone(),
                 writable_store_dir: writable_store.clone(),
+                state_dir: Some(state_dir.clone()),
                 store_dir: DEFAULT_STORE_DIR.to_owned(),
                 offline: false,
                 substituter_config: Some(NarInfoConfig {
@@ -577,7 +767,7 @@ mod tests {
                 deduplication: Deduplication::None,
             };
 
-            // Cold run: fetches root_sp AND transitive dep_sp via HTTP cache!
+            // Cold run: fetches root_sp AND transitive dep_sp via HTTP cache and registers in SQLite!
             let report = realize_paths_async(&cfg, std::slice::from_ref(&root_sp))
                 .await
                 .unwrap();
@@ -594,6 +784,17 @@ mod tests {
                 fs::read_to_string(report.physical_paths[&dep_sp].join("bin/tool")).unwrap(),
                 "#!/bin/sh\necho hi\n"
             );
+
+            // Verify both substituted paths were registered in SQLite with references!
+            let reader = LocalStoreReader::open(StoreConfig::new(
+                DEFAULT_STORE_DIR,
+                state_dir.join("db/db.sqlite"),
+            ))
+            .unwrap();
+            let root_db = reader.query_path_info(&root_sp).unwrap().unwrap();
+            assert!(root_db.references.contains(&dep_sp));
+            assert!(!root_db.signatures.is_empty());
+            assert!(reader.is_valid_path(&dep_sp).unwrap());
 
             // Warm run: offline fast path hits writable_store immediately!
             let offline_cfg = RealizeConfig::local_only(&host_store, &writable_store);

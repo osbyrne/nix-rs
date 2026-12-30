@@ -287,3 +287,223 @@ fn live_nixos_http2() {
         assert!(count >= 3);
     });
 }
+
+#[test]
+fn singleflight_coalesces_concurrent_lookups_into_one_http_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    run(async {
+        let (base, server) = listener().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = server.accept().await {
+                let hits_srv = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    respond(reader.into_inner(), 200, BASH).await;
+                });
+            }
+        });
+
+        let client = Arc::new(
+            NarInfoClient::new(NarInfoConfig {
+                substituters: vec![base],
+                concurrency: 16,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let mut futs = FuturesUnordered::new();
+        for _ in 0..16 {
+            let c = Arc::clone(&client);
+            futs.push(async move { c.lookup(&bash()).await });
+        }
+        let mut ok_count = 0usize;
+        while let Some(res) = futs.next().await {
+            let hit = res.unwrap().unwrap();
+            assert_eq!(hit.info.path, bash());
+            ok_count += 1;
+        }
+        assert_eq!(ok_count, 16);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "singleflight must coalesce 16 concurrent lookups into 1 HTTP request"
+        );
+        srv_task.abort();
+    });
+}
+
+#[test]
+fn download_and_unpack_rejects_ssrf_non_same_origin_urls() {
+    run(async {
+        let (base, _server) = listener().await;
+        let client = NarInfoClient::new(NarInfoConfig {
+            substituters: vec![base.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let parsed = NarInfo::parse_and_verify(
+            BASH,
+            &bash(),
+            &[TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()],
+        )
+        .unwrap();
+
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://evil.example/nar/foo.nar.zst",
+            "http://127.0.0.1:1/nar/foo.nar.zst",
+            "file:///etc/passwd",
+            "//evil.example/nar/foo.nar.zst",
+            "nar/../../etc/passwd",
+            "nar/foo\0bar.nar.zst",
+        ] {
+            let mut tampered = parsed.clone();
+            tampered.url = bad_url.to_owned();
+            let hit = NarInfoHit {
+                substituter: base.clone(),
+                info: Arc::new(tampered),
+            };
+            let err = client
+                .download_and_unpack(&hit, store.path(), Deduplication::None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("rejected") || err.contains("invalid"),
+                "expected SSRF/URL rejection for {bad_url:?}, got: {err}"
+            );
+        }
+    });
+}
+
+#[test]
+fn slow_unpacker_does_not_starve_current_thread_runtime() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Explicitly run on a single-threaded `current_thread` Tokio runtime!
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Serve a chunked HTTP response of 24 × 16 KiB chunks (far larger than
+            // the channel capacity of 8) so backpressure MUST engage.
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+
+            let total_chunks = 24usize;
+            let chunk_size = 16 * 1024usize;
+            let total_bytes = total_chunks * chunk_size;
+
+            tokio::spawn(async move {
+                let (stream, _) = server.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut stream = reader.into_inner();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                let block = vec![b'A'; chunk_size];
+                for _ in 0..total_chunks {
+                    stream.write_all(&block).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+            });
+
+            let client = NarInfoClient::new(NarInfoConfig {
+                substituters: vec![base.clone()],
+                check_sigs: false,
+                trusted_keys: vec![],
+                request_timeout: Duration::from_secs(10),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut info = NarInfo::parse_and_verify(
+                BASH,
+                &bash(),
+                &[TrustedKey::parse(NIXOS_CACHE_KEY).unwrap()],
+            )
+            .unwrap();
+            info.url = "nar/slow.nar".to_owned();
+            let hit = NarInfoHit {
+                substituter: base,
+                info: Arc::new(info),
+            };
+            let store = tempfile::tempdir().unwrap();
+
+            // Spawn a canary timer task on the SAME `current_thread` runtime.
+            // If `download_and_unpack` used blocking `std::sync::mpsc::sync_channel`,
+            // the runtime thread would block on `tx.send()` and this canary would starve!
+            let done = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let done_c = Arc::clone(&done);
+            let ticks_c = Arc::clone(&ticks);
+            let canary = tokio::spawn(async move {
+                while !done_c.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks_c.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let res = timeout(
+                Duration::from_secs(5),
+                client.download_and_unpack_with(
+                    &hit,
+                    store.path(),
+                    Deduplication::None,
+                    move |mut reader, info, dir, _dedup| {
+                        let mut buf = [0u8; 16 * 1024];
+                        let mut got = 0usize;
+                        loop {
+                            let n = reader.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            got += n;
+                            // Deliberately slow down the blocking unpacker to trigger backpressure.
+                            std::thread::sleep(Duration::from_millis(12));
+                        }
+                        assert_eq!(got, total_bytes);
+                        Ok(dir.join(info.path.base_name()))
+                    },
+                ),
+            )
+            .await
+            .expect("download_and_unpack deadlocked on current_thread runtime")
+            .unwrap();
+            assert_eq!(res, store.path().join(bash().base_name()));
+
+            done.store(true, Ordering::Relaxed);
+            canary.await.unwrap();
+            assert!(
+                ticks.load(Ordering::Relaxed) >= 5,
+                "current_thread runtime was starved (canary ticked only {} times)",
+                ticks.load(Ordering::Relaxed)
+            );
+        });
+}

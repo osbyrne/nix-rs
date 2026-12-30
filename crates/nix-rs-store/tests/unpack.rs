@@ -1,5 +1,5 @@
 use nix_rs_core::{nar, Hash, StorePath};
-use nix_rs_store::{unpack_nar, Deduplication, NarInfo, StoreHash};
+use nix_rs_store::{unpack_nar, Deduplication, NarInfo};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,8 +24,8 @@ fn archive(path: &Path) -> Vec<u8> {
     bytes
 }
 
-fn hash(bytes: &[u8]) -> StoreHash {
-    StoreHash::new("sha256", Hash::sha256(bytes).as_bytes().to_vec()).unwrap()
+fn hash(bytes: &[u8]) -> Hash {
+    Hash::sha256(bytes)
 }
 
 fn info(nar: &[u8], compression: &str) -> NarInfo {

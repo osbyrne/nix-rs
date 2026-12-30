@@ -46,7 +46,7 @@ const COREPKGS_FETCHURL_SRC: &str = r#"{
   executable ? false,
   unpack ? false,
   name ? baseNameOf (toString url),
-  impure ? false,
+  impure ? false
 }:
 
 derivation (

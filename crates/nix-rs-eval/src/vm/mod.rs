@@ -29,7 +29,7 @@ mod toml;
 #[forbid(unsafe_code)]
 mod version;
 
-use crate::bytecode::{Capture, Number, Op, Program};
+use crate::bytecode::{decode_binary, decode_unary, Capture, Number, OpCode, Program};
 use builtins_ext::{
     AllAnyState, CatAttrsState, ConcatMapState, ConvertHashState, ElemState, FindFileState,
     GenericClosureState, GroupByState, PartitionState, ReplaceStringsState, SortState, ToXmlState,
@@ -39,7 +39,7 @@ use call::{
     AppendContextState, Builtin, ConcatListsState, FilterState, ListToAttrsState,
     ParallelFilterState, RemoveAttrsState,
 };
-use context::{clean_path, NixString, StringContext};
+use context::{clean_path, normalize_path, NixString, StringContext};
 use derivation::{DrvBuild, DrvWrapperState};
 use heap::{
     ArenaId, AtomicThunk, ClaimResult, EvalCell, SetSlot, SharedHeap, ThunkExpr, MAX_WORKERS,
@@ -302,7 +302,7 @@ struct Closure {
 struct Frame {
     closure: Closure,
     locals: ArenaId,
-    pc: usize,
+    pc: u32,
 }
 
 enum ProgramStorage<'env> {
@@ -320,12 +320,30 @@ impl ProgramStorage<'_> {
     }
 }
 
-struct Module<'env> {
+pub(super) struct Module<'env> {
     program: ProgramStorage<'env>,
     base_dir: PathBuf,
     source_name: Arc<str>,
     is_file: bool,
     string_ids: Vec<ArenaId>,
+    /// Pre-resolved constant path literals for this module.
+    path_constants: Vec<std::result::Result<ArenaId, Arc<str>>>,
+}
+
+fn resolve_path_constants(
+    heap: &SharedHeap,
+    shard: usize,
+    base_dir: &std::path::Path,
+    program: &Program,
+) -> Vec<std::result::Result<ArenaId, Arc<str>>> {
+    program
+        .path_constants
+        .iter()
+        .map(|&symbol| match normalize_path(base_dir, program.string(symbol)) {
+            Ok(path) => Ok(heap.paths.push(shard, path)),
+            Err(message) => Err(message.into()),
+        })
+        .collect()
 }
 
 impl<'env> Module<'env> {
@@ -558,12 +576,15 @@ impl<'env> SharedState<'env> {
         let string_ids: Vec<ArenaId> = (0..program.strings.len())
             .map(ArenaId::from_shard0)
             .collect();
+        let path_constants =
+            resolve_path_constants(&heap, 0, &root_base_dir, program);
         let root_module = Arc::new(Module {
             program: ProgramStorage::Borrowed(program),
             base_dir: root_base_dir.clone(),
             source_name,
             is_file: config.is_file,
             string_ids,
+            path_constants,
         });
         let current_system = if config.impure {
             Some(
@@ -958,8 +979,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     fn enter(&mut self, closure: Closure) -> ArenaId {
-        let count = self.module(closure.program).program().chunks[closure.chunk as usize].locals
-            as usize;
+        let module = self.module(closure.program).clone();
+        let program = module.program();
+        let chunk = &program.chunks[closure.chunk as usize];
+        let count = chunk.locals as usize;
+        let pc = chunk.code_start;
         let locals = self
             .shared
             .heap
@@ -968,7 +992,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         self.work.push(Task::Run(Frame {
             closure,
             locals,
-            pc: 0,
+            pc,
         }));
         locals
     }
@@ -1497,49 +1521,81 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     fn run(&mut self, mut frame: Frame) -> Result<()> {
         let prog_id = frame.closure.program;
-        let (op, span_start) = {
-            let chunk = &self.module(prog_id).program().chunks[frame.closure.chunk as usize];
-            (chunk.code[frame.pc], chunk.spans[frame.pc].start)
-        };
+        let module = self.module(prog_id).clone();
+        let program = module.program();
+        let op = program.code[frame.pc as usize];
+        let span_start = program.offset_at(frame.pc);
         self.current_program = prog_id;
         self.offset = span_start;
+        use OpCode::*;
+
+        if matches!(op.opcode(), LoadLocalSelect) {
+            let index = op.arg() as usize;
+            let (slot, symbol) = program.local_selects[index];
+            let key = module.string_ids[symbol.0 as usize];
+            let value = self
+                .shared
+                .heap
+                .cells
+                .get(frame.locals.offset(slot as usize))
+                .read()
+                .ok_or("uninitialized variable")?;
+            self.stack.push(value);
+            frame.pc += 1;
+            self.work.push(Task::Run(frame));
+            let top = self.stack.len() - 1;
+            if self.ready(top, Task::SelectAttr(key))? {
+                self.work.push(Task::SelectAttr(key));
+            }
+            return Ok(());
+        }
+
         let n = self.stack.len();
         let retry = Task::Run(frame);
-        use Op::*;
-        match op {
-            Select | TrySelect(_) | HasAttr | Binary(_) => {
+        match op.opcode() {
+            Select | TrySelect | HasAttr | Binary => {
                 if !self.ready(n - 2, retry)? || !self.ready(n - 1, retry)? {
                     return Ok(());
                 }
             }
             InsertDynamic if !self.ready(n - 2, retry)? => return Ok(()),
-            Unary(_) | Assert | JumpIfFalse(_) | AndJump(_) | OrJump(_) | ImplyJump(_)
-            | CheckBool
-                if !self.ready(n - 1, retry)? =>
-            {
-                return Ok(())
+            SelectConst | TrySelectConst | HasAttrConst | CheckSetJump => {
+                if !self.ready(n - 1, retry)? {
+                    return Ok(());
+                }
+            }
+            Unary | Assert | JumpIfFalse | AndJump | OrJump | ImplyJump | CheckBool => {
+                if !self.ready(n - 1, retry)? {
+                    return Ok(());
+                }
             }
             _ => {}
         }
         frame.pc += 1;
         let local = |i: u32| frame.locals.offset(i as usize);
-        let capture = |i: u32| *self.shared.heap.captures.get(frame.closure.captures.offset(i as usize));
-        match op {
+        let capture = |i: u32| {
+            *self
+                .shared
+                .heap
+                .captures
+                .get(frame.closure.captures.offset(i as usize))
+        };
+        match op.opcode() {
             Return => return Ok(()),
-            Number(id) => {
-                let num = self.module(prog_id).program().numbers[id as usize];
+            SmallInt => self.stack.push(Value::Int(op.signed_arg() as i64)),
+            Number => {
+                let num = program.numbers[op.arg() as usize];
                 self.stack.push(num.into());
             }
-            Text(s) => {
-                let sid = self.module(prog_id).string_ids[s.0 as usize];
+            Text => {
+                let sid = module.string_ids[op.arg() as usize];
                 self.stack.push(Value::String(sid));
             }
-            Bool(b) => self.stack.push(Value::Bool(b)),
+            Bool => self.stack.push(Value::Bool(op.arg() != 0)),
             CurrentPosition => {
-                let m = self.module(prog_id).clone();
-                if m.is_file {
-                    let (line, col) = m.position(span_start);
-                    let file_id = self.alloc_string(NixString::plain(m.source_name.clone()));
+                if module.is_file {
+                    let (line, col) = module.position(span_start);
+                    let file_id = self.alloc_string(NixString::plain(module.source_name.clone()));
                     let mut attrs = Attrs::new();
                     attrs.insert("column".into(), Value::Int(col as i64));
                     attrs.insert("file".into(), Value::String(file_id));
@@ -1549,8 +1605,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     self.stack.push(Value::Null);
                 }
             }
-            SearchPath(sym) => {
-                let name = self.module(prog_id).program().string(sym).to_owned();
+            SearchPath => {
+                let name = program.strings[op.arg() as usize].to_owned();
                 if let Some(corepkg) = search_path::resolve_corepkg(&name) {
                     self.push_path(corepkg);
                     self.work.push(Task::Run(frame));
@@ -1574,16 +1630,17 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                 return Ok(());
             }
-            JoinPath(count) => {
+            JoinPath => {
+                let count = op.arg() as usize;
                 self.work.push(Task::Run(frame));
-                self.work.push(Task::JoinPath(count as usize, prog_id));
+                self.work.push(Task::JoinPath(count, prog_id));
                 return Ok(());
             }
-            Local(i) | Upvalue(i) => {
-                let slot = if matches!(op, Local(_)) {
-                    local(i)
+            Local | Upvalue => {
+                let slot = if matches!(op.opcode(), Local) {
+                    local(op.arg())
                 } else {
-                    capture(i)
+                    capture(op.arg())
                 };
                 let value = self
                     .shared
@@ -1594,21 +1651,25 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .ok_or("uninitialized variable")?;
                 self.stack.push(value);
             }
-            Init(i) => {
+            Init => {
                 let value = self.pop();
-                self.shared.heap.cells.get(local(i)).write(value);
+                self.shared.heap.cells.get(local(op.arg())).write(value);
             }
-            InitDefault(i) => {
+            InitDefault => {
                 let value = self.pop();
-                self.shared.heap.cells.get(local(i)).write_if_empty(value);
+                self.shared
+                    .heap
+                    .cells
+                    .get(local(op.arg()))
+                    .write_if_empty(value);
             }
-            Global(name) | ResolveWith(name) => {
-                let chain = if matches!(op, ResolveWith(_)) {
+            Global | ResolveWith => {
+                let chain = if matches!(op.opcode(), ResolveWith) {
                     self.pop()
                 } else {
                     Value::Null
                 };
-                let name_id = self.module(prog_id).string_ids[name.0 as usize];
+                let name_id = module.string_ids[op.arg() as usize];
                 self.work.push(Task::Run(frame));
                 return self.lookup(name_id, frame.closure.scope, chain);
             }
@@ -1623,25 +1684,33 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .push(self.worker_id, (scope, parent));
                 self.stack.push(Value::With(id));
             }
-            Thunk(id) | Closure(id) => {
-                let cap_specs: Vec<Capture> =
-                    self.module(prog_id).program().chunks[id as usize].captures.clone();
+            Thunk | Closure => {
+                let chunk_id = op.arg();
+                let cap_specs: Vec<Capture> = {
+                    let chunk = &program.chunks[chunk_id as usize];
+                    let start = chunk.captures_start as usize;
+                    let end = start + chunk.captures_len as usize;
+                    program.captures[start..end].to_vec()
+                };
                 let mut spec_iter = cap_specs.iter();
                 let captures = self.shared.heap.captures.push_n(
                     self.worker_id,
                     cap_specs.len(),
-                    || match *spec_iter.next().unwrap() {
-                        Capture::Local(i) => local(i),
-                        Capture::Upvalue(i) => capture(i),
+                    || {
+                        let spec = *spec_iter.next().unwrap();
+                        match spec.local_slot() {
+                            Some(slot) => local(slot),
+                            None => capture(spec.index()),
+                        }
                     },
                 );
                 let closure = self::Closure {
                     program: prog_id,
-                    chunk: id,
+                    chunk: chunk_id,
                     captures,
                     scope: frame.closure.scope,
                 };
-                let value = if matches!(op, Thunk(_)) {
+                let value = if matches!(op.opcode(), Thunk) {
                     self.thunk(ThunkExpr::Suspended(closure))
                 } else {
                     let cid = self
@@ -1658,17 +1727,23 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(Task::Call);
                 return Ok(());
             }
-            List(count) => {
-                let items = self.stack.split_off(n - count as usize);
+            TailCall => {
+                self.work.push(Task::Call);
+                return Ok(());
+            }
+            List => {
+                let count = op.arg() as usize;
+                let items = self.stack.split_off(n - count);
                 self.push_list(items);
             }
             NewSet => self.push_set(Attrs::new()),
             Dup => self.stack.push(self.stack[n - 1]),
-            Insert(_) | InsertDynamic => {
+            Insert | InsertDynamic => {
                 let value = self.pop();
-                let key = match op {
-                    Insert(s) => Value::String(self.module(prog_id).string_ids[s.0 as usize]),
-                    _ => self.pop(),
+                let key = if matches!(op.opcode(), Insert) {
+                    Value::String(module.string_ids[op.arg() as usize])
+                } else {
+                    self.pop()
                 };
                 if key != Value::Null {
                     let name: Arc<str> = self.string_no_context(key)?.into();
@@ -1691,7 +1766,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(Task::Overrides);
                 return Ok(());
             }
-            Select | TrySelect(_) | HasAttr => {
+            Select | TrySelect | HasAttr => {
                 let key = self.pop();
                 let base = self.pop();
                 let name = self.string_no_context(key)?.to_string();
@@ -1699,19 +1774,87 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     Value::Set(id) => self.set_attrs(id).get(name.as_str()).copied(),
                     _ => None,
                 };
-                match (op, found) {
-                    (HasAttr, _) => self.stack.push(Value::Bool(found.is_some())),
-                    (_, Some(value)) => self.stack.push(value),
-                    (TrySelect(target), None) => frame.pc = target as usize,
-                    _ => return Err(format!("attribute '{name}' missing").into()),
+                match op.opcode() {
+                    HasAttr => self.stack.push(Value::Bool(found.is_some())),
+                    TrySelect => match found {
+                        Some(value) => self.stack.push(value),
+                        None => frame.pc = op.arg(),
+                    },
+                    _ => match found {
+                        Some(value) => self.stack.push(value),
+                        None => return Err(format!("attribute '{name}' missing").into()),
+                    },
                 }
             }
-            Unary(op) => self.unary(op)?,
-            Binary(op) => {
-                self.work.push(Task::Run(frame));
-                return self.binary(op);
+            SelectConst => {
+                let name = program.strings[op.arg() as usize].clone();
+                let base = self.pop();
+                let found = match base {
+                    Value::Set(id) => self.set_attrs(id).get(name.as_ref()).copied(),
+                    _ => None,
+                };
+                match found {
+                    Some(value) => self.stack.push(value),
+                    None => return Err(format!("attribute '{name}' missing").into()),
+                }
             }
-            Jump(target) => frame.pc = target as usize,
+            TrySelectConst => {
+                let (symbol, target) = program.try_consts[op.arg() as usize];
+                let name = program.string(symbol);
+                let base = self.pop();
+                let found = match base {
+                    Value::Set(id) => self.set_attrs(id).get(name).copied(),
+                    _ => None,
+                };
+                match found {
+                    Some(value) => self.stack.push(value),
+                    None => frame.pc = target,
+                }
+            }
+            HasAttrConst => {
+                let name = program.strings[op.arg() as usize].clone();
+                let base = self.pop();
+                let found = matches!(
+                    base,
+                    Value::Set(id) if self.set_attrs(id).contains_key(name.as_ref())
+                );
+                self.stack.push(Value::Bool(found));
+            }
+            CheckSetJump => {
+                if !matches!(self.stack[n - 1], Value::Set(_)) {
+                    self.stack.pop();
+                    frame.pc = op.arg();
+                }
+            }
+            SelectThunk => {
+                let key = module.string_ids[op.arg() as usize];
+                let source = self.pop();
+                let value = self.thunk(ThunkExpr::Select(source, key));
+                self.stack.push(value);
+            }
+            ApplyThunk => {
+                let arg = self.pop();
+                let function = self.pop();
+                let value = self.thunk(ThunkExpr::Apply(function, arg));
+                self.stack.push(value);
+            }
+            PathConst => {
+                let index = op.arg() as usize;
+                match &module.path_constants[index] {
+                    Ok(id) => self.stack.push(Value::Path(*id)),
+                    Err(message) => return Err(message.to_string().into()),
+                }
+            }
+            Unary => {
+                let unary = decode_unary(op.arg()).expect("valid unary opcode argument");
+                self.unary(unary)?;
+            }
+            Binary => {
+                let binary = decode_binary(op.arg()).expect("valid binary opcode argument");
+                self.work.push(Task::Run(frame));
+                return self.binary(binary);
+            }
+            Jump => frame.pc = op.arg(),
             CheckBool => {
                 self.stack[n - 1].boolean()?;
             }
@@ -1720,16 +1863,17 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     return Err(EvalError::thrown("assertion failed"));
                 }
             }
-            JumpIfFalse(target) => {
+            JumpIfFalse => {
                 if !self.pop().boolean()? {
-                    frame.pc = target as usize;
+                    frame.pc = op.arg();
                 }
             }
-            AndJump(target) | OrJump(target) | ImplyJump(target) => {
+            AndJump | OrJump | ImplyJump => {
                 let value = self.pop().boolean()?;
-                if value == matches!(op, OrJump(_)) {
-                    self.stack.push(Value::Bool(!matches!(op, AndJump(_))));
-                    frame.pc = target as usize;
+                let kind = op.opcode();
+                if value == matches!(kind, OrJump) {
+                    self.stack.push(Value::Bool(!matches!(kind, AndJump)));
+                    frame.pc = op.arg();
                 }
             }
             ToStringWithContext => {
@@ -1737,7 +1881,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
                 return Ok(());
             }
-            JoinString(count) => self.join(count as usize, "")?,
+            JoinString => self.join(op.arg() as usize, "")?,
+            LoadLocalSelect => unreachable!("handled before dispatch"),
         }
         self.work.push(Task::Run(frame));
         Ok(())

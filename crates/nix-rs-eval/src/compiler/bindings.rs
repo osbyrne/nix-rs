@@ -2,15 +2,14 @@
 //! suffixes and explicit sets that contribute to *this* set. Its children
 //! are expanded later, in their own thunk frames.
 
-use super::{Body, Compiler, Task};
+use super::{Body, Compiler, Local, Task};
 use crate::{
     ast::{Attr, Binding, Expr, NodeId},
-    bytecode::{Op, Symbol},
+    bytecode::{Instr, Symbol},
     Span,
 };
-use std::collections::HashMap;
 
-pub(super) struct Group<'a> {
+pub(crate) struct Group<'a> {
     recursive: bool,
     parts: Vec<Part<'a>>,
 }
@@ -36,7 +35,6 @@ pub(super) enum Key {
 
 #[derive(Default)]
 struct Fields<'a> {
-    indices: HashMap<Symbol, usize>,
     named: Vec<(Symbol, Span, Body<'a>)>,
     dynamic: Vec<(NodeId, Span, Body<'a>)>,
 }
@@ -46,16 +44,18 @@ impl<'a> Fields<'a> {
         match key {
             Key::Dynamic(id) => self.dynamic.push((id, span, value)),
             Key::Static(name) => {
-                if let Some(&index) = self.indices.get(&name) {
+                if let Some((_, _, first)) = self
+                    .named
+                    .iter_mut()
+                    .find(|(existing, _, _)| *existing == name)
+                {
                     // Validation guarantees only sets can share a static key.
                     // The first definition determines the recursive flag.
-                    let (Body::Set(first), Body::Set(next)) = (&mut self.named[index].2, value)
-                    else {
+                    let (Body::Set(first), Body::Set(next)) = (first, value) else {
                         unreachable!("conflicting static definitions")
                     };
                     first.parts.extend(next.parts);
                 } else {
-                    self.indices.insert(name, self.named.len());
                     self.named.push((name, span, value));
                 }
             }
@@ -108,15 +108,15 @@ impl<'a> Compiler<'a> {
             };
             for &binding in bindings {
                 match binding {
-                    Binding::Assign { path, value, .. } => {
+                    Binding::Assign { path, value } => {
                         self.assign(&mut fields, &ast[path], value)
                     }
-                    Binding::Inherit { from, names, .. } => {
+                    Binding::Inherit { from, names } => {
                         // One shared lazy source, evaluated in the new scope.
                         let source = from.map(|id| {
-                            let local = self.reserve();
+                            let local = self.reserve_slot(false, false);
                             self.lazy(id);
-                            self.later(Op::Init(local.slot), ast[id].span);
+                            self.later(Instr::Init(local.slot), ast[id].span);
                             local
                         });
                         for &attr in &ast[names] {
@@ -126,7 +126,10 @@ impl<'a> Compiler<'a> {
                             // Plain inherit must bypass the new recursive scope.
                             let value = match source {
                                 Some(local) => Body::Project(local, name),
-                                None => Body::Inherit(name, self.names.get(&name).copied()),
+                                None => Body::Inherit(
+                                    name,
+                                    self.names.get(name.0 as usize).copied().flatten(),
+                                ),
                             };
                             fields.add(Key::Static(name), span, value);
                         }
@@ -141,7 +144,7 @@ impl<'a> Compiler<'a> {
         let mark = self.declarations.len();
         let fields = self.collect(group.parts);
         if body.is_none() {
-            self.later(Op::NewSet, span);
+            self.later(Instr::NewSet(), span);
         }
         let overrides = group.recursive
             && body.is_none()
@@ -149,10 +152,19 @@ impl<'a> Compiler<'a> {
                 .named
                 .iter()
                 .any(|(name, _, _)| self.program.string(*name) == "__overrides");
-        let mut refresh = Vec::new();
+        let mut locals: Vec<Option<Local>> = Vec::with_capacity(fields.named.len());
         // Reserve all static cells before compiling *any* RHS. The queued
         // thunks can capture forward references without reading empty cells.
-        for (name, key_span, value) in fields.named {
+        for (name, _, _) in &fields.named {
+            let local = group.recursive.then(|| {
+                let local = self.reserve_slot(false, overrides);
+                self.bind(*name, local);
+                local
+            });
+            locals.push(local);
+        }
+        let mut refresh = Vec::new();
+        for ((name, key_span, value), local) in fields.named.into_iter().zip(locals) {
             let value_span = match &value {
                 Body::Expr(id) => {
                     // Nix prints the binding name on every curried parameter.
@@ -168,29 +180,26 @@ impl<'a> Compiler<'a> {
                 _ => key_span,
             };
             self.work.push(Task::Lazy(value, value_span));
-            if group.recursive {
-                let local = self.reserve();
-                self.bind(name, local);
+            if let Some(local) = local {
                 if overrides {
                     refresh.push((name, local.slot, key_span));
                 }
-                self.later(Op::Init(local.slot), key_span);
+                self.later(Instr::Init(local.slot), key_span);
                 if body.is_none() {
-                    self.later(Op::Local(local.slot), key_span);
+                    self.later(Instr::Local(local.slot), key_span);
                 }
             }
             if body.is_none() {
-                self.later(Op::Insert(name), key_span);
+                self.later(Instr::Insert(name), key_span);
             }
         }
         if overrides {
-            self.later(Op::ApplyOverrides, span);
+            self.later(Instr::ApplyOverrides(), span);
             // Keep the original cells so already-built closures see replacements.
             for (name, slot, key_span) in refresh {
-                self.later(Op::Dup, key_span);
-                self.later(Op::Text(name), key_span);
-                self.later(Op::Select, key_span);
-                self.later(Op::Init(slot), key_span);
+                self.later(Instr::Dup(), key_span);
+                self.later(Instr::SelectConst(name), key_span);
+                self.later(Instr::Init(slot), key_span);
             }
         }
         // Dynamic keys see the initialized static cells but never introduce
@@ -198,7 +207,7 @@ impl<'a> Compiler<'a> {
         for (id, key_span, value) in fields.dynamic {
             self.work.push(Task::Expr(id));
             self.work.push(Task::Lazy(value, key_span));
-            self.later(Op::InsertDynamic, key_span);
+            self.later(Instr::InsertDynamic(), key_span);
         }
         if let Some(body) = body {
             self.work.push(Task::Expr(body));

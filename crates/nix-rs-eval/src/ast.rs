@@ -3,7 +3,7 @@
 
 pub use crate::lexer::BinaryOp;
 use crate::Span;
-use std::{marker::PhantomData, num::NonZeroU32, ops::Index};
+use std::{fmt, marker::PhantomData, num::NonZeroU32, ops::Index};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeId(NonZeroU32);
@@ -13,12 +13,20 @@ impl NodeId {
     }
 }
 
-/// Contiguous children in a typed side arena.
+/// Contiguous children in a typed side arena. The slice only stores an index
+/// into the AST's shared range table, keeping node payloads compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slice<T> {
-    start: u32,
-    end: u32,
-    marker: PhantomData<T>,
+    index: u32,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Slice<T> {
+    #[inline]
+    fn range(self, ranges: &[(u32, u32)]) -> (usize, usize) {
+        let (start, end) = ranges[self.index as usize];
+        (start as usize, end as usize)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,10 +41,85 @@ pub enum UnaryOp {
     Negate,
 }
 
+/// Lambda parameter: either a plain name span or a reference to a side-table
+/// [Pattern]. Packed into 8 bytes using the high bit of the name's end offset
+/// as the pattern tag (source files are limited to 2 GiB).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Param(u64);
+
+const PARAM_PATTERN_BIT: u64 = 1 << 63;
+
+impl Param {
+    #[inline]
+    pub const fn name(span: Span) -> Self {
+        Self((span.start as u64) | ((span.end as u64) << 32))
+    }
+
+    #[inline]
+    pub const fn pattern(id: PatternId) -> Self {
+        Self(PARAM_PATTERN_BIT | id.0 as u64)
+    }
+
+    #[inline]
+    pub const fn is_pattern(self) -> bool {
+        self.0 & PARAM_PATTERN_BIT != 0
+    }
+
+    #[inline]
+    pub fn as_name(self) -> Option<Span> {
+        if self.is_pattern() {
+            None
+        } else {
+            Some(Span {
+                start: self.0 as u32,
+                end: (self.0 >> 32) as u32,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn as_pattern(self) -> Option<PatternId> {
+        self.is_pattern().then(|| PatternId((self.0 & !PARAM_PATTERN_BIT) as u32))
+    }
+}
+
+impl fmt::Debug for Param {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_name() {
+            Some(span) => f.debug_tuple("Name").field(&span).finish(),
+            None => f
+                .debug_tuple("Pattern")
+                .field(&self.as_pattern().unwrap())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternId(u32);
+
+impl PatternId {
+    #[inline]
+    pub(crate) fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pattern {
+    pub alias: Option<Span>,
+    pub formals: Slice<Formal>,
+    pub ellipsis: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Expr {
     Ident,
-    CurrentPosition,
     Integer(i64),
     Float(f64),
     Uri,
@@ -100,16 +183,6 @@ pub enum Expr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Param {
-    Name(Span),
-    Pattern {
-        alias: Option<Span>,
-        formals: Slice<Formal>,
-        ellipsis: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Formal {
     pub name: Span,
     pub default: Option<NodeId>,
@@ -118,12 +191,10 @@ pub struct Formal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
     Assign {
-        span: Span,
         path: Slice<Attr>,
         value: NodeId,
     },
     Inherit {
-        span: Span,
         from: Option<NodeId>,
         names: Slice<Attr>,
     },
@@ -136,12 +207,12 @@ pub enum Attr {
     Dynamic { span: Span, value: NodeId },
 }
 
-/// Literal and escape spans preserve spelling. Interpolation spans include `${…}`.
+/// Literal and escape spans preserve spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Literal(Span),
     Escape(Span),
-    Interpolation { span: Span, value: NodeId },
+    Interpolation { value: NodeId },
 }
 
 #[derive(Debug)]
@@ -149,16 +220,23 @@ pub struct Ast<'s> {
     pub root: NodeId,
     pub source: &'s str,
     pub(crate) nodes: Nodes,
+    pub(crate) ranges: Vec<(u32, u32)>,
     pub(crate) items: Arena<NodeId>,
     pub(crate) parts: Arena<Part>,
     pub(crate) attrs: Arena<Attr>,
     pub(crate) bindings: Arena<Binding>,
     pub(crate) formals: Arena<Formal>,
+    pub(crate) patterns: Vec<Pattern>,
 }
 
 impl Ast<'_> {
     pub fn nodes(&self) -> &[Node] {
         &self.nodes.0
+    }
+
+    #[inline]
+    pub fn pattern(&self, id: PatternId) -> &Pattern {
+        &self.patterns[id.index()]
     }
 }
 
@@ -176,12 +254,20 @@ impl Index<NodeId> for Ast<'_> {
     }
 }
 
+impl Index<PatternId> for Ast<'_> {
+    type Output = Pattern;
+    fn index(&self, id: PatternId) -> &Pattern {
+        &self.patterns[id.index()]
+    }
+}
+
 macro_rules! index_children {
     ($ty:ty, $field:ident) => {
         impl Index<Slice<$ty>> for Ast<'_> {
             type Output = [$ty];
             fn index(&self, slice: Slice<$ty>) -> &[$ty] {
-                &self.$field[slice]
+                let (start, end) = slice.range(&self.ranges);
+                &self.$field.0[start..end]
             }
         }
     };
@@ -210,15 +296,8 @@ impl Index<NodeId> for Nodes {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Arena<T>(Vec<T>);
-
-impl<T> Index<Slice<T>> for Arena<T> {
-    type Output = [T];
-    fn index(&self, slice: Slice<T>) -> &[T] {
-        &self.0[slice.start as usize..slice.end as usize]
-    }
-}
 
 /// Save the pending length before descending. Completed inner sequences are
 /// moved into the arena first, leaving each outer sequence contiguous.
@@ -237,12 +316,14 @@ impl<T> Default for Builder<T> {
 }
 
 impl<T> Builder<T> {
-    pub fn finish(&mut self, mark: usize) -> Slice<T> {
+    pub fn finish(&mut self, mark: usize, ranges: &mut Vec<(u32, u32)>) -> Slice<T> {
         let start = self.arena.0.len() as u32;
         self.arena.0.extend(self.pending.drain(mark..));
+        let end = self.arena.0.len() as u32;
+        let index = ranges.len() as u32;
+        ranges.push((start, end));
         Slice {
-            start,
-            end: self.arena.0.len() as u32,
+            index,
             marker: PhantomData,
         }
     }

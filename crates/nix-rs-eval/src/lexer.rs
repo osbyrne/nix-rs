@@ -87,14 +87,169 @@ pub struct Lexer<'s> {
     source: &'s str,
     pos: usize,
     modes: Vec<Mode>,
-    // Cache failed path/URI lookahead across runs such as 1+2+3+... .
-    path_end: usize,
-    scheme_end: usize,
     done: bool,
 }
 
-fn path_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')
+// Character classes in a single 256-byte lookup table.
+const IDENT_START: u8 = 1 << 0;
+const IDENT_CONT: u8 = 1 << 1;
+const PATH_CHAR: u8 = 1 << 2;
+const DIGIT: u8 = 1 << 3;
+const SPACE: u8 = 1 << 4;
+const URI_CHAR: u8 = 1 << 5;
+const URI_SCHEME: u8 = 1 << 6;
+
+const fn build_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut f = 0u8;
+        let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+        let digit = b >= b'0' && b <= b'9';
+        if alpha || b == b'_' {
+            f |= IDENT_START;
+        }
+        if alpha || digit || b == b'_' || b == b'\'' || b == b'-' {
+            f |= IDENT_CONT;
+        }
+        if alpha || digit || matches!(b, b'.' | b'_' | b'-' | b'+') {
+            f |= PATH_CHAR;
+        }
+        if digit {
+            f |= DIGIT;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            f |= SPACE;
+        }
+        if (f & PATH_CHAR) != 0
+            || matches!(
+                b,
+                b'%' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'$' | b',' | b'!' | b'~'
+                    | b'*' | b'\''
+            )
+        {
+            f |= URI_CHAR;
+        }
+        if alpha || digit || matches!(b, b'+' | b'-' | b'.') {
+            f |= URI_SCHEME;
+        }
+        lut[i] = f;
+        i += 1;
+    }
+    lut
+}
+
+const LUT: [u8; 256] = build_lut();
+
+#[inline]
+fn is_path_char(b: u8) -> bool {
+    (LUT[b as usize] & PATH_CHAR) != 0
+}
+
+#[inline]
+fn path_after_slash(source: &str, pos: usize) -> bool {
+    source.get(pos..).is_some_and(|rest| {
+        rest.starts_with("${") || rest.as_bytes().first().is_some_and(|&b| is_path_char(b))
+    })
+}
+
+// Safe 8-byte SWAR classification. Each helper returns 0x80 in every byte
+// lane whose input byte belongs to the class; non-ASCII bytes never match.
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+
+#[inline]
+fn swar_eq(word: u64, c: u8) -> u64 {
+    let x = word ^ (SWAR_LO.wrapping_mul(c as u64));
+    // Adding 0x7f to each low 7-bit lane cannot carry across bytes and sets
+    // the high bit exactly for non-zero lanes; `| x` covers high-bit lanes.
+    let nonzero = ((x & !SWAR_HI).wrapping_add(!SWAR_HI) | x) & SWAR_HI;
+    !nonzero & SWAR_HI
+}
+
+#[inline]
+fn swar_ge(word: u64, n: u8) -> u64 {
+    (word | SWAR_HI).wrapping_sub(SWAR_LO.wrapping_mul(n as u64)) & SWAR_HI
+}
+
+#[inline]
+fn swar_range(word: u64, lo: u8, hi: u8) -> u64 {
+    let ge_lo = swar_ge(word, lo);
+    // hi <= 126 for all ASCII ranges used here; hi == 127 handled by ge(128)=0.
+    let ge_after = if hi >= 127 {
+        0
+    } else {
+        swar_ge(word, hi + 1)
+    };
+    ge_lo & !ge_after & !word & SWAR_HI
+}
+
+#[inline]
+fn mask_space(word: u64) -> u64 {
+    swar_eq(word, b' ') | swar_eq(word, b'\t') | swar_eq(word, b'\r') | swar_eq(word, b'\n')
+}
+
+#[inline]
+fn mask_ident_cont(word: u64) -> u64 {
+    swar_range(word, b'A', b'Z')
+        | swar_range(word, b'a', b'z')
+        | swar_range(word, b'0', b'9')
+        | swar_eq(word, b'_')
+        | swar_eq(word, b'\'')
+        | swar_eq(word, b'-')
+}
+
+#[inline]
+fn mask_path(word: u64) -> u64 {
+    swar_range(word, b'A', b'Z')
+        | swar_range(word, b'a', b'z')
+        | swar_range(word, b'0', b'9')
+        | swar_eq(word, b'.')
+        | swar_eq(word, b'_')
+        | swar_eq(word, b'-')
+        | swar_eq(word, b'+')
+}
+
+#[inline]
+fn mask_digit(word: u64) -> u64 {
+    swar_range(word, b'0', b'9')
+}
+
+#[inline]
+fn mask_uri(word: u64) -> u64 {
+    mask_path(word)
+        | swar_eq(word, b'%')
+        | swar_eq(word, b'/')
+        | swar_eq(word, b'?')
+        | swar_eq(word, b':')
+        | swar_eq(word, b'@')
+        | swar_eq(word, b'&')
+        | swar_eq(word, b'=')
+        | swar_eq(word, b'$')
+        | swar_eq(word, b',')
+        | swar_eq(word, b'!')
+        | swar_eq(word, b'~')
+        | swar_eq(word, b'*')
+        | swar_eq(word, b'\'')
+}
+
+#[inline]
+fn run_class(bytes: &[u8], mut at: usize, mask: fn(u64) -> u64, flag: u8) -> usize {
+    let mut chunks = bytes[at..].chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        if mask(word) != SWAR_HI {
+            break;
+        }
+        at += 8;
+    }
+    while at < bytes.len() && (LUT[bytes[at] as usize] & flag) != 0 {
+        at += 1;
+    }
+    at
 }
 
 fn run(bytes: &[u8], mut at: usize, accept: impl Fn(u8) -> bool) -> usize {
@@ -110,8 +265,6 @@ impl<'s> Lexer<'s> {
             source,
             pos: 0,
             modes: Vec::new(),
-            path_end: 0,
-            scheme_end: 0,
             done: false,
         }
     }
@@ -142,9 +295,7 @@ impl<'s> Lexer<'s> {
     fn skip_trivia(&mut self) -> Result<(), SyntaxError> {
         loop {
             let bytes = self.source.as_bytes();
-            self.pos = run(bytes, self.pos, |b| {
-                matches!(b, b' ' | b'\t' | b'\r' | b'\n')
-            });
+            self.pos = run_class(bytes, self.pos, mask_space, SPACE);
             let rest = &self.source[self.pos..];
             if rest.starts_with('#') {
                 self.pos += rest.find(['\r', '\n']).unwrap_or(rest.len());
@@ -225,18 +376,44 @@ impl<'s> Lexer<'s> {
             return Ok(self.interpolation());
         }
         let bytes = self.source.as_bytes();
-        let mut i = self.pos + usize::from(first && bytes.get(self.pos) == Some(&b'~'));
-        i = run(bytes, i, |b| path_char(b) || b == b'/');
+        let mut i = self.pos;
+        if first && bytes.get(i) == Some(&b'~') {
+            i += 1;
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if is_path_char(b) {
+                i += 1;
+            } else if b == b'/' {
+                if bytes.get(i + 1) == Some(&b'/') {
+                    if self
+                        .source
+                        .get(i + 2..)
+                        .is_some_and(|tail| tail.starts_with("${"))
+                    {
+                        // `./a//${x}`: keep the first slash in this segment and
+                        // leave the second slash to the path text continuation.
+                        i += 1;
+                        break;
+                    }
+                    if i + 2 >= bytes.len() {
+                        return Err(self.error(i + 1, 1, "path has a trailing slash"));
+                    }
+                    return Err(self.error(i, 2, "empty path component"));
+                }
+                i += 1;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                break;
+            } else {
+                break;
+            }
+        }
         if i == self.pos {
             self.modes.pop();
             return Ok(self.emit(PathEnd, i));
         }
-        if first {
-            if let Some(offset) = self.source[self.pos..i].find("//") {
-                return Err(self.error(self.pos + offset, 2, "empty path component"));
-            }
-        }
-        if bytes[i - 1] == b'/' && !self.source[i..].starts_with("${") {
+        let tail = &self.source[i..];
+        if bytes[i - 1] == b'/' && !tail.starts_with("${") && !tail.starts_with("/${") {
             return Err(self.error(i - 1, 1, "path has a trailing slash"));
         }
         Ok(self.emit(if first { Path } else { Text }, i))
@@ -245,7 +422,7 @@ impl<'s> Lexer<'s> {
     fn number(&mut self) -> Token {
         use TokenKind::*;
         let bytes = self.source.as_bytes();
-        let digits = |i| run(bytes, i, |b| b.is_ascii_digit());
+        let digits = |i| run_class(bytes, i, mask_digit, DIGIT);
         let dot = digits(self.pos);
         if bytes.get(dot) == Some(&b'.') {
             let end = digits(dot + 1);
@@ -288,37 +465,40 @@ impl<'s> Lexer<'s> {
 
         // Paths and URL literals win longest-match over keywords, operators,
         // numbers, identifiers and the colon of a lambda.
-        if path_char(b) || matches!(b, b'~' | b'/') {
-            if i >= self.path_end {
-                self.path_end = run(bytes, i, path_char);
-            }
-            let slash = if b == b'~' { i + 1 } else { self.path_end };
-            if bytes.get(slash) == Some(&b'/')
-                && (bytes.get(slash + 1).is_some_and(|&c| path_char(c))
-                    || self.source[slash + 1..].starts_with("${"))
-            {
+        if b == b'~' {
+            if bytes.get(i + 1) == Some(&b'/') && path_after_slash(self.source, i + 2) {
                 self.modes.push(Mode::Path);
                 return self.path(true);
             }
-        }
-        if b.is_ascii_alphabetic() {
-            if i >= self.scheme_end {
-                self.scheme_end = run(bytes, i, |c| path_char(c) && c != b'_');
+        } else if b == b'/' {
+            if path_after_slash(self.source, i + 1) {
+                self.modes.push(Mode::Path);
+                return self.path(true);
             }
-            if bytes.get(self.scheme_end) == Some(&b':') {
-                let end = run(bytes, self.scheme_end + 1, |c| {
-                    path_char(c) || b"%/?:@&=$,!~*'".contains(&c)
-                });
-                if end > self.scheme_end + 1 {
-                    return Ok(self.emit(Uri, end));
+        } else if (LUT[b as usize] & IDENT_START) != 0 {
+            // One identifier scan serves path, URI, keyword and identifier.
+            let ident_end = run_class(bytes, i, mask_ident_cont, IDENT_CONT);
+            let mut word_end = ident_end;
+            if bytes
+                .get(word_end)
+                .is_some_and(|&c| (LUT[c as usize] & PATH_CHAR) != 0)
+            {
+                word_end = run_class(bytes, word_end, mask_path, PATH_CHAR);
+            }
+            if bytes.get(word_end) == Some(&b'/') && path_after_slash(self.source, word_end + 1) {
+                self.modes.push(Mode::Path);
+                return self.path(true);
+            }
+            if b.is_ascii_alphabetic() && bytes.get(word_end) == Some(&b':') {
+                let scheme = &self.source[i..word_end];
+                if !scheme.contains('_') {
+                    let end = run_class(bytes, word_end + 1, mask_uri, URI_CHAR);
+                    if end > word_end + 1 {
+                        return Ok(self.emit(Uri, end));
+                    }
                 }
             }
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let end = run(bytes, i, |c| {
-                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'-')
-            });
-            let kind = match &self.source[i..end] {
+            let kind = match &self.source[i..ident_end] {
                 "if" => If,
                 "then" => Then,
                 "else" => Else,
@@ -331,15 +511,22 @@ impl<'s> Lexer<'s> {
                 "or" => Or,
                 _ => Ident,
             };
-            return Ok(self.emit(kind, end));
+            return Ok(self.emit(kind, ident_end));
+        } else if (LUT[b as usize] & PATH_CHAR) != 0 {
+            let word_end = run_class(bytes, i, mask_path, PATH_CHAR);
+            if bytes.get(word_end) == Some(&b'/') && path_after_slash(self.source, word_end + 1) {
+                self.modes.push(Mode::Path);
+                return self.path(true);
+            }
         }
+
         if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
             return Ok(self.number());
         }
         if b == b'<' {
             let mut j = i + 1;
             loop {
-                let end = run(bytes, j, path_char);
+                let end = run_class(bytes, j, mask_path, PATH_CHAR);
                 if end == j {
                     break;
                 }
@@ -358,10 +545,11 @@ impl<'s> Lexer<'s> {
             Some(b"''") => {
                 self.modes.push(Mode::Indented(i as u32));
                 let newline = run(bytes, i + 2, |c| c == b' ');
-                let end = if bytes.get(newline) == Some(&b'\n') {
-                    newline + 1
-                } else {
-                    i + 2
+                let end = match bytes.get(newline) {
+                    Some(b'\n') => newline + 1,
+                    Some(b'\r') if bytes.get(newline + 1) == Some(&b'\n') => newline + 2,
+                    Some(b'\r') => newline + 1,
+                    _ => i + 2,
                 };
                 return Ok(self.emit(Indent, end));
             }
@@ -424,8 +612,8 @@ impl<'s> Lexer<'s> {
     }
 
     fn scan(&mut self) -> Result<Token, SyntaxError> {
-        if self.source.len() > u32::MAX as usize {
-            return Err(self.error(0, 0, "source too large for 32-bit byte offsets"));
+        if self.source.len() > i32::MAX as usize {
+            return Err(self.error(0, 0, "source too large for 31-bit byte offsets"));
         }
         match self.modes.last().copied() {
             Some(Mode::String(start)) => self.string(start, false),
@@ -556,6 +744,56 @@ mod tests {
                 (Eof, "")
             ]
         );
+    }
+
+    #[test]
+    fn path_edges() {
+        assert!(Lexer::new("./a//b").next().unwrap().is_err());
+        assert!(Lexer::new("./a/").next().unwrap().is_err());
+        assert!(Lexer::new("foo/bar/").next().unwrap().is_err());
+        assert_eq!(
+            tokens("~/${x}"),
+            [
+                (Path, "~/"),
+                (Interpolation, "${"),
+                (Ident, "x"),
+                (RBrace, "}"),
+                (PathEnd, ""),
+                (Eof, "")
+            ]
+        );
+        assert_eq!(
+            tokens("a//b"),
+            [
+                (Ident, "a"),
+                (Binary(BinaryOp::Update), "//"),
+                (Ident, "b"),
+                (Eof, "")
+            ]
+        );
+        assert_eq!(
+            tokens("./a//${x}"),
+            [
+                (Path, "./a/"),
+                (Text, "/"),
+                (Interpolation, "${"),
+                (Ident, "x"),
+                (RBrace, "}"),
+                (PathEnd, ""),
+                (Eof, "")
+            ]
+        );
+    }
+
+    #[test]
+    fn swar_boundaries_match_scalar_lut() {
+        for len in 0..40 {
+            let s = "abc-XYZ_019'".repeat(4);
+            let bytes = &s.as_bytes()[..len.min(s.len())];
+            let at = run_class(bytes, 0, mask_ident_cont, IDENT_CONT);
+            let scalar = run(bytes, 0, |b| (LUT[b as usize] & IDENT_CONT) != 0);
+            assert_eq!(at, scalar);
+        }
     }
 
     #[test]

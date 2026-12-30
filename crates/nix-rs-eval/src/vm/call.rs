@@ -395,14 +395,13 @@ impl WorkerVm<'_, '_> {
                 let base = self.enter(closure);
                 self.shared.heap.cells.get(base).write(arg);
                 let module = self.module(closure.program).clone();
-                if let ChunkKind::Pattern {
-                    formals, ellipsis, ..
-                } = &module.program().chunks[closure.chunk as usize].kind
-                {
+                let chunk = &module.program().chunks[closure.chunk as usize];
+                if let ChunkKind::Pattern { ellipsis, .. } = chunk.kind {
+                    let formals = chunk.formals(module.program());
                     let attrs = self.set_attrs(arg.set()?);
                     let mut matched = 0;
                     for (i, formal) in formals.iter().enumerate() {
-                        let name = module.program().string(formal.name);
+                        let name = module.program().string(formal.name());
                         if let Some(value) = attrs.get(name) {
                             self.shared
                                 .heap
@@ -410,7 +409,7 @@ impl WorkerVm<'_, '_> {
                                 .get(base.offset(1 + i))
                                 .write(*value);
                             matched += 1;
-                        } else if !formal.optional {
+                        } else if !formal.optional() {
                             return Err(format!("missing required argument '{name}'").into());
                         }
                     }
@@ -949,12 +948,11 @@ impl WorkerVm<'_, '_> {
                         let (closure, _) = *self.shared.heap.closures.get(cid);
                         let module = self.module(closure.program).clone();
                         let mut attrs = Attrs::new();
-                        if let ChunkKind::Pattern { formals, .. } =
-                            &module.program().chunks[closure.chunk as usize].kind
-                        {
-                            for f in formals {
-                                let name: Arc<str> = module.program().string(f.name).into();
-                                attrs.insert(name, Value::Bool(f.optional));
+                        let chunk = &module.program().chunks[closure.chunk as usize];
+                        if matches!(chunk.kind, ChunkKind::Pattern { .. }) {
+                            for f in chunk.formals(module.program()) {
+                                let name: Arc<str> = module.program().string(f.name()).into();
+                                attrs.insert(name, Value::Bool(f.optional()));
                             }
                         }
                         self.push_set(attrs);

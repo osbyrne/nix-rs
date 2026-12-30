@@ -1,5 +1,8 @@
 use super::*;
-use crate::Hash;
+use crate::hash::encode_hex_buf;
+use crate::{Hash, Sha256Digest};
+use sha2::{Digest, Sha256};
+use std::io;
 
 /// Ordinary outputs share a hash. Fixed outputs are identified independently
 /// of their build recipes. Dynamic and floating inputs may need realization.
@@ -10,50 +13,177 @@ pub enum HashModulo {
     Deferred,
 }
 
+/// Reusable cache of unmasked `hashDerivationModulo` results keyed by derivation store path.
+#[derive(Clone, Debug, Default)]
+pub struct HashModuloCache {
+    entries: BTreeMap<StorePath, HashModulo>,
+}
+
+impl HashModuloCache {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, path: &StorePath) -> Option<&HashModulo> {
+        self.entries.get(path)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, path: StorePath, value: HashModulo) -> Option<HashModulo> {
+        self.entries.insert(path, value)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, path: &StorePath) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Small stack-buffered writer into `Sha256` to coalesce tiny ATerm punctuation
+/// writes into multi-block SHA-256 updates with zero heap allocations.
+struct Sha256Buf {
+    hasher: Sha256,
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl Sha256Buf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn finalize(mut self) -> [u8; 32] {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+        }
+        self.hasher.finalize().into()
+    }
+}
+
+impl io::Write for Sha256Buf {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.len + data.len() <= self.buf.len() {
+            self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+            self.len += data.len();
+            return Ok(());
+        }
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        if data.len() >= self.buf.len() {
+            self.hasher.update(data);
+        } else {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.len = data.len();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+
 impl Derivation {
-    /// Compute Nix's hashDerivationModulo. Mask the root's output paths and
+    /// Compute Nix's `hashDerivationModulo`. Mask the root's output paths and
     /// corresponding environment entries when calculating its output paths.
     /// Input derivations are always hashed unmasked, once per store path.
     pub fn hash_modulo(
         &self,
         mask_outputs: bool,
+        load: impl FnMut(&StorePath) -> Result<Self, String>,
+    ) -> Result<HashModulo, String> {
+        let mut cache = HashModuloCache::new();
+        self.hash_modulo_with_cache(mask_outputs, &mut cache, load)
+    }
+
+    /// Compute Nix's `hashDerivationModulo` using an external [`HashModuloCache`]
+    /// so shared transitive derivation graphs are loaded and hashed at most once.
+    pub fn hash_modulo_with_cache(
+        &self,
+        mask_outputs: bool,
+        cache: &mut HashModuloCache,
         mut load: impl FnMut(&StorePath) -> Result<Self, String>,
     ) -> Result<HashModulo, String> {
-        // Use an explicit postorder traversal so deep graphs don't exhaust the stack.
-        enum Work {
-            Visit(StorePath),
-            Finish(StorePath, Derivation),
+        if self.input_drvs.is_empty() || !self.needs_inputs() {
+            return self.hash_with_inputs(mask_outputs, cache);
         }
-        let mut cache = BTreeMap::new();
-        let mut visiting = BTreeSet::new();
-        let mut work = Vec::new();
-        let schedule = |drv: &Self, work: &mut Vec<Work>| {
+
+        // Explicit 2-stack postorder traversal: `visit` holds pending input paths and
+        // `finish` holds `(path, drv, visit_len_mark)` frames ready to complete once
+        // all of their pushed children have been popped from `visit` (O(1) push/pop,
+        // no `Vec::insert`).
+        let mut visiting: BTreeSet<StorePath> = BTreeSet::new();
+        let mut visit: Vec<StorePath> = self.input_drvs.keys().cloned().collect();
+        let mut finish: Vec<(StorePath, Derivation, usize)> = Vec::new();
+
+        loop {
+            while let Some(&(_, _, mark)) = finish.last() {
+                if visit.len() > mark {
+                    break;
+                }
+                let (path, drv, _) = finish.pop().unwrap();
+                visiting.remove(&path);
+                let modulo = drv.hash_with_inputs(false, cache)?;
+                cache.insert(path, modulo);
+            }
+
+            let Some(path) = visit.pop() else {
+                break;
+            };
+            if cache.contains_key(&path) {
+                continue;
+            }
+            if !visiting.insert(path.clone()) {
+                return Err(format!("cyclic derivation input {path}"));
+            }
+            let drv = load(&path)?;
+            let mark = visit.len();
             if drv.needs_inputs() {
-                work.extend(drv.input_drvs.keys().cloned().map(Work::Visit));
+                visit.extend(drv.input_drvs.keys().cloned());
             }
-        };
-        schedule(self, &mut work);
-        while let Some(step) = work.pop() {
-            match step {
-                Work::Visit(path) => {
-                    if cache.contains_key(&path) {
-                        continue;
-                    }
-                    if !visiting.insert(path.clone()) {
-                        return Err(format!("cyclic derivation input {path}"));
-                    }
-                    let drv = load(&path)?;
-                    let start = work.len();
-                    schedule(&drv, &mut work);
-                    work.insert(start, Work::Finish(path, drv));
-                }
-                Work::Finish(path, drv) => {
-                    visiting.remove(&path);
-                    cache.insert(path, drv.hash_with_inputs(false, &cache)?);
-                }
-            }
+            finish.push((path, drv, mark));
         }
-        self.hash_with_inputs(mask_outputs, &cache)
+
+        self.hash_with_inputs(mask_outputs, cache)
     }
 
     fn needs_inputs(&self) -> bool {
@@ -63,13 +193,13 @@ impl Derivation {
             && self
                 .input_drvs
                 .values()
-                .all(|i| i.dynamic_outputs.is_empty())
+                .all(|i| !i.has_dynamic_outputs())
     }
 
     fn hash_with_inputs(
         &self,
         mask: bool,
-        cache: &BTreeMap<StorePath, HashModulo>,
+        cache: &HashModuloCache,
     ) -> Result<HashModulo, String> {
         let first = self
             .outputs
@@ -83,47 +213,78 @@ impl Derivation {
         {
             return Err("mixed derivation output types".into());
         }
-        if let Output::Fixed { path, algo, digest } = first {
+        if let Output::Fixed(fixed) = first {
             if self.outputs.len() != 1 || !self.outputs.contains_key("out") {
                 return Err("expected one fixed output named 'out'".into());
             }
-            let fingerprint = format!("fixed:out:{}:{}:{path}", algo.aterm(), hex(digest));
+            let mut hasher = Sha256::new();
+            hasher.update(b"fixed:out:");
+            let prefix = fixed.algo.method.aterm_prefix();
+            if !prefix.is_empty() {
+                hasher.update(prefix.as_bytes());
+            }
+            hasher.update(fixed.algo.algorithm.as_str().as_bytes());
+            hasher.update(b":");
+            let mut hex_buf = [0u8; 128];
+            if fixed.digest.len() * 2 <= hex_buf.len() {
+                hasher.update(encode_hex_buf(&fixed.digest, &mut hex_buf));
+            } else {
+                for chunk in fixed.digest.chunks(64) {
+                    hasher.update(encode_hex_buf(chunk, &mut hex_buf));
+                }
+            }
+            hasher.update(b":");
+            hasher.update(fixed.path.as_str().as_bytes());
             return Ok(HashModulo::Fixed(BTreeMap::from([(
                 "out".into(),
-                Hash::sha256(fingerprint.as_bytes()),
+                Hash::Sha256(hasher.finalize().into()),
             )])));
         }
         if !self.needs_inputs() {
             return Ok(HashModulo::Deferred);
         }
 
-        // Re-sort by digest and merge selections when two paths have the same hash.
-        let mut inputs = BTreeMap::<String, Input>::new();
+        // Re-sort by SHA-256 digest (identical ordering to lowercase hex) and merge
+        // output selections when two paths share the same modulo hash, with zero
+        // 64-byte hex String key allocations.
+        let mut inputs = BTreeMap::<Sha256Digest, OutputSet>::new();
         for (path, node) in &self.input_drvs {
-            match &cache[path] {
+            let entry = cache
+                .get(path)
+                .ok_or_else(|| format!("missing cached hash for derivation input {path}"))?;
+            match entry {
                 HashModulo::Deferred => return Ok(HashModulo::Deferred),
                 HashModulo::Regular(hash) => {
+                    let digest = hash
+                        .sha256_digest()
+                        .ok_or_else(|| format!("non-sha256 modulo hash for {path}"))?;
                     inputs
-                        .entry(hash.to_hex())
-                        .or_default()
-                        .outputs
-                        .extend(node.outputs.iter().cloned());
+                        .entry(digest)
+                        .and_modify(|existing| existing.extend_from(&node.outputs))
+                        .or_insert_with(|| node.outputs.clone());
                 }
                 HashModulo::Fixed(hashes) => {
                     for name in &node.outputs {
                         let hash = hashes
                             .get(name)
                             .ok_or_else(|| format!("{path} has no output '{name}'"))?;
+                        let digest = hash
+                            .sha256_digest()
+                            .ok_or_else(|| format!("non-sha256 modulo hash for {path}"))?;
                         inputs
-                            .entry(hash.to_hex())
-                            .or_default()
-                            .outputs
-                            .insert("out".into());
+                            .entry(digest)
+                            .and_modify(|existing| {
+                                existing.insert("out".to_owned());
+                            })
+                            .or_insert(OutputSet::Out);
                     }
                 }
             }
         }
-        let bytes = self.encode(mask, inputs.iter().map(|(k, v)| (k.as_str(), v)));
-        Ok(HashModulo::Regular(Hash::sha256(&bytes)))
+
+        let mut sink = Sha256Buf::new();
+        self.encode_modulo_into(mask, &inputs, &mut sink)
+            .expect("hashing ATerm into Sha256 cannot fail");
+        Ok(HashModulo::Regular(Hash::Sha256(sink.finalize())))
     }
 }

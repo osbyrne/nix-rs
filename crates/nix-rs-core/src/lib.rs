@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blake3;
 pub mod derivation;
 pub mod hash;
 mod legacy_hash;
@@ -9,7 +10,7 @@ pub mod nar;
 pub mod nixbase32;
 pub mod store_path;
 
-pub use hash::Hash;
+pub use hash::{Hash, HashAlgorithm, Sha256Digest};
 pub use store_path::{
     make_fixed_output_path, make_store_path, make_text_path, placeholder, FileIngestionMethod,
     StorePath, StorePathError,

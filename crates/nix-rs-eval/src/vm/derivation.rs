@@ -8,7 +8,10 @@ use super::{
     Attrs, CoerceMode, Result, Task, Value, WorkerVm,
 };
 use nix_rs_core::{
-    derivation::{ContentAlgorithm, Derivation, HashModulo, Output as DrvOutput},
+    derivation::{
+        ContentAlgorithm, ContentIngestionMethod, Derivation, HashModulo, Input,
+        Output as DrvOutput,
+    },
     hash::HashAlgorithm,
     make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, Hash, StorePath,
     DEFAULT_STORE_DIR,
@@ -502,9 +505,10 @@ impl WorkerVm<'_, '_> {
                 ContextElement::Built { drv_path, output } => {
                     drv.input_drvs
                         .entry(drv_path.clone())
-                        .or_default()
-                        .outputs
-                        .insert(output.clone());
+                        .and_modify(|inp| {
+                            inp.outputs.insert(output.clone());
+                        })
+                        .or_insert_with(|| Input::single(output.clone()));
                 }
                 ContextElement::DrvDeep(root_drv) => {
                     let mut visited = BTreeSet::new();
@@ -543,8 +547,8 @@ impl WorkerVm<'_, '_> {
             }
             let mode_str = build.output_hash_mode.as_deref().unwrap_or("flat");
             let (ingestion, aterm_method) = match mode_str {
-                "flat" => (FileIngestionMethod::Flat, "flat"),
-                "recursive" => (FileIngestionMethod::Recursive, "nar"),
+                "flat" => (FileIngestionMethod::Flat, ContentIngestionMethod::Flat),
+                "recursive" => (FileIngestionMethod::Recursive, ContentIngestionMethod::Nar),
                 other => return Err(format!("invalid outputHashMode '{other}'").into()),
             };
             let algo_hint = match build.output_hash_algo.as_deref() {
@@ -557,14 +561,11 @@ impl WorkerVm<'_, '_> {
                     .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
             drv.outputs.insert(
                 "out".into(),
-                DrvOutput::Fixed {
-                    path: out_path.clone(),
-                    algo: ContentAlgorithm {
-                        method: aterm_method,
-                        algorithm: hash.algorithm(),
-                    },
-                    digest: hash.as_bytes().to_vec(),
-                },
+                DrvOutput::fixed(
+                    out_path.clone(),
+                    ContentAlgorithm::new(aterm_method, hash.algorithm_kind()),
+                    hash.as_bytes(),
+                ),
             );
             drv.env
                 .insert(b"out".to_vec(), out_path.as_str().as_bytes().to_vec());

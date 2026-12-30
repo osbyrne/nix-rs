@@ -3,7 +3,10 @@ use nix_rs_build::{
     LocalBuildStore, SandboxMode,
 };
 use nix_rs_core::{
-    derivation::{ContentAlgorithm, Derivation, HashModulo, Input, Output as DrvOutput},
+    derivation::{
+        ContentAlgorithm, ContentIngestionMethod, Derivation, HashModulo, Input,
+        Output as DrvOutput,
+    },
     make_fixed_output_path, make_store_path, make_text_path, FileIngestionMethod, Hash, StorePath,
     DEFAULT_STORE_DIR,
 };
@@ -63,7 +66,7 @@ fn make_pure_drv(
             (*dep_drv).clone(),
             Input {
                 outputs: dep_outs.iter().map(|s| (*s).to_owned()).collect(),
-                dynamic_outputs: BTreeMap::new(),
+                dynamic_outputs: None,
             },
         );
     }
@@ -118,20 +121,17 @@ fn make_fod_drv(
 ) -> (StorePath, StorePath) {
     let out_path = make_fixed_output_path(DEFAULT_STORE_DIR, name, method, &expected_hash).unwrap();
     let aterm_method = match method {
-        FileIngestionMethod::Flat => "flat",
-        FileIngestionMethod::Recursive => "nar",
+        FileIngestionMethod::Flat => ContentIngestionMethod::Flat,
+        FileIngestionMethod::Recursive => ContentIngestionMethod::Nar,
     };
     let mut drv = Derivation {
         outputs: BTreeMap::from([(
             "out".to_owned(),
-            DrvOutput::Fixed {
-                path: out_path.clone(),
-                algo: ContentAlgorithm {
-                    method: aterm_method,
-                    algorithm: expected_hash.algorithm(),
-                },
-                digest: expected_hash.as_bytes().to_vec(),
-            },
+            DrvOutput::fixed(
+                out_path.clone(),
+                ContentAlgorithm::new(aterm_method, expected_hash.algorithm_kind()),
+                expected_hash.as_bytes(),
+            ),
         )]),
         input_drvs: BTreeMap::new(),
         input_srcs: BTreeSet::new(),
@@ -589,13 +589,7 @@ fn cycle_detection_reports_exact_cycle() {
 
     let drv_a = Derivation {
         outputs: BTreeMap::from([("out".into(), DrvOutput::InputAddressed(out_a))]),
-        input_drvs: BTreeMap::from([(
-            drv_b_path.clone(),
-            Input {
-                outputs: BTreeSet::from(["out".into()]),
-                dynamic_outputs: BTreeMap::new(),
-            },
-        )]),
+        input_drvs: BTreeMap::from([(drv_b_path.clone(), Input::out())]),
         input_srcs: BTreeSet::new(),
         platform: b"x86_64-linux".to_vec(),
         builder: b"/bin/sh".to_vec(),
@@ -604,13 +598,7 @@ fn cycle_detection_reports_exact_cycle() {
     };
     let drv_b = Derivation {
         outputs: BTreeMap::from([("out".into(), DrvOutput::InputAddressed(out_b))]),
-        input_drvs: BTreeMap::from([(
-            drv_a_path.clone(),
-            Input {
-                outputs: BTreeSet::from(["out".into()]),
-                dynamic_outputs: BTreeMap::new(),
-            },
-        )]),
+        input_drvs: BTreeMap::from([(drv_a_path.clone(), Input::out())]),
         input_srcs: BTreeSet::new(),
         platform: b"x86_64-linux".to_vec(),
         builder: b"/bin/sh".to_vec(),

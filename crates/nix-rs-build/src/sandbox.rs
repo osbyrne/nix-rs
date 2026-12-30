@@ -465,10 +465,8 @@ fn run_staged(
     // Point output env vars at our temporary staging store dir
     // so outputs don't collide with read-only `/nix/store`.
     for (out_name, out_spec) in &req.drv.outputs {
-        let sp = match out_spec {
-            nix_rs_core::derivation::Output::InputAddressed(p)
-            | nix_rs_core::derivation::Output::Fixed { path: p, .. } => p,
-            _ => continue,
+        let Some(sp) = out_spec.fixed_path() else {
+            continue;
         };
         let staged_out = store_staging.join(sp.base_name());
         let key = out_name.as_bytes().to_vec();

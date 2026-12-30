@@ -324,13 +324,13 @@ impl BuildScheduler {
             let node = &dag.nodes[root_id];
             let mut map = BTreeMap::new();
             for out_name in &node.requested_outputs {
-                if let Some(out_spec) = node.derivation.outputs.get(out_name) {
-                    match out_spec {
-                        DrvOutput::InputAddressed(p) | DrvOutput::Fixed { path: p, .. } => {
-                            map.insert(out_name.clone(), p.clone());
-                        }
-                        _ => {}
-                    }
+                if let Some(p) = node
+                    .derivation
+                    .outputs
+                    .get(out_name)
+                    .and_then(DrvOutput::fixed_path)
+                {
+                    map.insert(out_name.clone(), p.clone());
                 }
             }
             resolved_targets.insert(node.drv_path.clone(), map);
@@ -490,18 +490,15 @@ fn build_single_node(
                     reason: format!("missing referenced output '{out_name}'"),
                 }
             })?;
-            match out_spec {
-                DrvOutput::InputAddressed(p) | DrvOutput::Fixed { path: p, .. } => {
-                    direct_inputs.insert(p.clone());
-                }
-                _ => {
-                    return Err(BuildError::UnsupportedDerivation {
-                        drv_path: drv_path.clone(),
-                        reason: format!(
-                            "input derivation '{dep_drv_path}' output '{out_name}' has no fixed path"
-                        ),
-                    });
-                }
+            if let Some(p) = out_spec.fixed_path() {
+                direct_inputs.insert(p.clone());
+            } else {
+                return Err(BuildError::UnsupportedDerivation {
+                    drv_path: drv_path.clone(),
+                    reason: format!(
+                        "input derivation '{dep_drv_path}' output '{out_name}' has no fixed path"
+                    ),
+                });
             }
         }
     }
@@ -523,7 +520,7 @@ fn build_single_node(
     let is_fixed_output = drv
         .outputs
         .values()
-        .all(|o| matches!(o, DrvOutput::Fixed { .. }));
+        .all(|o| matches!(o, DrvOutput::Fixed(_)));
 
     let on_log_line: Option<LogLineCallback> = config.event_hook.as_ref().map(|hook| {
         let hook = Arc::clone(hook);

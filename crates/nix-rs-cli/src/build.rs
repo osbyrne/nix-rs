@@ -22,7 +22,7 @@ use nix_rs_build::{
     SandboxPathMapping,
 };
 use nix_rs_core::{
-    derivation::{Derivation, Output as DrvOutput},
+    derivation::Derivation,
     nar::{self, Event as NarEvent},
     DispatchMode, StorePath, DEFAULT_STORE_DIR,
 };
@@ -1104,7 +1104,7 @@ pub(crate) fn prepare_and_substitute_dag(
                 let mut pending = BTreeSet::new();
                 for out_name in &dep_input.outputs {
                     if !already.is_some_and(|s| s.contains(out_name)) {
-                        pending.insert(out_name.clone());
+                        pending.insert(out_name.to_owned());
                     }
                 }
                 if !pending.is_empty() {
@@ -1133,10 +1133,7 @@ pub(crate) fn prepare_and_substitute_dag(
 }
 
 fn drv_output_path<'a>(drv: &'a Derivation, out_name: &str) -> Option<&'a StorePath> {
-    match drv.outputs.get(out_name)? {
-        DrvOutput::InputAddressed(sp) | DrvOutput::Fixed { path: sp, .. } => Some(sp),
-        _ => None,
-    }
+    drv.outputs.get(out_name)?.fixed_path()
 }
 
 fn substitute_and_register(

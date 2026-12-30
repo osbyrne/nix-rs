@@ -21,9 +21,21 @@ This keeps the existing mutation-detection behavior for local cache tampering wh
 
 ### Confined `LazyTree` and singleflight
 
-`LazyTree` pins the source root in an `OwnedFd`. Path resolution descends from that descriptor with `rustix::fs::openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux/Android, with a safe component-wise `openat(O_NOFOLLOW)` fallback for other Unix targets and kernels without `openat2`. File reads check the node with `statat(SYMLINK_NOFOLLOW)`, open with `O_NOFOLLOW | O_NONBLOCK`, and re-check the opened descriptor with `fstat`; directory listings and NAR encoding use pinned descriptors via `nar::encode_at`. No `unsafe` was introduced; `nix-rs-fetcher` remains `#![forbid(unsafe_code)]`.
+Pin the trusted root in an `OwnedFd` and resolve each parent directory
+relative to it. Linux and Android use safe
+`rustix::fs::openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+Only `ENOSYS` selects the component-wise `openat(O_DIRECTORY | O_NOFOLLOW)`
+fallback on those systems. Other Unix targets use that walk directly.
+Propagate permission failures. Treat a symlink as a leaf for existence
+and archive operations. For file reads, check the leaf type without
+following links, open with `O_NOFOLLOW | O_NONBLOCK` and check the type
+again with `fstat`. Pass the pinned parent and leaf to `nar::encode_at`.
 
-Per-relative-path singleflight locks serialize archive cache fills. After acquiring a lock, the cache is checked again so concurrent `ingest`/`nar_hash` calls encode the source only once and publish one complete archive.
+The descriptor protects path resolution. Callers still need a stable source
+for the lifetime of the digest cache. Serialize fills by relative path
+and recheck the cache after acquiring the lock. A hash-only request saves
+the digest and size. Ingestion into an empty cache must still encode the
+bytes, as described in [ADR 0005](0005-lazy-tree.md).
 
 ### Buffers and arenas
 

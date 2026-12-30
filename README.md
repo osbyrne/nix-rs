@@ -2,7 +2,7 @@
 
 <img src="docs/logo.png" alt="nix-rs logo" width="240" />
 
-[Landing Page & Benchmarks](https://osbyrne.github.io/nix-rs/) · [Compatibility Matrix](docs/COMPAT_MATRIX.md) · [Unsafe Audit](docs/UNSAFE_AUDIT.md)
+[Compatibility Matrix](docs/COMPAT_MATRIX.md) · [Unsafe Audit](docs/UNSAFE_AUDIT.md)
 
 A high-performance, mostly drop-in Rust rewrite of Nix, built incrementally via the **Strangler Fig** pattern and compiled with [Forge](https://github.com/0xtlt/forge) (zero LLVM).
 
@@ -80,6 +80,14 @@ writable service. Builds and GC run locally. See [ADR 0022](docs/ADRs/0022-stand
 for protocol and access limits.
 
 ## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg" />
+  <img src="docs/architecture-light.svg" alt="nix-rs architecture diagram" />
+</picture>
+
+*Source: [docs/architecture.mmd](docs/architecture.mmd) — rendered with [Pele](https://pele.run) (`cd web && bun run render:diagram`).*
 
 | Crate | Responsibility | Target Phase |
 | --- | --- | --- |

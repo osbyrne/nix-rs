@@ -515,6 +515,18 @@ export const styles = stylex.create({
     overflowX: "auto",
     backgroundColor: colors.bg,
   },
+  diagramWrap: {
+    marginTop: "20px",
+    marginBottom: "24px",
+    padding: "16px",
+    backgroundColor: colors.surfaceSubtle,
+    overflowX: "auto",
+  },
+  diagramImg: {
+    display: "block",
+    width: "100%",
+    height: "auto",
+  },
   table: {
     width: "100%",
     borderCollapse: "collapse",

@@ -4,10 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "dev": "vite --host ::",
     "alchemy:dev": "alchemy dev",
     "build": "vite build",
-    "preview": "vite preview --host 127.0.0.1",
+    "render:diagram": "bun scripts/render-architecture.ts",
+    "preview": "vite preview --host ::",
     "deploy": "alchemy deploy",
     "destroy": "alchemy destroy",
     "typecheck": "tsrs --noEmit",
@@ -19,7 +20,8 @@
   "dependencies": {
     "@fontsource/cmu-serif": "^6.0.0",
     "@stylexjs/stylex": "^0.19.2",
-    "effect": "^4.2.1"
+    "effect": "^4.2.1",
+    "pele": "^1.13.0"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "^2.0.0-beta.88",

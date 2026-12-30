@@ -6,6 +6,9 @@ import * as stylex from "@stylexjs/stylex";
 import { Effect, Layer, Schema } from "effect";
 import { Command, UiSchema } from "effect/ui";
 import { BrowserHost, Html } from "effect/ui/html";
+import { register, render } from "pele/core";
+import flowchart from "pele/diagrams/flowchart";
+import architectureMmd from "../../docs/architecture.mmd?raw";
 import {
   BENCH_HISTORY_URL,
   BREAKING_CHANGES_URL,
@@ -32,6 +35,45 @@ import {
 } from "./data";
 import { styles } from "./styles";
 import { sx } from "./sx";
+
+register(flowchart);
+
+const renderThemedDiagramDataUri = (vars: {
+  bg: string;
+  fg: string;
+  muted: string;
+  line: string;
+  surface: string;
+  surfaceAlt: string;
+  border: string;
+  accent: string;
+}) => {
+  const { svg } = render(architectureMmd);
+  const style = `<style>svg.pele{--pele-bg:${vars.bg};--pele-fg:${vars.fg};--pele-muted:${vars.muted};--pele-line:${vars.line};--pele-surface:${vars.surface};--pele-surface-alt:${vars.surfaceAlt};--pele-border:${vars.border};--pele-accent:${vars.accent};--pele-font:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--pele-radius:4px;background:var(--pele-bg);}</style>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.replace(/(<svg[^>]*>)/, `$1${style}`))}`;
+};
+
+const ARCHITECTURE_SVG_LIGHT = renderThemedDiagramDataUri({
+  bg: "#f7f7f7",
+  fg: "#141414",
+  muted: "#525252",
+  line: "#525252",
+  surface: "#f2f2f2",
+  surfaceAlt: "#fcfcfc",
+  border: "#c4c4c4",
+  accent: "#141414",
+});
+
+const ARCHITECTURE_SVG_DARK = renderThemedDiagramDataUri({
+  bg: "#151515",
+  fg: "#ebebeb",
+  muted: "#a3a3a3",
+  line: "#a3a3a3",
+  surface: "#1a1a1a",
+  surfaceAlt: "#111111",
+  border: "#454545",
+  accent: "#ebebeb",
+});
 
 const CompatFilterSchema = Schema.Literals(["All", "Native", "Opt-in Native", "Passthrough"]);
 type CompatFilter = typeof CompatFilterSchema.Type;
@@ -578,6 +620,16 @@ const App = Html.component({
             ),
             sx(h.p, stylex.props(styles.sectionIntro)).children(
               "nix-rs migrates Nix safely one subsystem at a time. No command flips its default to Native until it passes byte-for-bit differential verification with measurable speed and memory gains.",
+            ),
+            sx(h.div, stylex.props(styles.diagramWrap)).children(
+              h.picture.children(
+                h.source
+                  .attr("media", "(prefers-color-scheme: dark)")
+                  .attr("srcset", ARCHITECTURE_SVG_DARK),
+                sx(h.img, stylex.props(styles.diagramImg))
+                  .attr("src", ARCHITECTURE_SVG_LIGHT)
+                  .attr("alt", "nix-rs architecture diagram"),
+              ),
             ),
             sx(h.ul, stylex.props(styles.itemListCompact)).children(
               ...STRANGLER_STAGES.map((stage) =>

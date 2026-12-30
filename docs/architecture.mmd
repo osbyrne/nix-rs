@@ -1,0 +1,31 @@
+flowchart TD
+    User([CLI / Flake / Direnv]) --> CLI
+
+    subgraph Entry ["nix-rs-cli (Strangler Fig Router)"]
+        CLI["Router & Telemetry<br/>Native · ShadowVerify · Passthrough"]
+    end
+
+    CLI -. "Passthrough / ShadowVerify<br/>(disabled by NIX_RS_NO_BOOTSTRAP=1)" .-> Bootstrap([Bootstrap nix])
+
+    subgraph Subsystems ["Native Rust Subsystems (Zero C++)"]
+        Eval["nix-rs-eval<br/>Bytecode VM · Parallel Thunks · Builtins"]
+        Build["nix-rs-build<br/>DAG Scheduler · Linux/macOS Sandbox"]
+        Fetcher["nix-rs-fetcher<br/>LazyTree · Git/Path Walker · flake.lock"]
+        Store["nix-rs-store<br/>SQLite WAL · HTTP/2 Substituter · Daemon"]
+        Core["nix-rs-core<br/>StorePath · nixbase32 · NAR · .drv ATerm"]
+    end
+
+    CLI --> Eval
+    CLI --> Build
+    CLI --> Store
+    CLI --> Fetcher
+
+    Eval --> Fetcher
+    Eval --> Core
+    Build --> Store
+    Build --> Core
+    Fetcher --> Core
+    Store --> Core
+
+    Store <--> LocalStore[("/nix/store & Local DB")]
+    Store <--> Cache[("Binary Caches<br/>cache.nixos.org")]

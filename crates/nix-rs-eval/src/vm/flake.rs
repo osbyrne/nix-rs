@@ -1,6 +1,7 @@
 //! Evaluate the flake fixed point using ordinary VM functions and thunks.
 //! The private source primitive is only passed to the driver, never installed
 //! in the environment of an imported module.
+use std::sync::RwLock;
 use super::{context::ContextElement, *};
 use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_fetcher::flake::{parse_url, store_path, Source};

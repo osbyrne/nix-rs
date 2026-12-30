@@ -647,6 +647,37 @@ impl WaitGraph {
     }
 }
 
+/// A suffix always indexes the original storage, even after many tails.
+pub(super) struct NixList {
+    values: Arc<[Value]>,
+    start: usize,
+}
+
+impl From<Vec<Value>> for NixList {
+    fn from(values: Vec<Value>) -> Self {
+        Self {
+            values: values.into(),
+            start: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for NixList {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.values[self.start..]
+    }
+}
+
+impl NixList {
+    pub(super) fn tail(&self) -> Option<Self> {
+        (!self.is_empty()).then(|| Self {
+            values: self.values.clone(),
+            start: self.start + 1,
+        })
+    }
+}
+
 /// Shared concurrent heap owned by one `evaluate()` call and accessed lock-free
 /// by all workers in the thread pool.
 pub(super) struct SharedHeap {
@@ -659,7 +690,7 @@ pub(super) struct SharedHeap {
     pub(super) namespaces: ShardedArena<(Value, Value)>,
     pub(super) strings: ShardedArena<NixString>,
     pub(super) paths: ShardedArena<PathBuf>,
-    pub(super) lists: ShardedArena<Vec<Value>>,
+    pub(super) lists: ShardedArena<NixList>,
     pub(super) sets: ShardedArena<Attrs>,
     pub(super) symbols: Interner,
     pub(super) derivations: RwLock<BTreeMap<StorePath, Derivation>>,

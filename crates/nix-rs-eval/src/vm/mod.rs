@@ -55,7 +55,7 @@ pub use search_path::{host_system, parse_nix_path, SearchPathEntry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Scope;
 use std::time::Duration;
 
@@ -450,7 +450,7 @@ struct SharedState<'env> {
     modules: heap::ShardedArena<Module<'static>>,
     import_cache: Mutex<ImportCache>,
     flakes: Option<flake::Sources>,
-    regex_cache: RwLock<HashMap<String, Arc<CompiledRegex>>>,
+    registry: OnceLock<HashMap<String, PathBuf>>,
     root_base_dir: PathBuf,
     impure: bool,
     nix_path: Vec<SearchPathEntry>,
@@ -527,7 +527,7 @@ impl<'env> SharedState<'env> {
             root_module,
             import_cache: Mutex::new(ImportCache::default()),
             flakes: None,
-            regex_cache: RwLock::new(HashMap::new()),
+            registry: OnceLock::new(),
             root_base_dir,
             impure: config.impure,
             nix_path: config.nix_path.clone(),
@@ -542,6 +542,7 @@ struct WorkerVm<'scope, 'env> {
     worker_id: usize,
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
+    regex_cache: [HashMap<String, CompiledRegex>; 2],
     locals: Vec<Value>,
     fields: Vec<(SymId, Value)>,
     set_marks: Vec<usize>,
@@ -765,6 +766,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             worker_id,
             shared,
             scope,
+            regex_cache: Default::default(),
             locals: Vec::new(),
             fields: Vec::new(),
             set_marks: Vec::new(),
@@ -884,7 +886,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     #[inline]
     fn alloc_list(&self, list: Vec<Value>) -> ArenaId {
-        self.shared.heap.lists.push(self.worker_id, list)
+        self.shared.heap.lists.push(self.worker_id, list.into())
     }
 
     #[inline]
@@ -1627,6 +1629,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     .into());
                     }
                     let found = search_path::find_file(
+                        &self.shared.registry,
                         &self.shared.nix_path,
                         &self.shared.root_base_dir,
                         &name,

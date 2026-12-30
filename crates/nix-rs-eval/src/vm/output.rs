@@ -96,7 +96,7 @@ impl WorkerVm<'_, '_> {
                         Some(pair) => pair,
                         None => (path_to_store_string(&resolved)?, false),
                     };
-                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
                             .heap
                             .copied_paths
@@ -290,7 +290,7 @@ impl WorkerVm<'_, '_> {
                 } else if json {
                     let resolved = self.path_entry(i).clone();
                     let ns = path_to_store_string(&resolved)?;
-                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
                             .heap
                             .copied_paths

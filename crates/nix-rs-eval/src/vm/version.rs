@@ -6,16 +6,15 @@ use std::cmp::Ordering;
 ///
 /// Separators `.` and `-` are discarded. Consecutive ASCII digits form one
 /// component, and consecutive non-digit non-separator characters form another.
-pub(super) fn split_version(version: &str) -> Vec<&str> {
+pub(super) fn split_version(version: &str) -> impl Iterator<Item = &str> {
     let bytes = version.as_bytes();
-    let mut parts = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    std::iter::from_fn(move || {
         while i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b'-') {
             i += 1;
         }
         if i >= bytes.len() {
-            break;
+            return None;
         }
         let start = i;
         if bytes[i].is_ascii_digit() {
@@ -31,9 +30,8 @@ pub(super) fn split_version(version: &str) -> Vec<&str> {
                 i += 1;
             }
         }
-        parts.push(&version[start..i]);
-    }
-    parts
+        Some(&version[start..i])
+    })
 }
 
 fn compare_component(a: &str, b: &str) -> Ordering {
@@ -67,19 +65,20 @@ fn compare_component(a: &str, b: &str) -> Ordering {
 
 /// Compare two Nix version strings, returning `-1`, `0`, or `1`.
 pub(super) fn compare_versions(v1: &str, v2: &str) -> i64 {
-    let p1 = split_version(v1);
-    let p2 = split_version(v2);
-    let len = p1.len().max(p2.len());
-    for i in 0..len {
-        let a = p1.get(i).copied().unwrap_or("");
-        let b = p2.get(i).copied().unwrap_or("");
+    let mut p1 = split_version(v1);
+    let mut p2 = split_version(v2);
+    loop {
+        let a = p1.next().unwrap_or("");
+        let b = p2.next().unwrap_or("");
+        if a.is_empty() && b.is_empty() {
+            return 0;
+        }
         match compare_component(a, b) {
             Ordering::Less => return -1,
             Ordering::Greater => return 1,
             Ordering::Equal => {}
         }
     }
-    0
 }
 
 /// Split a derivation name into `(name, version)` matching `builtins.parseDrvName`.

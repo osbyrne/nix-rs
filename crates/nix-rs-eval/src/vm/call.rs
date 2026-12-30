@@ -278,7 +278,7 @@ pub(super) fn build_globals(
         let set_id = heap.sets.push(0, heap.freeze(0, attrs));
         nix_path_items.push(Value::Set(set_id));
     }
-    let nix_path_list = Value::List(heap.lists.push(0, nix_path_items));
+    let nix_path_list = Value::List(heap.lists.push(0, nix_path_items.into()));
 
     let mut builtins = AttrBuilder::from([
         ("true".into(), Value::Bool(true)),
@@ -511,8 +511,9 @@ impl WorkerVm<'_, '_> {
                     Length => self.stack.push(self.int(list.len() as i64)),
                     Head => self.stack.push(*list.first().ok_or("head of empty list")?),
                     Tail => {
-                        let tail = list.get(1..).ok_or("tail of empty list")?.to_vec();
-                        self.push_list(tail);
+                        let lists = &self.shared.heap.lists;
+                        let tail = lists.get(id).tail().ok_or("tail of empty list")?;
+                        self.stack.push(Value::List(lists.push(self.worker_id, tail)));
                     }
                     _ => unreachable!(),
                 }
@@ -772,7 +773,7 @@ impl WorkerVm<'_, '_> {
                 let ctx = self.nix_string(val)?.context.clone();
                 let mut grouped: BTreeMap<StorePath, (bool, bool, BTreeSet<String>)> =
                     BTreeMap::new();
-                for elem in &ctx.0 {
+                for elem in ctx.iter() {
                     match elem {
                         ContextElement::Plain(p) => {
                             grouped.entry(p.clone()).or_default().0 = true;
@@ -909,7 +910,7 @@ impl WorkerVm<'_, '_> {
                 let val = self.pop();
                 let s = self.string_no_context(val)?.to_owned();
                 let parts = split_version(&s);
-                let mut items = Vec::with_capacity(parts.len());
+                let mut items = Vec::new();
                 for p in parts {
                     items.push(Value::String(self.alloc_string(NixString::plain(p))));
                 }
@@ -1100,9 +1101,9 @@ impl WorkerVm<'_, '_> {
                 }
                 let str_val = self.pop();
                 let pat_val = self.pop();
-                let pat = self.string_no_context(pat_val)?.to_owned();
+                let pat = self.string_no_context(pat_val)?;
                 let text = self.nix_string(str_val)?.text.clone();
-                let regex = self.compile_regex(&pat)?;
+                let regex = self.compile_regex(pat, b == Match)?;
                 if b == Match {
                     match regex.nix_match(&text) {
                         None => self.stack.push(Value::Null),
@@ -1131,9 +1132,9 @@ impl WorkerVm<'_, '_> {
                 }
                 let v2_val = self.pop();
                 let v1_val = self.pop();
-                let v1 = self.string_no_context(v1_val)?.to_owned();
-                let v2 = self.string_no_context(v2_val)?.to_owned();
-                self.stack.push(self.int(compare_versions(&v1, &v2)));
+                let v1 = self.string_no_context(v1_val)?;
+                let v2 = self.string_no_context(v2_val)?;
+                self.stack.push(self.int(compare_versions(v1, v2)));
             }
             Trace | Warn => {
                 if !self.ready(n - 2, Task::Builtin(b))? {
@@ -1732,7 +1733,7 @@ impl WorkerVm<'_, '_> {
                 let name = self.string_no_context(name_val)?.to_string();
                 let content = self.nix_string(content_val)?.clone();
                 let mut refs = Vec::new();
-                for elem in &content.context.0 {
+                for elem in content.context.iter() {
                     match elem {
                         ContextElement::Plain(p) => refs.push(p.clone()),
                         ContextElement::Built { .. } | ContextElement::DrvDeep(_) => {

@@ -111,7 +111,7 @@ impl WorkerVm<'_, '_> {
                 let lb = self.list_items(b);
                 let mut pending = Vec::with_capacity(la.len().min(lb.len()) + 1);
                 pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
-                for (&x, &y) in la.iter().zip(lb).rev() {
+                for (&x, &y) in la.iter().zip(lb.iter()).rev() {
                     pending.push(OrderStep::Pair(x, y));
                 }
                 self.order_comparisons.push(OrderCompare { op, pending });
@@ -181,7 +181,7 @@ impl WorkerVm<'_, '_> {
                 test.enter(false, i, j)?;
                 let li = self.shared.heap.lists.get(i);
                 let lj = self.shared.heap.lists.get(j);
-                for (&x, &y) in li.iter().zip(lj).rev() {
+                for (&x, &y) in li.iter().zip(lj.iter()).rev() {
                     test.pending.push(Pair::Visit(x, y));
                 }
                 true
@@ -240,7 +240,7 @@ impl WorkerVm<'_, '_> {
                 let lb = self.shared.heap.lists.get(b);
                 let cmp = self.order_comparisons.last_mut().unwrap();
                 cmp.pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
-                for (&x, &y) in la.iter().zip(lb).rev() {
+                for (&x, &y) in la.iter().zip(lb.iter()).rev() {
                     cmp.pending.push(OrderStep::Pair(x, y));
                 }
                 return self.advance_order_compare();

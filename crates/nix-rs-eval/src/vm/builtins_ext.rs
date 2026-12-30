@@ -178,17 +178,14 @@ pub(super) struct ToXmlState {
 }
 
 impl WorkerVm<'_, '_> {
-    pub(super) fn compile_regex(&self, pattern: &str) -> Result<Arc<CompiledRegex>> {
-        if let Some(cached) = self.shared.regex_cache.read().unwrap().get(pattern) {
-            return Ok(Arc::clone(cached));
+    // Per-worker capture buffers require no synchronization and are reused
+    // for every subsequent invocation of the same pattern and mode.
+    pub(super) fn compile_regex(&mut self, pattern: &str, anchored: bool) -> Result<&mut CompiledRegex> {
+        let cache = &mut self.regex_cache[anchored as usize];
+        if !cache.contains_key(pattern) {
+            cache.insert(pattern.to_owned(), CompiledRegex::compile(pattern, anchored)?);
         }
-        let compiled = Arc::new(CompiledRegex::compile(pattern)?);
-        self.shared
-            .regex_cache
-            .write()
-            .unwrap()
-            .insert(pattern.to_owned(), Arc::clone(&compiled));
-        Ok(compiled)
+        Ok(cache.get_mut(pattern).unwrap())
     }
 
     pub(super) fn import_load(&mut self, scope: Option<ArenaId>) -> Result<()> {
@@ -603,15 +600,40 @@ impl WorkerVm<'_, '_> {
                 let mut ctx = target.context.clone();
                 let s = target.text.as_ref();
                 let bytes = s.as_bytes();
+                // Preserve first-pattern priority. Empty patterns consume a
+                // Unicode scalar after the replacement, including an end match.
+                if from.len() >= 8 && s.len() >= 256 && from.iter().all(|p| !p.is_empty()) {
+                    if let Ok(ac) = aho_corasick::AhoCorasick::builder()
+                        .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                        .build(from.iter().map(|p| p.as_bytes())) {
+                        let mut start = 0;
+                        for m in ac.find_iter(bytes) {
+                            out.push_str(&s[start..m.start()]);
+                            let replacement = &to[m.pattern().as_usize()];
+                            out.push_str(&replacement.text);
+                            ctx.extend_from(&replacement.context);
+                            start = m.end();
+                        }
+                        out.push_str(&s[start..]);
+                        self.push_nix_string(NixString::with_context(out,ctx));
+                        return Ok(());
+                    }
+                }
+                let mut starts = [false; 256];
+                let mut empty = false;
+                for pat in &from {
+                    if let Some(&b) = pat.as_bytes().first() { starts[b as usize] = true; }
+                    else { empty = true; }
+                }
                 let mut p = 0usize;
                 while p <= bytes.len() {
-                    let mut matched = None;
-                    for (idx, pat) in from.iter().enumerate() {
-                        if s[p..].starts_with(pat.as_ref()) {
-                            matched = Some(idx);
-                            break;
-                        }
+                    if !empty {
+                        let first = p;
+                        while p < bytes.len() && !starts[bytes[p] as usize] { p += 1; }
+                        out.push_str(&s[first..p]);
+                        if p == bytes.len() { break; }
                     }
+                    let matched = from.iter().position(|pat| s[p..].starts_with(pat.as_ref()));
                     if let Some(idx) = matched {
                         out.push_str(&to[idx].text);
                         ctx.extend_from(&to[idx].context);
@@ -876,7 +898,7 @@ impl WorkerVm<'_, '_> {
                     path: path_str,
                 };
                 let lookup = self.states[id].find_files().lookup.clone();
-                if let Ok(found) = find_file(&[entry], &self.shared.root_base_dir, &lookup) {
+                if let Ok(found) = find_file(&self.shared.registry, &[entry], &self.shared.root_base_dir, &lookup) {
                     self.push_path(found);
                     return Ok(());
                 }

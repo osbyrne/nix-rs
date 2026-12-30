@@ -499,7 +499,7 @@ impl WorkerVm<'_, '_> {
         };
 
         // Resolve string contexts into input_drvs and input_srcs.
-        for elem in &build.context.0 {
+        for elem in build.context.iter() {
             match elem {
                 ContextElement::Plain(path) => {
                     drv.input_srcs.insert(path.clone());

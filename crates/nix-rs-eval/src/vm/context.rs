@@ -21,26 +21,34 @@ pub(super) enum ContextElement {
 
 /// Set of store/derivation references attached to a Nix string.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct StringContext(pub(super) BTreeSet<ContextElement>);
+pub(super) struct StringContext(Option<Arc<BTreeSet<ContextElement>>>);
 
 impl StringContext {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_none()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ContextElement> {
+        self.0.as_deref().into_iter().flatten()
     }
 
     pub(super) fn from_single(elem: ContextElement) -> Self {
-        let mut set = BTreeSet::new();
-        set.insert(elem);
-        Self(set)
+        Self(Some(Arc::new(BTreeSet::from([elem]))))
     }
 
     pub(super) fn insert(&mut self, elem: ContextElement) {
-        self.0.insert(elem);
+        Arc::make_mut(self.0.get_or_insert_with(Default::default)).insert(elem);
     }
 
     pub(super) fn extend_from(&mut self, other: &Self) {
-        if !other.is_empty() {
-            self.0.extend(other.0.iter().cloned());
+        if let Some(add) = &other.0 {
+            match &mut self.0 {
+                None => self.0 = Some(add.clone()),
+                Some(set) if !Arc::ptr_eq(set, add) => {
+                    Arc::make_mut(set).extend(add.iter().cloned())
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -131,9 +139,13 @@ pub(super) fn path_to_store_string(path: &Path) -> Result<NixString, String> {
     let hash = HashAlgorithm::Sha256
         .hash_with(|sink| nar::encode(path, sink))
         .map_err(|e| format!("cannot hash path '{}': {e}", path.display()))?;
-    let store_path =
-        make_fixed_output_path(DEFAULT_STORE_DIR, name, FileIngestionMethod::Recursive, &hash)
-            .map_err(|e| format!("invalid store path name '{name}': {e}"))?;
+    let store_path = make_fixed_output_path(
+        DEFAULT_STORE_DIR,
+        name,
+        FileIngestionMethod::Recursive,
+        &hash,
+    )
+    .map_err(|e| format!("invalid store path name '{name}': {e}"))?;
     let text: Arc<str> = store_path.as_str().into();
     let context = StringContext::from_single(ContextElement::Plain(store_path));
     Ok(NixString::with_context(text, context))

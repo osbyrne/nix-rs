@@ -2,19 +2,19 @@
 //! checking, and atomic publication into the local Nix store.
 
 use crate::error::{BuildError, BuildResult};
-use crate::store::{remove_dir_all_force, BuiltPathInfo, LocalBuildStore};
+use crate::sandbox::SandboxTempDir;
+use crate::store::{BuiltPathInfo, LocalBuildStore};
 use nix_rs_core::{
-    derivation::{Derivation, Output as DrvOutput},
+    derivation::{ContentIngestionMethod, Derivation, Output as DrvOutput},
     hash::HashAlgorithm,
     nar, Hash, StorePath,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Result of verifying a single declared derivation output before publication.
 #[derive(Clone, Debug)]
@@ -24,22 +24,142 @@ pub struct VerifiedOutput {
     pub info: BuiltPathInfo,
 }
 
-/// Counting wrapper around an `io::Write` sink for computing NAR byte sizes while hashing.
-struct CountingWriter<'a> {
+/// Scan the same bytes consumed by the NAR hash. Keep at most 31 bytes
+/// across writes, including short writes for entry names and symlinks.
+pub struct RefScanSink<'a, 'b> {
     inner: &'a mut dyn Write,
+    secondary: Option<(&'b mut dyn Write, Range<u64>)>,
     written: u64,
+    remaining: HashMap<[u8; 32], Vec<StorePath>>,
+    tail: [u8; 31],
+    tail_len: usize,
+    found: BTreeSet<StorePath>,
 }
 
-impl Write for CountingWriter<'_> {
+impl<'a, 'b> RefScanSink<'a, 'b> {
+    pub fn new(inner: &'a mut dyn Write, candidates: &BTreeSet<StorePath>) -> Self {
+        let mut remaining = HashMap::with_capacity(candidates.len());
+        for path in candidates {
+            let hash = path
+                .hash_part()
+                .as_bytes()
+                .try_into()
+                .expect("store hash length");
+            remaining
+                .entry(hash)
+                .or_insert_with(Vec::new)
+                .push(path.clone());
+        }
+        Self {
+            inner,
+            secondary: None,
+            written: 0,
+            remaining,
+            tail: [0; 31],
+            tail_len: 0,
+            found: BTreeSet::new(),
+        }
+    }
+
+    pub fn references(&self) -> &BTreeSet<StorePath> {
+        &self.found
+    }
+
+    fn scan(&mut self, mut bytes: &[u8]) {
+        let mut valid = 0;
+        while bytes.len() >= 32 && !self.remaining.is_empty() {
+            // An invalid byte rules out every window through that byte.
+            if let Some(i) = bytes[valid..32]
+                .iter()
+                .rposition(|&b| !nix_rs_core::nixbase32::is_digit(b))
+            {
+                bytes = &bytes[valid + i + 1..];
+                valid = 0;
+                continue;
+            }
+            if let Some(paths) = self.remaining.remove(&bytes[..32]) {
+                self.found.extend(paths);
+            }
+            bytes = &bytes[1..];
+            valid = 31;
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.remaining.is_empty() {
+            return;
+        }
+        let mut bridge = [0; 62];
+        let n = self.tail_len;
+        let head = bytes.len().min(31);
+        bridge[..n].copy_from_slice(&self.tail[..n]);
+        bridge[n..n + head].copy_from_slice(&bytes[..head]);
+        self.scan(&bridge[..n + head]);
+        self.scan(bytes);
+        if bytes.len() >= 31 {
+            self.tail.copy_from_slice(&bytes[bytes.len() - 31..]);
+            self.tail_len = 31;
+        } else {
+            self.tail_len = (n + head).min(31);
+            self.tail[..self.tail_len].copy_from_slice(&bridge[n + head - self.tail_len..n + head]);
+        }
+    }
+}
+
+impl Write for RefScanSink<'_, '_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.written += n as u64;
-        Ok(n)
+        self.inner.write_all(buf)?;
+        let end = self.written + buf.len() as u64;
+        if let Some((sink, range)) = &mut self.secondary {
+            let from = range.start.max(self.written);
+            let to = range.end.min(end);
+            if from < to {
+                sink.write_all(&buf[(from - self.written) as usize..(to - self.written) as usize])?;
+            }
+        }
+        self.observe(buf);
+        self.written = end;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some((sink, _)) = &mut self.secondary {
+            sink.flush()?;
+        }
         self.inner.flush()
     }
+}
+
+#[derive(Default)]
+struct ScanResult {
+    size: u64,
+    references: BTreeSet<StorePath>,
+    fixed_hash: Option<Hash>,
+}
+
+fn scan_nar(
+    path: &Path,
+    candidates: &BTreeSet<StorePath>,
+    extra: Option<(HashAlgorithm, Range<u64>)>,
+) -> io::Result<(Hash, ScanResult)> {
+    let mut result = ScanResult::default();
+    let hash = HashAlgorithm::Sha256.hash_with(|primary| {
+        let mut encode = |secondary: Option<(&mut dyn Write, Range<u64>)>| {
+            let mut sink = RefScanSink::new(primary, candidates);
+            sink.secondary = secondary;
+            nar::encode(path, &mut sink)?;
+            result.size = sink.written;
+            result.references = sink.found;
+            Ok(())
+        };
+        if let Some((algorithm, range)) = extra {
+            result.fixed_hash = Some(algorithm.hash_with(|w| encode(Some((w, range))))?);
+            Ok(())
+        } else {
+            encode(None)
+        }
+    })?;
+    Ok((hash, result))
 }
 
 /// Verify all outputs produced by a builder in `sandbox_store_dir`, canonicalize
@@ -75,158 +195,155 @@ pub fn verify_and_publish_outputs(
     let disallowed_refs =
         parse_ref_policy(drv, b"disallowedReferences", store.store_dir(), drv_path)?;
 
-    let scanner = ReferenceScanner::new(store.store_dir(), &candidate_refs);
-
-    // 2. Verify and stage every output BEFORE publishing any output (all-or-nothing).
-    let mut staged_outputs: Vec<VerifiedOutput> = Vec::with_capacity(output_specs.len());
-    let result: BuildResult<()> = (|| {
-        for (out_name, out_store_path, out_spec) in &output_specs {
-            let produced = sandbox_store_dir.join(out_store_path.base_name());
-            if fs::symlink_metadata(&produced).is_err() {
-                return Err(BuildError::MissingOutput {
+    let mut guards = Vec::with_capacity(output_specs.len());
+    let mut staged_outputs = Vec::with_capacity(output_specs.len());
+    for (out_name, out_store_path, out_spec) in &output_specs {
+        let produced = sandbox_store_dir.join(out_store_path.base_name());
+        let meta = fs::symlink_metadata(&produced).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                BuildError::MissingOutput {
                     drv_path: drv_path.clone(),
                     output: out_name.clone(),
                     path: out_store_path.clone(),
+                }
+            } else {
+                BuildError::io("inspecting produced output", e)
+            }
+        })?;
+        // Directory publication must be a same-parent rename. Linux requires
+        // write permission to change '..' and the verified tree is read-only.
+        let guard = SandboxTempDir::private_in(store.physical_store_dir(), ".nix-rs-stage-")?;
+        let staged = if meta.is_dir() {
+            fs::set_permissions(&produced, fs::Permissions::from_mode(0o700))
+                .map_err(|e| BuildError::io("opening produced directory", e))?;
+            guard.path().to_owned()
+        } else {
+            guard.path().join("output")
+        };
+        guards.push(guard);
+        match fs::rename(&produced, &staged) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                copy_tree_no_follow(&produced, &staged)
+                    .map_err(|e| BuildError::io("copying staged output", e))?;
+            }
+            Err(e) => return Err(BuildError::io("staging output", e)),
+        }
+
+        // Canonicalize permissions (0o555/0o444) and mtime (1).
+        canonicalize_tree(&staged).map_err(|e| BuildError::InvalidOutput {
+            drv_path: drv_path.clone(),
+            output: out_name.clone(),
+            reason: format!("failed to canonicalize output metadata: {e}"),
+        })?;
+
+        let extra = if let DrvOutput::Fixed(fixed) = out_spec {
+            let algorithm = fixed.algo.algorithm;
+            match fixed.algo.method {
+                ContentIngestionMethod::Nar if algorithm == HashAlgorithm::Sha256 => None,
+                ContentIngestionMethod::Nar => Some((algorithm, 0..u64::MAX)),
+                ContentIngestionMethod::Flat => {
+                    let meta = fs::symlink_metadata(&staged)
+                        .map_err(|e| BuildError::io("stat flat output", e))?;
+                    if !meta.is_file() || meta.mode() & 0o100 != 0 {
+                        return Err(BuildError::InvalidOutput {
+                            drv_path: drv_path.clone(),
+                            output: out_name.clone(),
+                            reason: "flat output must be a non-executable regular file".into(),
+                        });
+                    }
+                    let start = nar::FLAT_CONTENTS_OFFSET;
+                    Some((algorithm, start..start + meta.len()))
+                }
+                other => {
+                    return Err(BuildError::UnsupportedDerivation {
+                        drv_path: drv_path.clone(),
+                        reason: format!("unsupported fixed-output ingestion method '{other}'"),
+                    })
+                }
+            }
+        } else {
+            None
+        };
+        let (nar_hash, scan) = scan_nar(&staged, &candidate_refs, extra).map_err(|e| {
+            BuildError::io(format!("hashing output '{out_name}' of '{drv_path}'"), e)
+        })?;
+        let nar_size = scan.size;
+        let references = scan.references;
+        for r in &references {
+            // A fixed-output path is computed without any references.
+            if matches!(out_spec, DrvOutput::Fixed(_))
+                || disallowed_refs.as_ref().is_some_and(|set| set.contains(r))
+                || allowed_refs.as_ref().is_some_and(|set| !set.contains(r))
+            {
+                return Err(BuildError::DisallowedReference {
+                    drv_path: drv_path.clone(),
+                    output: out_name.clone(),
+                    reference: r.clone(),
                 });
             }
-
-            // Stage into a hidden temporary entry inside the target physical store dir
-            // so final publication is an atomic same-filesystem renameat2(RENAME_NOREPLACE).
-            let staged = stage_into_store_dir(&produced, store.physical_store_dir(), out_store_path)?;
-
-            // Validate tree (reject special files, check permissions) and scan references
-            // BEFORE making directories read-only.
-            let mut references = BTreeSet::new();
-            validate_and_scan_tree(&staged, &scanner, &mut references, drv_path, out_name)?;
-
-            // Enforce allowedReferences / disallowedReferences if declared.
-            if let Some(disallowed) = &disallowed_refs {
-                for r in &references {
-                    if disallowed.contains(r) {
-                        let _ = remove_dir_all_force(&staged);
-                        return Err(BuildError::DisallowedReference {
-                            drv_path: drv_path.clone(),
-                            output: out_name.clone(),
-                            reference: r.clone(),
-                        });
-                    }
-                }
-            }
-            if let Some(allowed) = &allowed_refs {
-                for r in &references {
-                    if !allowed.contains(r) {
-                        let _ = remove_dir_all_force(&staged);
-                        return Err(BuildError::DisallowedReference {
-                            drv_path: drv_path.clone(),
-                            output: out_name.clone(),
-                            reference: r.clone(),
-                        });
-                    }
-                }
-            }
-
-            // Canonicalize permissions (0o555/0o444) and mtime (1).
-            canonicalize_tree(&staged).map_err(|e| BuildError::InvalidOutput {
-                drv_path: drv_path.clone(),
-                output: out_name.clone(),
-                reason: format!("failed to canonicalize output metadata: {e}"),
-            })?;
-
-            // Compute canonical NAR SHA-256 and NAR size in a single streaming pass.
-            let (nar_hash, nar_size) = hash_nar_with_size(&staged).map_err(|e| {
-                BuildError::io(
-                    format!("hashing NAR for output '{out_name}' of '{drv_path}'"),
-                    e,
-                )
-            })?;
-
-            // Check fixed-output hash if this is a fixed-output derivation.
-            let mut ca = None;
-            if let DrvOutput::Fixed(fixed) = out_spec {
-                let hash_algo = fixed.algo.algorithm;
-                let actual = match fixed.algo.method {
-                    nix_rs_core::derivation::ContentIngestionMethod::Nar => {
-                        if hash_algo == HashAlgorithm::Sha256 {
-                            nar_hash
-                        } else {
-                            hash_algo
-                                .hash_nar(&staged)
-                                .map_err(|e| BuildError::io("hashing fixed NAR output", e))?
-                        }
-                    }
-                    nix_rs_core::derivation::ContentIngestionMethod::Flat => {
-                        let meta = fs::symlink_metadata(&staged).map_err(|e| {
-                            BuildError::io("stat fixed flat output", e)
-                        })?;
-                        if !meta.file_type().is_file() {
-                            return Err(BuildError::InvalidOutput {
-                                drv_path: drv_path.clone(),
-                                output: out_name.clone(),
-                                reason: "flat fixed-output derivation must produce a single regular file".into(),
-                            });
-                        }
-                        hash_algo
-                            .hash_with(|sink| {
-                                let mut f = File::open(&staged)?;
-                                io::copy(&mut f, sink)?;
-                                Ok(())
-                            })
-                            .map_err(|e| BuildError::io("hashing fixed flat output", e))?
-                    }
-                    other => {
-                        return Err(BuildError::UnsupportedDerivation {
-                            drv_path: drv_path.clone(),
-                            reason: format!("unsupported fixed-output ingestion method '{other}'"),
-                        });
-                    }
-                };
-                let expected = Hash::from_bytes(hash_algo, &fixed.digest).map_err(|reason| {
-                    BuildError::InvalidOutput {
-                        drv_path: drv_path.clone(),
-                        output: out_name.clone(),
-                        reason,
-                    }
-                })?;
-                if actual != expected {
-                    let _ = remove_dir_all_force(&staged);
-                    return Err(BuildError::OutputHashMismatch {
-                        drv_path: drv_path.clone(),
-                        output: out_name.clone(),
-                        expected: expected.to_sri().into(),
-                        actual: actual.to_sri().into(),
-                    });
-                }
-                ca = Some(nix_rs_store::ContentAddress::new(fixed.algo.method, expected));
-            }
-
-            staged_outputs.push(VerifiedOutput {
-                name: out_name.clone(),
-                staged_path: staged,
-                info: BuiltPathInfo {
-                    references,
-                    deriver: Some(drv_path.clone()),
-                    ca,
-                    ..BuiltPathInfo::local(out_store_path.clone(), nar_hash, nar_size)
-                },
-            });
         }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        for staged in staged_outputs {
-            let _ = remove_dir_all_force(&staged.staged_path);
+        let mut ca = None;
+        if let DrvOutput::Fixed(fixed) = out_spec {
+            let hash_algo = fixed.algo.algorithm;
+            let actual = scan.fixed_hash.unwrap_or(nar_hash);
+            let expected = Hash::from_bytes(hash_algo, &fixed.digest).map_err(|reason| {
+                BuildError::InvalidOutput {
+                    drv_path: drv_path.clone(),
+                    output: out_name.clone(),
+                    reason,
+                }
+            })?;
+            if actual != expected {
+                return Err(BuildError::OutputHashMismatch {
+                    drv_path: drv_path.clone(),
+                    output: out_name.clone(),
+                    expected: expected.to_sri().into(),
+                    actual: actual.to_sri().into(),
+                });
+            }
+            ca = Some(nix_rs_store::ContentAddress::new(
+                fixed.algo.method,
+                expected,
+            ));
         }
-        return Err(err);
+
+        staged_outputs.push(VerifiedOutput {
+            name: out_name.clone(),
+            staged_path: staged,
+            info: BuiltPathInfo {
+                references,
+                deriver: Some(drv_path.clone()),
+                ca,
+                ..BuiltPathInfo::local(out_store_path.clone(), nar_hash, nar_size)
+            },
+        });
     }
-
     // 3. Atomically publish every verified output and register all outputs in one transaction
     //    so cross-output references (e.g. `out` referencing `lib`) resolve cleanly.
     let mut published = BTreeMap::new();
     let mut to_register = Vec::with_capacity(staged_outputs.len());
     for out in staged_outputs {
         let dest = store.local_physical_path(&out.info.path);
-        publish_atomic(&out.staged_path, &dest)?;
+        if !publish_atomic(&out.staged_path, &dest)? {
+            // A rebuild or competing writer won. Never register the losing
+            // tree's hash against different bytes or replace winner metadata.
+            let existing = hash_nar_with_size(&dest)
+                .map_err(|e| BuildError::io("checking existing store output", e))?;
+            if existing != (out.info.nar_hash, out.info.nar_size) {
+                return Err(BuildError::InvalidOutput {
+                    drv_path: drv_path.clone(),
+                    output: out.name,
+                    reason: format!("rebuilt output differs from existing '{}'", dest.display()),
+                });
+            }
+            if let Some(info) = store.query_built_info(&out.info.path) {
+                if (info.nar_hash, info.nar_size) == existing {
+                    published.insert(out.name, info);
+                    continue;
+                }
+            }
+        }
         to_register.push(out.info.clone());
         published.insert(out.name, out.info);
     }
@@ -236,17 +353,8 @@ pub fn verify_and_publish_outputs(
 
 /// Compute the canonical NAR SHA-256 hash and exact NAR byte length for `path`.
 pub fn hash_nar_with_size(path: &Path) -> io::Result<(Hash, u64)> {
-    let mut size = 0u64;
-    let hash = HashAlgorithm::Sha256.hash_with(|sink| {
-        let mut cw = CountingWriter {
-            inner: sink,
-            written: 0,
-        };
-        nar::encode(path, &mut cw)?;
-        size = cw.written;
-        Ok(())
-    })?;
-    Ok((hash, size))
+    let (hash, scan) = scan_nar(path, &BTreeSet::new(), None)?;
+    Ok((hash, scan.size))
 }
 
 fn parse_ref_policy(
@@ -269,182 +377,74 @@ fn parse_ref_policy(
             set.insert(sp);
         } else if let Some(p) = drv.outputs.get(token).and_then(DrvOutput::fixed_path) {
             set.insert(p.clone());
+        } else {
+            return Err(BuildError::UnsupportedDerivation {
+                drv_path: drv_path.clone(),
+                reason: format!("unknown {} entry '{token}'", String::from_utf8_lossy(key)),
+            });
         }
     }
     Ok(Some(set))
 }
 
-fn stage_into_store_dir(
-    src: &Path,
-    physical_store_dir: &Path,
-    store_path: &StorePath,
-) -> BuildResult<PathBuf> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let staged = physical_store_dir.join(format!(
-        ".nix-rs-stage-{}-{seq}-{}",
-        std::process::id(),
-        store_path.base_name()
-    ));
-
-    // Fast path: O(1) rename if sandbox and store share a filesystem.
-    match fs::rename(src, &staged) {
-        Ok(()) => return Ok(staged),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-        Err(e) => {
-            return Err(BuildError::io(
-                format!(
-                    "staging output '{}' to '{}'",
-                    src.display(),
-                    staged.display()
-                ),
-                e,
+fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
+    let root = dst;
+    let mut stack = vec![(src.to_owned(), dst.to_owned())];
+    while let Some((src, dst)) = stack.pop() {
+        let meta = fs::symlink_metadata(&src)?;
+        if meta.is_symlink() {
+            symlink(fs::read_link(&src)?, dst)?;
+        } else if meta.is_file() {
+            let mode = if meta.mode() & 0o100 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            if meta.mode() & 0o400 == 0 {
+                fs::set_permissions(&src, fs::Permissions::from_mode(mode))?;
+            }
+            let mut file = File::create_new(&dst)?;
+            io::copy(&mut File::open(src)?, &mut file)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        } else if meta.is_dir() {
+            if meta.mode() & 0o500 != 0o500 {
+                fs::set_permissions(&src, fs::Permissions::from_mode(0o700))?;
+            }
+            if dst != root {
+                fs::create_dir(&dst)?;
+            }
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                stack.push((entry.path(), dst.join(entry.file_name())));
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "special file in Nix output",
             ));
         }
     }
-
-    // Cross-filesystem fallback: recursive copy preserving files, exec bits, and symlinks.
-    if let Err(e) = copy_tree_no_follow(src, &staged) {
-        let _ = remove_dir_all_force(&staged);
-        return Err(BuildError::io(
-            format!(
-                "copying output '{}' into store staging '{}'",
-                src.display(),
-                staged.display()
-            ),
-            e,
-        ));
-    }
-    Ok(staged)
-}
-
-fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let target = fs::read_link(src)?;
-        symlink(&target, dst)?;
-    } else if ft.is_file() {
-        let mut reader = File::open(src)?;
-        let mut writer = File::create(dst)?;
-        io::copy(&mut reader, &mut writer)?;
-        let mode = if meta.mode() & 0o111 != 0 { 0o755 } else { 0o644 };
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
-    } else if ft.is_dir() {
-        fs::create_dir(dst)?;
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_tree_no_follow(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("special file not allowed in Nix output: '{}'", src.display()),
-        ));
-    }
     Ok(())
 }
 
-/// Publish exclusively via Linux RENAME_NOREPLACE or Darwin RENAME_EXCL.
-/// If `dest` already exists (e.g. a concurrent build or rebuild race), clean up
-/// `staged` and succeed cleanly.
-fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<()> {
+/// Never fall back to a check-then-rename that can overwrite a concurrent winner.
+fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
-
         match renameat_with(CWD, staged, CWD, dest, RenameFlags::NOREPLACE) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::EXIST) => {
-                let _ = remove_dir_all_force(staged);
-                return Ok(());
-            }
-            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
-                // Fallback for filesystems without RENAME_NOREPLACE.
-            }
-            Err(err) => {
-                let _ = remove_dir_all_force(staged);
-                return Err(BuildError::io(
-                    format!("publishing store path '{}'", dest.display()),
-                    io::Error::from(err),
-                ));
-            }
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(err) => Err(BuildError::io(
+                format!("publishing '{}'", dest.display()),
+                err.into(),
+            )),
         }
     }
-
-    if fs::symlink_metadata(dest).is_ok() {
-        let _ = remove_dir_all_force(staged);
-        return Ok(());
-    }
-    fs::rename(staged, dest).map_err(|e| {
-        let _ = remove_dir_all_force(staged);
-        BuildError::io(format!("publishing store path '{}'", dest.display()), e)
-    })
-}
-
-/// Validate every entry in `root` (regular file, symlink, or directory only) and
-/// scan all file contents and symlink targets for Nix store path references.
-fn validate_and_scan_tree(
-    root: &Path,
-    scanner: &ReferenceScanner,
-    found: &mut BTreeSet<StorePath>,
-    drv_path: &StorePath,
-    out_name: &str,
-) -> BuildResult<()> {
-    let mut stack = vec![root.to_path_buf()];
-    let mut buf = vec![0u8; 64 * 1024];
-
-    while let Some(path) = stack.pop() {
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            BuildError::io(format!("reading metadata for '{}'", path.display()), e)
-        })?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let target = fs::read_link(&path).map_err(|e| {
-                BuildError::io(format!("reading symlink '{}'", path.display()), e)
-            })?;
-            scanner.scan_bytes(target.as_os_str().as_bytes(), found);
-        } else if ft.is_file() {
-            if !scanner.is_empty() {
-                // Ensure we can read the file even if builder chmod'd it to 0o000.
-                let mode = meta.mode();
-                if mode & 0o400 == 0 {
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o400));
-                }
-                let mut f = File::open(&path).map_err(|e| {
-                    BuildError::io(format!("opening '{}' for reference scan", path.display()), e)
-                })?;
-                scanner.scan_reader(&mut f, &mut buf, found).map_err(|e| {
-                    BuildError::io(format!("scanning '{}' for references", path.display()), e)
-                })?;
-            }
-        } else if ft.is_dir() {
-            let mode = meta.mode();
-            if mode & 0o500 != 0o500 {
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700));
-            }
-            let entries = fs::read_dir(&path).map_err(|e| {
-                BuildError::io(format!("reading directory '{}'", path.display()), e)
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|e| {
-                    BuildError::io(format!("iterating directory '{}'", path.display()), e)
-                })?;
-                stack.push(entry.path());
-            }
-        } else {
-            return Err(BuildError::InvalidOutput {
-                drv_path: drv_path.clone(),
-                output: out_name.to_owned(),
-                reason: format!(
-                    "disallowed special file type (FIFO/socket/device) at '{}'",
-                    path.display()
-                ),
-            });
-        }
-    }
-    Ok(())
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(BuildError::Store(
+        "exclusive rename unavailable on this platform".into(),
+    ))
 }
 
 /// Canonicalize permissions (`0o444`/`0o555`, stripping SUID/SGID/write bits) and
@@ -460,7 +460,7 @@ pub fn canonicalize_tree(root: &Path) -> io::Result<()> {
         if ft.is_symlink() {
             set_mtime_one(&path)?;
         } else if ft.is_file() {
-            let new_mode = if meta.mode() & 0o111 != 0 {
+            let new_mode = if meta.mode() & 0o100 != 0 {
                 0o555
             } else {
                 0o444
@@ -470,13 +470,18 @@ pub fn canonicalize_tree(root: &Path) -> io::Result<()> {
         } else if ft.is_dir() {
             // Ensure readable/traversable while collecting children.
             if meta.mode() & 0o700 != 0o700 {
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             }
             dirs_postorder.push(path.clone());
             for entry in fs::read_dir(&path)? {
                 let entry = entry?;
                 stack.push(entry.path());
             }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("special file in Nix output: {}", path.display()),
+            ));
         }
     }
 
@@ -502,98 +507,6 @@ fn set_mtime_one(path: &Path) -> io::Result<()> {
     utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)
 }
 
-/// Fast single-pass streaming scanner for Nix store path hashes (`<store_dir>/<32-nix32>`).
-///
-/// Matches upstream Nix's reference scanning semantics: any occurrence of the 32-byte
-/// Nix32 hash part of a candidate path (preceded by `<store_dir>/` or standalone hash
-/// match after store-dir prefix) marks that candidate store path as referenced.
-pub struct ReferenceScanner {
-    prefix: Vec<u8>,
-    /// Map from 32-byte nixbase32 hash slice to its full StorePath.
-    hashes: HashMap<[u8; 32], StorePath>,
-}
-
-impl ReferenceScanner {
-    pub fn new(store_dir: &str, candidates: &BTreeSet<StorePath>) -> Self {
-        let mut prefix = Vec::with_capacity(store_dir.len() + 1);
-        prefix.extend_from_slice(store_dir.as_bytes());
-        prefix.push(b'/');
-
-        let mut hashes = HashMap::with_capacity(candidates.len());
-        for path in candidates {
-            if let Ok(key) = <[u8; 32]>::try_from(path.hash_part().as_bytes()) {
-                hashes.insert(key, path.clone());
-            }
-        }
-        Self { prefix, hashes }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
-    }
-
-    /// Scan an in-memory byte slice for store path references.
-    pub fn scan_bytes(&self, data: &[u8], found: &mut BTreeSet<StorePath>) {
-        if self.hashes.is_empty() || data.len() < self.prefix.len() + 32 {
-            return;
-        }
-        let p_len = self.prefix.len();
-        let needle_first = self.prefix[0];
-        let mut i = 0;
-        let limit = data.len() - (p_len + 32);
-        while i <= limit {
-            if data[i] == needle_first && &data[i..i + p_len] == self.prefix.as_slice() {
-                let hash_slice = &data[i + p_len..i + p_len + 32];
-                if hash_slice.iter().all(|&b| is_nixbase32_digit(b)) {
-                    let key: [u8; 32] = hash_slice.try_into().unwrap();
-                    if let Some(sp) = self.hashes.get(&key) {
-                        found.insert(sp.clone());
-                    }
-                    i += p_len + 32;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    /// Stream-scan a file with overlap preservation across chunk boundaries so
-    /// store paths straddling buffer reads are never missed.
-    pub fn scan_reader(
-        &self,
-        reader: &mut dyn Read,
-        buf: &mut [u8],
-        found: &mut BTreeSet<StorePath>,
-    ) -> io::Result<()> {
-        if self.hashes.is_empty() {
-            return Ok(());
-        }
-        let overlap = self.prefix.len() + 31;
-        assert!(buf.len() > overlap + 64);
-
-        let mut carry = 0usize;
-        loop {
-            let n = reader.read(&mut buf[carry..])?;
-            if n == 0 {
-                break;
-            }
-            let total = carry + n;
-            self.scan_bytes(&buf[..total], found);
-            if total > overlap {
-                buf.copy_within(total - overlap..total, 0);
-                carry = overlap;
-            } else {
-                carry = total;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn is_nixbase32_digit(b: u8) -> bool {
-    b.is_ascii_digit() || (b.is_ascii_lowercase() && !matches!(b, b'e' | b'o' | b't' | b'u'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,7 +518,8 @@ mod tests {
         let b = make_text_path("/nix/store", "beta", b"b", &[]).unwrap();
         let unused = make_text_path("/nix/store", "gamma", b"c", &[]).unwrap();
         let candidates = BTreeSet::from([a.clone(), b.clone(), unused]);
-        let scanner = ReferenceScanner::new("/nix/store", &candidates);
+        let mut bytes = Vec::new();
+        let mut scanner = RefScanSink::new(&mut bytes, &candidates);
 
         // Place `b` directly across a small streaming buffer boundary.
         let mut payload = Vec::new();
@@ -615,10 +529,69 @@ mod tests {
         payload.extend_from_slice(b.as_str().as_bytes());
         payload.extend_from_slice(b" suffix");
 
-        let mut cursor = io::Cursor::new(payload);
-        let mut buf = vec![0u8; 128];
-        let mut found = BTreeSet::new();
-        scanner.scan_reader(&mut cursor, &mut buf, &mut found).unwrap();
+        for chunk in payload.chunks(128) {
+            scanner.write_all(chunk).unwrap();
+        }
+        let found = scanner.found;
+        assert_eq!(payload, bytes);
         assert_eq!(found, BTreeSet::from([a, b]));
+    }
+
+    #[test]
+    fn bare_hashes_in_names_and_links_and_all_chunk_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = make_text_path("/nix/store", "alpha", b"a", &[]).unwrap();
+        let b = make_text_path("/nix/store", "beta", b"b", &[]).unwrap();
+        symlink(b.hash_part(), dir.path().join(a.hash_part())).unwrap();
+        let refs = BTreeSet::from([a, b]);
+        let mut bytes = vec![];
+        nar::encode(dir.path(), &mut bytes).unwrap();
+        let (hash, result) = scan_nar(
+            dir.path(),
+            &refs,
+            Some((HashAlgorithm::Sha512, 0..u64::MAX)),
+        )
+        .unwrap();
+        assert_eq!(hash, Hash::sha256(&bytes));
+        assert_eq!(
+            result.fixed_hash,
+            Some(HashAlgorithm::Sha512.hash_bytes(&bytes))
+        );
+        assert_eq!(result.size, bytes.len() as u64);
+        assert_eq!(result.references, refs);
+        for size in 1..=64 {
+            let mut out = io::sink();
+            let mut scan = RefScanSink::new(&mut out, &refs);
+            for chunk in bytes.chunks(size) {
+                scan.write_all(chunk).unwrap();
+            }
+            assert_eq!(scan.references(), &refs);
+            assert!(scan.remaining.is_empty());
+        }
+    }
+
+    #[test]
+    fn unreadable_trees_preserve_only_owner_execute() {
+        let src = SandboxTempDir::create(None, "src").unwrap();
+        let dst = SandboxTempDir::create(None, "dst").unwrap();
+        let sub = src.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for (name, mode) in [("none", 0), ("group", 0o010), ("owner", 0o100)] {
+            let path = sub.join(name);
+            fs::write(&path, "data").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+        copy_tree_no_follow(src.path(), dst.path()).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0)).unwrap();
+        for tree in [src.path(), dst.path()] {
+            canonicalize_tree(tree).unwrap();
+            for (name, mode) in [("none", 0o444), ("group", 0o444), ("owner", 0o555)] {
+                assert_eq!(
+                    fs::metadata(tree.join("sub").join(name)).unwrap().mode() & 0o777,
+                    mode
+                );
+            }
+        }
     }
 }

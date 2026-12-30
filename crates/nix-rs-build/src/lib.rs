@@ -36,6 +36,6 @@ pub use scheduler::{
     BuildConfig, BuildEvent, BuildEventHook, BuildReport, BuildScheduler, BuiltDerivation,
 };
 pub use store::{remove_dir_all_force, BackingStore, BuiltPathInfo, LocalBuildStore, SharedBuildStore};
-pub use verify::{canonicalize_tree, hash_nar_with_size, ReferenceScanner};
+pub use verify::{canonicalize_tree, hash_nar_with_size, RefScanSink};
 
 pub const STATUS: &str = "native-scheduler-sandbox";

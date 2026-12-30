@@ -1068,3 +1068,49 @@ fn completion_hooks_can_wait_for_a_peer() {
     }));
     BuildScheduler::new(store, config).build(&targets).unwrap();
 }
+
+#[test]
+fn rebuild_cannot_replace_metadata_for_different_bytes() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, mut drv, outs) = make_pure_drv(&store, "rebuild-check", &["out"], &[], &[], "echo original > \"$out\"", &[]);
+    let targets = [BuildTarget::all_outputs(path.clone())];
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.force_rebuild = true;
+    let scheduler = BuildScheduler::new(store.clone(), config);
+    scheduler.build(&targets).unwrap();
+    scheduler.build(&targets).unwrap();
+    drv.args[2] = b"echo different > \"$out\"".to_vec();
+    store.insert_derivation(path, drv);
+    assert!(matches!(scheduler.build(&targets), Err(BuildError::InvalidOutput { .. })));
+    let reopened = LocalBuildStore::open_local_root(dir.path()).unwrap();
+    let dest = reopened.local_physical_path(&outs["out"]);
+    assert_eq!(fs::read(&dest).unwrap(), b"original\n");
+    let info = reopened.query_built_info(&outs["out"]).unwrap();
+    assert_eq!((info.nar_hash, info.nar_size), hash_nar_with_size(&dest).unwrap());
+    assert_eq!(dir_entry_count(store.physical_store_dir()), 2);
+}
+
+#[test]
+fn invalid_policy_and_fixed_output_references_fail_closed_without_leaks() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    let scheduler = BuildScheduler::new(store.clone(), config);
+    let (path, _, _) = make_pure_drv(&store, "bad-policy", &["out"], &[], &[], "echo test > \"$out\"", &[("disallowedReferences","typo")]);
+    assert!(matches!(scheduler.build(&[BuildTarget::all_outputs(path)]), Err(BuildError::UnsupportedDerivation { .. })));
+    let source = make_text_path(DEFAULT_STORE_DIR, "input", b"x", &[]).unwrap();
+    fs::write(store.local_physical_path(&source), b"x").unwrap();
+    let (path, _) = make_fod_drv(&store, "contains-ref", FileIngestionMethod::Flat, Hash::sha256(source.hash_part().as_bytes()), &format!("printf '{}' > \"$out\"", source.hash_part()));
+    let mut drv = store.load_derivation(&path).unwrap();
+    drv.input_srcs.insert(source.clone());
+    store.insert_derivation(path.clone(), drv);
+    assert!(matches!(scheduler.build(&[BuildTarget::all_outputs(path)]), Err(BuildError::DisallowedReference { reference, .. }) if reference == source));
+    let (path, _, _) = make_pure_drv(&store, "missing-second", &["a","b"], &[], &[], "echo first > \"$a\"", &[]);
+    let before = dir_entry_count(store.physical_store_dir());
+    assert!(matches!(scheduler.build(&[BuildTarget::all_outputs(path)]), Err(BuildError::MissingOutput { .. })));
+    assert_eq!(dir_entry_count(store.physical_store_dir()), before);
+    assert!(fs::read_dir(store.physical_store_dir()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".nix-rs-stage-")));
+}

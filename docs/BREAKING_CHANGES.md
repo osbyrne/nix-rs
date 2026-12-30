@@ -10,6 +10,8 @@ Every breaking change must be recorded here before merge.
 
 ### Native build scheduler and store
 
+- Replace `ReferenceScanner::scan_reader` with `RefScanSink::new(&mut writer, &candidates)`, feed it via `Write`, then read `references()`. Bare candidate hashes in the entire NAR now count. Unknown policy tokens and references in fixed outputs are errors. Divergent rebuilds fail and leave the installed output intact.
+
 - `LocalBuildStore::with_host_backing_store` and `is_valid_path` previously hid database errors. Both now return `BuildResult`. Propagate errors with `?`. Closure expansion also reports missing transitive inputs.
 - `DrvNode::derivation` now shares an `Arc<Derivation>`. Borrow it via deref or call `load_derivation` for an owned copy.
 - `BuiltPathInfo` now names the store's `ValidPathInfo`. Replace old struct literals with `BuiltPathInfo::local(path, hash, size)` and set references, deriver and typed `ContentAddress` as needed.

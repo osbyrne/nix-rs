@@ -24,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -132,39 +132,22 @@ pub struct SandboxTempDir {
 
 impl SandboxTempDir {
     pub fn create(base: Option<&Path>, tag: &str) -> BuildResult<Self> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base_dir = base
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&base_dir).map_err(|e| {
-            BuildError::io(
-                format!("creating sandbox base directory '{}'", base_dir.display()),
-                e,
-            )
-        })?;
-        let safe_tag: String = tag
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .take(48)
-            .collect();
-        let dir = base_dir.join(format!(
-            "nix-rs-build-{safe_tag}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).map_err(|e| {
-            BuildError::io(format!("creating sandbox directory '{}'", dir.display()), e)
-        })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            BuildError::io(
-                format!("setting permissions on sandbox dir '{}'", dir.display()),
-                e,
-            )
-        })?;
-        Ok(Self {
-            root: dir,
-            keep: false,
-        })
+        let base = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&base).map_err(|e| BuildError::io("creating sandbox base", e))?;
+        let tag: String = tag.chars().filter(char::is_ascii_alphanumeric).take(48).collect();
+        Self::private_in(&base, &format!("nix-rs-build-{tag}-"))
+    }
+
+    pub(crate) fn private_in(base: &Path, prefix: &str) -> BuildResult<Self> {
+        // Set the mode at mkdir time. Take over cleanup so sealed and mode-000
+        // trees also get removed by the store's force-removal implementation.
+        let root = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)
+            .map_err(|e| BuildError::io("creating private build directory", e))?
+            .keep();
+        Ok(Self { root, keep: false })
     }
 
     pub fn path(&self) -> &Path {

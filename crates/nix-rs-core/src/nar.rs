@@ -152,6 +152,10 @@ fn write_symlink_node<W: Write + ?Sized>(out: &mut W, target: &[u8]) -> io::Resu
     write_string(out, target)
 }
 
+/// Byte offset of the payload in a NAR whose root is a non-executable
+/// regular file. Flat fixed outputs hash only this payload, excluding padding.
+pub const FLAT_CONTENTS_OFFSET: u64 = (FRAME_MAGIC.len() + FRAME_OPEN_REGULAR.len() + 8) as u64;
+
 fn write_regular_header<W: Write + ?Sized>(
     out: &mut W,
     executable: bool,

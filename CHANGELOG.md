@@ -6,6 +6,7 @@ Breaking API or CLI changes are also tracked in [docs/BREAKING_CHANGES.md](docs/
 ## [Unreleased]
 
 ### Changed
+- Build verification scans references and hashes in one NAR pass. Private staging guards clean up failed outputs, and differing rebuilds preserve installed files and metadata.
 - Native builds use a shared critical-path heap, run callbacks outside the scheduler lock, retain partial keep-going reports, and share store metadata and derivation records. Backing-store failures and missing closure inputs now propagate. See [migration notes](docs/BREAKING_CHANGES.md).
 
 

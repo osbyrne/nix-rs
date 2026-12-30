@@ -538,6 +538,64 @@ fn deep_dotted_path_and_captures_need_no_recursive_compiler_stack() {
     assert_eq!(captures(&p, p.chunks.len() - 1), [Capture::Upvalue(0)]);
 }
 
+#[test]
+fn program_memory_footprint_drops_at_least_half() {
+    // Footprints of the same programs compiled at parent commit 63a2cea,
+    // measured with the identical accounting as `program_footprint` below.
+    const MEDIUM_BASELINE: usize = 7_900;
+    const LARGE_BASELINE: usize = 421_456;
+    let medium = r#"
+let
+  lib = { map = f: xs: xs; fold = f: x: xs: x; };
+  mk = name: value: { inherit name; inherit (value) meta; };
+  values = [ 1 2 3 "abc" ./foo ./bar ];
+in rec {
+  inherit values;
+  result = lib.map (x: x + 1) values;
+  meta = mk "demo" { description = "hello"; };
+}
+"#;
+    let mut large = String::from("let\n");
+    for i in 0..100 {
+        large.push_str(&format!(
+            "  f{i} = x: y: {{ a = x + {i}; b = \"s{i}\"; c = [ 1 2 3 ]; d = x.y or {i}; }};\n"
+        ));
+    }
+    large.push_str("in [ ");
+    for i in 0..100 {
+        large.push_str(&format!("(f{i} 1 {{ y = 2; }}) "));
+    }
+    large.push_str("]\n");
+    for (name, source, baseline) in [
+        ("medium", medium, MEDIUM_BASELINE),
+        ("large", large.as_str(), LARGE_BASELINE),
+    ] {
+        let p = lower(source);
+        let current = program_footprint(&p);
+        assert!(
+            current * 2 <= baseline,
+            "{name}: footprint {current} bytes must be at most half of baseline {baseline}"
+        );
+    }
+}
+
+fn program_footprint(p: &Program) -> usize {
+    std::mem::size_of::<Program>()
+        + p.chunks.capacity() * std::mem::size_of::<crate::bytecode::Chunk>()
+        + p.code.capacity() * std::mem::size_of::<Instr>()
+        + p.captures.capacity() * std::mem::size_of::<Capture>()
+        + p.formals.capacity() * std::mem::size_of::<Formal>()
+        + p.strings.capacity() * std::mem::size_of::<std::sync::Arc<str>>()
+        + p.strings.iter().map(|s| s.len() + 1).sum::<usize>()
+        + p.numbers.capacity() * std::mem::size_of::<crate::bytecode::Number>()
+        + p.path_constants.capacity() * 4
+        + p.try_consts.capacity() * 8
+        + p.local_selects.capacity() * 8
+        + p.spans.capacity() * 8
+        + p.lambda_names.len() * 24
+        + p.line_starts.capacity() * 4
+}
+
 /// Check every path through each chunk without executing user code. All
 /// edges are forward, so a single pass suffices to check join heights.
 pub(crate) fn check_program(ast: &crate::ast::Ast<'_>) -> Program {

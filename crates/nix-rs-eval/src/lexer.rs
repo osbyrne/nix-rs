@@ -485,13 +485,21 @@ impl<'s> Lexer<'s> {
             {
                 word_end = run_class(bytes, word_end, mask_path, PATH_CHAR);
             }
-            if bytes.get(word_end) == Some(&b'/') && path_after_slash(self.source, word_end + 1) {
+            // `'` is an identifier character but not a path character, so a
+            // word like `a'/b` is an identifier followed by the absolute path
+            // `/b`, never the relative path `a'/b`.
+            if !bytes[i..word_end].contains(&b'\'')
+                && bytes.get(word_end) == Some(&b'/')
+                && path_after_slash(self.source, word_end + 1)
+            {
                 self.modes.push(Mode::Path);
                 return self.path(true);
             }
             if b.is_ascii_alphabetic() && bytes.get(word_end) == Some(&b':') {
-                let scheme = &self.source[i..word_end];
-                if !scheme.contains('_') {
+                let scheme_ok = bytes[i..word_end].iter().all(|&c| {
+                    (LUT[c as usize] & URI_SCHEME) != 0
+                });
+                if scheme_ok {
                     let end = run_class(bytes, word_end + 1, mask_uri, URI_CHAR);
                     if end > word_end + 1 {
                         return Ok(self.emit(Uri, end));
@@ -782,6 +790,34 @@ mod tests {
                 (PathEnd, ""),
                 (Eof, "")
             ]
+        );
+    }
+
+    #[test]
+    fn apostrophes_and_uri_schemes_disambiguate_paths_and_urls() {
+        assert_eq!(
+            tokens("a'/b"),
+            [
+                (Ident, "a'"),
+                (Path, "/b"),
+                (PathEnd, ""),
+                (Eof, "")
+            ]
+        );
+        assert_eq!(
+            tokens("a':b"),
+            [(Ident, "a'"), (Colon, ":"), (Ident, "b"), (Eof, "")]
+        );
+        assert_eq!(
+            tokens("a_b:c"),
+            [(Ident, "a_b"), (Colon, ":"), (Ident, "c"), (Eof, "")]
+        );
+        for uri in ["a-b:c", "a.b:c", "a+b:c"] {
+            assert_eq!(tokens(uri), [(Uri, uri), (Eof, "")], "{uri}");
+        }
+        assert_eq!(
+            tokens("a_b/x"),
+            [(Path, "a_b/x"), (PathEnd, ""), (Eof, "")]
         );
     }
 

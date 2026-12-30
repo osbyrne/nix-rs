@@ -112,7 +112,7 @@ fn nested_formals_and_bindings_are_contiguous() {
         panic!()
     };
     let pattern = t[param.as_pattern().expect("lambda pattern")];
-    assert!(!param.is_pattern() == false);
+    assert!(param.is_pattern());
     let alias = pattern.alias.expect("pattern alias");
     assert_eq!(&t[alias], "args");
     assert!(pattern.ellipsis);

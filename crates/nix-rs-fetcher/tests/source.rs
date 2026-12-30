@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use nix_rs_core::{nar, Hash};
 use nix_rs_fetcher::{encode, nar_hash, SourceFilter::*};
 use std::ffi::OsStr;

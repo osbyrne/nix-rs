@@ -42,8 +42,8 @@ struct ChannelDigest {
     buf: Vec<u8>,
 }
 
-const CHUNK: usize = 64 * 1024;
-const PIPELINE_DEPTH: usize = 8;
+use crate::limits::CHUNK;
+use crate::limits::PIPELINE_DEPTH;
 
 impl ChannelDigest {
     fn new(tx: SyncSender<Vec<u8>>) -> Self {
@@ -172,6 +172,7 @@ impl Archive {
 }
 
 // Link a completed file into place without replacing another writer's result.
+#[must_use]
 struct Pending {
     path: PathBuf,
     file: File,
@@ -222,7 +223,10 @@ impl Drop for Pending {
 
 fn publish_metadata(path: &Path, data: &str) -> io::Result<()> {
     if !path.try_exists()? {
-        let mut tmp = Pending::new(path.parent().unwrap())?;
+        let mut tmp = Pending::new(
+            path.parent()
+                .ok_or_else(|| io::Error::other("missing cache parent"))?,
+        )?;
         tmp.file.write_all(data.as_bytes())?;
         tmp.publish(path)?;
     }

@@ -12,10 +12,13 @@ pub mod store;
 
 pub use blake3::{blake3_hash, Blake3Digest, Blake3Hasher};
 pub use fastcdc::{
-    ChunkingConfig, Normalization, SliceChunker, StreamingChunker, DEFAULT_AVG_CHUNK_SIZE,
-    DEFAULT_MAX_CHUNK_SIZE, DEFAULT_MIN_CHUNK_SIZE,
+    ChunkingConfig, Normalization, SliceChunker, StreamingChunker, ABSOLUTE_MAX_CHUNK_SIZE,
+    DEFAULT_AVG_CHUNK_SIZE, DEFAULT_MAX_CHUNK_SIZE, DEFAULT_MIN_CHUNK_SIZE,
 };
-pub use merkle::{ChunkRef, DirEntry, DirEntryKind, DirectoryNode, FileManifest, FileRef, StoreObjectRoot};
+pub use merkle::{
+    ChunkRef, DirEntry, DirEntryKind, DirectoryEntries, DirectoryNode, FileManifest, FileRef,
+    StoreObjectRoot,
+};
 pub use store::{
     ChunkCompression, ChunkSource, ChunkStore, ChunkStoreConfig, DeltaSyncReport, IngestReport,
     StorageStats,

@@ -8,6 +8,7 @@ description = "High-throughput Nix store DB, pipelined substituter, and chunked 
 
 [dependencies]
 base64 = "0.22"
+blake3 = "1.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = "1"

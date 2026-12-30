@@ -121,9 +121,9 @@ impl WorkerVm<'_, '_> {
             }
             Kind::Int(i) if mode.coerce_more => self.push_string(i.to_string()),
             Kind::Float(f) if mode.coerce_more => self.push_string(format!("{f:.6}")),
-            Kind::Bool(true) if mode.coerce_more => self.push_string("1".into()),
+            Kind::Bool(true) if mode.coerce_more => self.push_static("1"),
             Kind::Bool(false) | Kind::Null if mode.coerce_more => {
-                self.push_string(String::new())
+                self.push_static("")
             }
             Kind::List(id) if mode.coerce_more => {
                 let items = self.list_items(id).to_vec();
@@ -333,11 +333,11 @@ impl WorkerVm<'_, '_> {
                             self.work.push(Task::Render);
                             self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
                         } else {
-                            self.work.push(Task::Print(attrs["outPath"]));
+                            self.work.push(Task::Print(*attrs.get("outPath").unwrap()));
                         }
                         return Ok(());
                     }
-                    let entries: Vec<_> = attrs.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                    let entries = attrs.entries;
                     let values: Vec<Value> = entries.iter().map(|&(_, v)| v).collect();
                     self.pre_force_render_children(&values, json);
 
@@ -347,12 +347,12 @@ impl WorkerVm<'_, '_> {
                         .unwrap()
                         .text
                         .push_str(if json { "{" } else { "{ " });
-                    for (i, (name, item)) in entries.into_iter().enumerate().rev() {
+                    for (i, &(name, item)) in entries.iter().enumerate().rev() {
                         if !json {
                             self.work.push(Task::Emit("; "));
                         }
                         self.work.push(Task::Print(item));
-                        let key_id = self.alloc_string(NixString::plain(name));
+                        let key_id = name.string();
                         self.work.push(Task::Key(key_id));
                         if json && i != 0 {
                             self.work.push(Task::Emit(","));

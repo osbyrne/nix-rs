@@ -7,11 +7,11 @@ use super::{
         XmlEvent, ZipAttrsState,
     },
     context::{ContextElement, NixString, StringContext},
-    heap::{ArenaId, SetSlot, SharedHeap, ThunkExpr},
+    heap::{ArenaId, SharedHeap, ThunkExpr},
     pool::BatchKind,
     search_path::SearchPathEntry,
     version::{compare_versions, parse_drv_name, split_version},
-    Attrs, CoerceMode, RenderState, Result, Task, Value, WorkerVm,
+    AttrBuilder, CoerceMode, RenderState, Result, Task, Value, WorkerVm,
 };
 use crate::{ast::BinaryOp, bytecode::ChunkKind};
 use nix_rs_core::{hash::HashAlgorithm, make_text_path, placeholder, StorePath, DEFAULT_STORE_DIR};
@@ -261,7 +261,7 @@ pub(super) fn build_globals(
     heap: &SharedHeap,
     nix_path: &[SearchPathEntry],
     current_system: Option<&str>,
-) -> Attrs {
+) -> AttrBuilder {
     let store_dir = heap.strings.push(0, NixString::plain(DEFAULT_STORE_DIR));
     let nix_version = heap.strings.push(0, NixString::plain("2.36.1"));
     let mut nix_path_items = Vec::with_capacity(nix_path.len());
@@ -272,15 +272,15 @@ pub(super) fn build_globals(
         let pref_id = heap
             .strings
             .push(0, NixString::plain(entry.prefix.as_str()));
-        let mut attrs = Attrs::new();
+        let mut attrs = AttrBuilder::new();
         attrs.insert("path".into(), Value::String(p_id));
         attrs.insert("prefix".into(), Value::String(pref_id));
-        let set_id = heap.sets.push(0, SetSlot::new(attrs));
+        let set_id = heap.sets.push(0, heap.freeze(0, attrs));
         nix_path_items.push(Value::Set(set_id));
     }
     let nix_path_list = Value::List(heap.lists.push(0, nix_path_items));
 
-    let mut builtins = Attrs::from([
+    let mut builtins = AttrBuilder::from([
         ("true".into(), Value::Bool(true)),
         ("false".into(), Value::Bool(false)),
         ("null".into(), Value::Null),
@@ -317,7 +317,7 @@ pub(super) fn build_globals(
         let set = Value::Set(set_id);
         builtins.insert("builtins".into(), set);
         globals.insert("builtins".into(), set);
-        SetSlot::new(builtins)
+        heap.freeze(0, builtins)
     });
     debug_assert_eq!(globals.get("builtins"), Some(&Value::Set(set_id)));
     globals
@@ -340,7 +340,7 @@ pub(super) struct ParallelFilterState {
 pub(super) struct ListToAttrsState {
     pub(super) list: ArenaId,
     pub(super) index: usize,
-    pub(super) attrs: Attrs,
+    pub(super) attrs: AttrBuilder,
 }
 
 pub(super) struct ConcatListsState {
@@ -403,7 +403,7 @@ impl WorkerVm<'_, '_> {
                     let mut matched = 0;
                     for (i, formal) in formals.iter().enumerate() {
                         let name = module.program().string(formal.name());
-                        if let Some(value) = attrs.get(name) {
+                        if let Some(value) = attrs.get_sym(module.string_ids[formal.name().0 as usize]) {
                             self.locals[base + 1 + i] = *value;
                             matched += 1;
                         } else if !formal.optional() {
@@ -522,12 +522,7 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let set = self.pop().set()?;
-                let keys: Vec<Arc<str>> = self.set_attrs(set).keys().cloned().collect();
-                let mut items = Vec::with_capacity(keys.len());
-                for k in keys {
-                    let sid = self.alloc_string(NixString::plain(k));
-                    items.push(Value::String(sid));
-                }
+                let items = self.set_attrs(set).entries.iter().map(|(k,_)| Value::String(k.string())).collect();
                 self.push_list(items);
             }
             AttrValues => {
@@ -551,7 +546,7 @@ impl WorkerVm<'_, '_> {
                 self.states.push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
                     list,
                     index: 0,
-                    attrs: Attrs::new(),
+                    attrs: AttrBuilder::new(),
                 }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ListToAttrsElem(id));
@@ -655,7 +650,7 @@ impl WorkerVm<'_, '_> {
                                 let entries = fs::read_dir(&path).map_err(|e| {
                                     format!("cannot read directory '{}': {e}", path.display())
                                 })?;
-                                let mut attrs = Attrs::new();
+                                let mut attrs = AttrBuilder::new();
                                 for entry in entries {
                                     let entry = entry.map_err(|e| {
                                         format!("error reading '{}': {e}", path.display())
@@ -678,7 +673,7 @@ impl WorkerVm<'_, '_> {
                                     } else {
                                         "unknown"
                                     };
-                                    let kind_id = self.alloc_string(NixString::plain(kind));
+                                    let kind_id = self.shared.heap.intern(self.worker_id,kind).string();
                                     attrs.insert(name.into(), Value::String(kind_id));
                                 }
                                 self.push_set(attrs);
@@ -701,7 +696,7 @@ impl WorkerVm<'_, '_> {
                                 } else {
                                     "unknown"
                                 };
-                                self.push_string(kind.into());
+                                self.push_static(kind);
                             }
                             _ => unreachable!(),
                         }
@@ -794,9 +789,9 @@ impl WorkerVm<'_, '_> {
                         }
                     }
                 }
-                let mut outer = Attrs::new();
+                let mut outer = AttrBuilder::new();
                 for (path, (plain, all_outputs, outputs)) in grouped {
-                    let mut inner = Attrs::new();
+                    let mut inner = AttrBuilder::new();
                     if plain {
                         inner.insert("path".into(), Value::Bool(true));
                     }
@@ -844,7 +839,7 @@ impl WorkerVm<'_, '_> {
                     Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => "lambda",
                     Kind::Thunk(_) | Kind::With(_) => unreachable!(),
                 };
-                self.push_string(name.into());
+                self.push_static(name);
             }
             IsNull | IsBool | IsInt | IsFloat | IsString | IsPath | IsList | IsAttrs
             | IsFunction => {
@@ -902,7 +897,7 @@ impl WorkerVm<'_, '_> {
                 let (name, version) = parse_drv_name(&s);
                 let name_id = self.alloc_string(NixString::plain(name));
                 let ver_id = self.alloc_string(NixString::plain(version));
-                let mut attrs = Attrs::new();
+                let mut attrs = AttrBuilder::new();
                 attrs.insert("name".into(), Value::String(name_id));
                 attrs.insert("version".into(), Value::String(ver_id));
                 self.push_set(attrs);
@@ -922,7 +917,7 @@ impl WorkerVm<'_, '_> {
             }
             TryEval => {
                 let arg = self.pop();
-                let mut attrs = Attrs::new();
+                let mut attrs = AttrBuilder::new();
                 match self.eval_value_to_whnf(arg) {
                     Ok(val) => {
                         attrs.insert("success".into(), Value::Bool(true));
@@ -945,7 +940,7 @@ impl WorkerVm<'_, '_> {
                     Kind::Closure(cid) => {
                         let (closure, _) = *self.shared.heap.closures.get(cid);
                         let module = self.module(closure.program);
-                        let mut attrs = Attrs::new();
+                        let mut attrs = AttrBuilder::new();
                         let chunk = &module.program().chunks[closure.chunk as usize];
                         if matches!(chunk.kind, ChunkKind::Pattern { .. }) {
                             for f in chunk.formals(module.program()) {
@@ -956,7 +951,7 @@ impl WorkerVm<'_, '_> {
                         self.push_set(attrs);
                     }
                     Kind::Builtin(_) | Kind::Partial(..) => {
-                        self.push_set(Attrs::new());
+                        self.push_set(AttrBuilder::new());
                     }
                     _ => return Err("'functionArgs' requires a function".into()),
                 }
@@ -1301,18 +1296,10 @@ impl WorkerVm<'_, '_> {
                 let set_val = self.pop();
                 let f = self.pop();
                 let set = set_val.set()?;
-                let entries: Vec<(Arc<str>, Value)> = self
-                    .set_attrs(set)
-                    .iter()
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect();
-                let mut out = Attrs::new();
-                for (k, v) in entries {
-                    let k_str = Value::String(self.alloc_string(NixString::plain(k.clone())));
-                    let thunk = self.thunk(ThunkExpr::Apply2(f, k_str, v));
-                    out.insert(k, thunk);
-                }
-                self.push_set(out);
+                let out = self.set_attrs(set).entries.iter().map(|&(k,v)| {
+                    (k, self.thunk(ThunkExpr::Apply2(f, Value::String(k.string()), v)))
+                }).collect();
+                self.push_frozen(out);
             }
             IntersectAttrs => {
                 if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
@@ -1322,7 +1309,7 @@ impl WorkerVm<'_, '_> {
                 let s1 = self.pop().set()?;
                 let a1 = self.set_attrs(s1);
                 let a2 = self.set_attrs(s2);
-                let mut out = Attrs::new();
+                let mut out = AttrBuilder::new();
                 if a1.len() <= a2.len() {
                     for k in a1.keys() {
                         if let Some(&v) = a2.get(k) {
@@ -1330,7 +1317,7 @@ impl WorkerVm<'_, '_> {
                         }
                     }
                 } else {
-                    for (k, &v) in a2 {
+                    for (k, &v) in a2.iter() {
                         if a1.contains_key(k) {
                             out.insert(k.clone(), v);
                         }
@@ -1780,7 +1767,7 @@ impl WorkerVm<'_, '_> {
                 let ctx_set = ctx_val.set()?;
                 let attrs = self.set_attrs(ctx_set);
                 let mut entries = Vec::with_capacity(attrs.len());
-                for (k, &v) in attrs {
+                for (k, &v) in attrs.iter() {
                     let path = StorePath::parse(k)
                         .map_err(|e| format!("invalid store path '{k}' in appendContext: {e}"))?;
                     entries.push((path, v));
@@ -2108,7 +2095,7 @@ impl WorkerVm<'_, '_> {
         let index = self.states[id].remove_attrs().index;
         if index >= self.list_items(list).len() {
             let set = self.states[id].remove_attrs().set;
-            let mut attrs = self.set_attrs(set).clone();
+            let mut attrs = self.set_attrs(set).to_builder();
             for key in &self.states[id].remove_attrs().remove {
                 attrs.remove(key);
             }
@@ -2234,7 +2221,7 @@ impl WorkerVm<'_, '_> {
         // Explicit stack conversion to keep deep JSON on the heap.
         enum Frame {
             Array(Vec<serde_json::Value>, Vec<Value>),
-            Object(String, Vec<(String, serde_json::Value)>, Attrs),
+            Object(String, Vec<(String, serde_json::Value)>, AttrBuilder),
         }
         let mut stack: Vec<Frame> = Vec::new();
         let mut current = Some(value);
@@ -2278,7 +2265,7 @@ impl WorkerVm<'_, '_> {
                 }
                 serde_json::Value::Object(map) => {
                     if map.is_empty() {
-                        let id = self.alloc_set(Attrs::new());
+                        let id = self.alloc_set(AttrBuilder::new());
                         Some(Value::Set(id))
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
@@ -2287,7 +2274,7 @@ impl WorkerVm<'_, '_> {
                         if k.contains('\0') {
                             return Err("JSON object key contains NUL byte".into());
                         }
-                        stack.push(Frame::Object(k, pairs, Attrs::new()));
+                        stack.push(Frame::Object(k, pairs, AttrBuilder::new()));
                         current = Some(v);
                         None
                     }

@@ -71,9 +71,7 @@ impl WorkerVm<'_, '_> {
                 self.push_list(items);
             }
             (Update, Set(a), Set(b)) => {
-                let mut attrs = self.set_attrs(a).clone();
-                attrs.extend(self.set_attrs(b).clone());
-                self.push_set(attrs);
+                self.push_frozen(self.set_attrs(a).merge(self.set_attrs(b)));
             }
             (Add, String(_), _) => {
                 self.stack.extend([left, right]);
@@ -189,17 +187,17 @@ impl WorkerVm<'_, '_> {
                 true
             }
             (Set(i), Set(j))
-                if self.shared.heap.sets.get(i).as_ref().keys().eq(self
+                if self.shared.heap.sets.get(i).iter().map(|x| x.0).eq(self
                     .shared
                     .heap
                     .sets
                     .get(j)
-                    .as_ref()
-                    .keys()) =>
+                    .iter()
+                    .map(|x| x.0)) =>
             {
                 test.enter(true, i, j)?;
-                let si = self.shared.heap.sets.get(i).as_ref();
-                let sj = self.shared.heap.sets.get(j).as_ref();
+                let si = self.shared.heap.attrs(i);
+                let sj = self.shared.heap.attrs(j);
                 for (&x, &y) in si.values().zip(sj.values()).rev() {
                     test.pending.push(Pair::Visit(x, y));
                 }

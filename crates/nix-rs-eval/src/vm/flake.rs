@@ -203,7 +203,7 @@ impl WorkerVm<'_, '_> {
             info["shortRev"] = json!(rev.chars().take(7).collect::<String>());
         }
         let info = self.from_json_value(info)?.set()?;
-        let mut info = self.set_attrs(info).clone();
+        let mut info = self.set_attrs(info).to_builder();
         info.insert(
             "outPath".into(),
             self.thunk(ThunkExpr::SourceHash(id, true)),
@@ -218,7 +218,7 @@ impl WorkerVm<'_, '_> {
             None
         };
         let file = source.root.join(&source.dir).join("flake.nix");
-        let mut data = Attrs::new();
+        let mut data = AttrBuilder::new();
         data.insert("id".into(), self.int(id as i64));
         data.insert("file".into(), self.from_json_value(json!(file))?);
         data.insert("dir".into(), self.from_json_value(json!(source.dir))?);

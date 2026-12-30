@@ -4,6 +4,9 @@
 //! (`Unevaluated -> Pending -> Awaited -> Evaluated/Failed`), and even cyclic
 //! environments have flat destruction with no tracing GC.
 #[forbid(unsafe_code)]
+mod attrs;
+use attrs::{Attrs, SymId};
+#[forbid(unsafe_code)]
 mod builtins_ext;
 #[forbid(unsafe_code)]
 mod call;
@@ -42,7 +45,7 @@ use call::{
 use context::{clean_path, normalize_path, NixString, StringContext};
 use derivation::{DrvBuild, DrvWrapperState};
 use heap::{
-    ArenaId, AtomicThunk, ClaimResult, EvalCell, SetSlot, SharedHeap, ThunkExpr, MAX_WORKERS,
+    ArenaId, AtomicThunk, ClaimResult, EvalCell, SharedHeap, ThunkExpr, MAX_WORKERS,
     STATE_EVALUATED, STATE_FAILED,
 };
 pub use output::Output;
@@ -92,7 +95,7 @@ impl From<&str> for EvalError {
 
 type Result<T> = std::result::Result<T, EvalError>;
 const MAX_WORK: usize = 1_000_000;
-type Attrs = BTreeMap<Arc<str>, Value>;
+type AttrBuilder = BTreeMap<Arc<str>, Value>;
 
 /// Configuration for [evaluate_with_options].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,7 +275,7 @@ pub(super) struct Module<'env> {
     base_dir: PathBuf,
     source_name: Arc<str>,
     is_file: bool,
-    string_ids: Vec<ArenaId>,
+    string_ids: Vec<SymId>,
     /// Pre-resolved constant path literals for this module.
     path_constants: Vec<std::result::Result<ArenaId, Arc<str>>>,
 }
@@ -452,7 +455,7 @@ struct SharedState<'env> {
     impure: bool,
     nix_path: Vec<SearchPathEntry>,
     heap: SharedHeap,
-    globals: Attrs,
+    globals: ArenaId,
     pool: WorkStealingPool,
 }
 
@@ -463,9 +466,34 @@ impl<'env> SharedState<'env> {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
         let source_name: Arc<str> = config.source_name.as_deref().unwrap_or("«string»").into();
-        let heap = SharedHeap::new(num_workers, &program.strings);
-        let string_ids: Vec<ArenaId> = (0..program.strings.len())
-            .map(ArenaId::from_shard0)
+        let heap = SharedHeap::new(num_workers);
+        for name in [
+            "",
+            "1",
+            "name",
+            "value",
+            "outPath",
+            "__toString",
+            "null",
+            "bool",
+            "int",
+            "float",
+            "string",
+            "path",
+            "list",
+            "set",
+            "lambda",
+            "regular",
+            "directory",
+            "symlink",
+            "unknown",
+        ] {
+            heap.intern(0, name);
+        }
+        let string_ids = program
+            .strings
+            .iter()
+            .map(|s| heap.intern_with(0, s, || s.clone()))
             .collect();
         let path_constants = resolve_path_constants(&heap, 0, &root_base_dir, program);
         let modules = heap::ShardedArena::new(1);
@@ -487,7 +515,13 @@ impl<'env> SharedState<'env> {
         } else {
             None
         };
-        let globals = call::build_globals(&heap, &config.nix_path, current_system);
+        let globals = heap.sets.push(
+            0,
+            heap.freeze(
+                0,
+                call::build_globals(&heap, &config.nix_path, current_system),
+            ),
+        );
         Self {
             modules,
             root_module,
@@ -509,6 +543,8 @@ struct WorkerVm<'scope, 'env> {
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
     locals: Vec<Value>,
+    fields: Vec<(SymId, Value)>,
+    set_marks: Vec<usize>,
     stack: Vec<Value>,
     work: Vec<Task>,
     renders: Vec<RenderState>,
@@ -590,8 +626,8 @@ pub fn evaluate_file_with_artifacts(
     let canon = fs::canonicalize(&target).unwrap_or_else(|_| clean_path(&target));
     let source = fs::read_to_string(&canon)
         .map_err(|e| format!("cannot read file '{}': {e}", canon.display()))?;
-    let ast =
-        crate::parse(&source).map_err(|e| format!("syntax error in '{}': {e}", canon.display()))?;
+    let ast = crate::parser::parse_file(&source)
+        .map_err(|e| format!("syntax error in '{}': {e}", canon.display()))?;
     let program = crate::compile(&ast);
     let mut file_cfg = config.clone();
     file_cfg.base_dir = Some(
@@ -730,6 +766,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             shared,
             scope,
             locals: Vec::new(),
+            fields: Vec::new(),
+            set_marks: Vec::new(),
             stack: Vec::new(),
             work: Vec::new(),
             renders: Vec::new(),
@@ -777,22 +815,24 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn set_attrs(&self, id: ArenaId) -> &'scope Attrs {
-        self.shared.heap.sets.get(id).as_ref()
+    fn set_attrs(&self, id: ArenaId) -> attrs::AttrView<'scope> {
+        self.shared.heap.attrs(id)
     }
 
-    /// Mutate a set under construction on its owning worker prior to publication.
-    ///
-    /// # Safety
-    /// The caller must guarantee that `id` was allocated by `self.worker_id`,
-    /// is still private on this worker's stack (never published to another
-    /// thread or captured by any concurrent reader), and has no active shared
-    /// `&Attrs` borrow.
-    #[inline]
-    unsafe fn set_attrs_mut_unshared(&self, id: ArenaId) -> &mut Attrs {
-        debug_assert_eq!(id.shard(), self.worker_id);
-        // SAFETY: Caller upholds the unshared single-owner invariant for `id`.
-        unsafe { self.shared.heap.sets.get(id).as_mut_unshared() }
+    fn push_frozen(&mut self, attrs: Attrs) {
+        self.stack.push(Value::Set(
+            self.shared.heap.sets.push(self.worker_id, attrs),
+        ));
+    }
+
+    fn finish_set(&mut self) {
+        let start = self.set_marks.pop().unwrap();
+        let heap = &self.shared.heap;
+        self.fields[start..].sort_unstable_by(|a, b| heap.name(a.0).cmp(heap.name(b.0)));
+        let attrs = self.fields[start..].into();
+        self.fields.truncate(start);
+        self.pop();
+        self.push_frozen(attrs);
     }
 
     fn nix_string(&self, value: Value) -> Result<&'scope NixString> {
@@ -826,6 +866,12 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
+    fn push_static(&mut self, text: &'static str) {
+        self.stack.push(Value::String(
+            self.shared.heap.intern(self.worker_id, text).string(),
+        ));
+    }
+
     fn push_string(&mut self, text: String) {
         self.push_nix_string(NixString::plain(text));
     }
@@ -848,15 +894,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn alloc_set(&self, set: Attrs) -> ArenaId {
+    fn alloc_set(&self, set: AttrBuilder) -> ArenaId {
         self.shared
             .heap
             .sets
-            .push(self.worker_id, SetSlot::new(set))
+            .push(self.worker_id, self.shared.heap.freeze(self.worker_id, set))
     }
 
     #[inline]
-    fn push_set(&mut self, set: Attrs) {
+    fn push_set(&mut self, set: AttrBuilder) {
         let id = self.alloc_set(set);
         self.stack.push(Value::Set(id));
     }
@@ -1109,6 +1155,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
 
         let locals_base = self.locals.len();
+        let fields_base = self.fields.len();
+        let sets_base = self.set_marks.len();
         let stack_base = self.stack.len();
         let work_base = self.work.len();
         let renders_base = self.renders.len();
@@ -1140,6 +1188,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         let outcome = if let Some(e) = err {
             self.fail_owned_thunks_from(owned_base, &e);
             self.locals.truncate(locals_base);
+            self.fields.truncate(fields_base);
+            self.set_marks.truncate(sets_base);
             self.stack.truncate(stack_base);
             self.work.truncate(work_base);
             Err(e)
@@ -1362,11 +1412,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             Task::Overrides => {
                 let overlay = self.pop().set()?;
-                let set = self.stack.last().unwrap().set()?;
-                let extra = self.set_attrs(overlay).clone();
-                // SAFETY: `set` is under construction on the owning worker's stack
-                // and has never been published to any other thread.
-                unsafe { self.set_attrs_mut_unshared(set) }.extend(extra);
+                let base = self.pop().set()?;
+                let merged = self.set_attrs(base).merge(self.set_attrs(overlay));
+                self.set_marks.push(self.fields.len());
+                self.fields.extend_from_slice(&merged);
+                self.push_frozen(merged);
             }
             Task::Coerce(mode) => return self.coerce(mode),
             Task::CoercePath => return self.coerce_path(),
@@ -1436,7 +1486,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 return Ok(());
             }
         }
-        if let Some(&value) = self.shared.globals.get(key) {
+        if let Some(&value) = self.set_attrs(self.shared.globals).get(key) {
             self.stack.push(value);
             return Ok(());
         }
@@ -1484,7 +1534,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             if matches!(op.opcode(), LoadLocalSelect) {
                 let index = op.arg() as usize;
                 let (slot, symbol) = program.local_selects[index];
-                let key = module.string_ids[symbol.0 as usize];
+                let key = module.string_ids[symbol.0 as usize].string();
                 let value = self
                     .read_local(frame.locals + slot as usize)
                     .ok_or("uninitialized variable")?;
@@ -1500,7 +1550,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 let name = program.string(symbol);
                 let value = self
                     .set_attrs(set)
-                    .get(name)
+                    .get_sym(module.string_ids[symbol.0 as usize])
                     .copied()
                     .ok_or_else(|| format!("attribute '{name}' missing"))?;
                 self.stack.push(value);
@@ -1546,7 +1596,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     });
                 }
                 Text => {
-                    let sid = module.string_ids[op.arg() as usize];
+                    let sid = module.string_ids[op.arg() as usize].string();
                     self.stack.push(Value::String(sid));
                 }
                 Bool => self.stack.push(Value::Bool(op.arg() != 0)),
@@ -1555,7 +1605,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                         let (line, col) = module.position(span_start);
                         let file_id =
                             self.alloc_string(NixString::plain(module.source_name.clone()));
-                        let mut attrs = Attrs::new();
+                        let mut attrs = AttrBuilder::new();
                         attrs.insert("column".into(), self.int(col as i64));
                         attrs.insert("file".into(), Value::String(file_id));
                         attrs.insert("line".into(), self.int(line as i64));
@@ -1615,7 +1665,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     } else {
                         Value::Null
                     };
-                    let name_id = module.string_ids[op.arg() as usize];
+                    let name_id = module.string_ids[op.arg() as usize].string();
                     let mark = self.work.len();
                     self.lookup(name_id, frame.closure.scope, chain)?;
                     if self.work.len() > mark {
@@ -1683,31 +1733,34 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     let items = self.stack.split_off(n - count);
                     self.push_list(items);
                 }
-                NewSet => self.push_set(Attrs::new()),
+                NewSet => {
+                    self.set_marks.push(self.fields.len());
+                    self.stack.push(Value::Null);
+                }
+                FinishSet => self.finish_set(),
                 Dup => self.stack.push(self.stack[n - 1]),
-                Insert | InsertDynamic => {
+                Insert => {
                     let value = self.pop();
-                    let key = if matches!(op.opcode(), Insert) {
-                        Value::String(module.string_ids[op.arg() as usize])
-                    } else {
-                        self.pop()
-                    };
+                    self.fields
+                        .push((module.string_ids[op.arg() as usize], value));
+                }
+                InsertDynamic => {
+                    let value = self.pop();
+                    let key = self.pop();
                     if key != Value::Null {
-                        let name: Arc<str> = self.string_no_context(key)?.into();
-                        let set = self.stack.last().unwrap().set()?;
-                        // SAFETY: `set` is under construction on the owning worker's stack
-                        // and has not been published to any other thread.
-                        if unsafe { self.set_attrs_mut_unshared(set) }
-                            .insert(name.clone(), value)
-                            .is_some()
-                        {
+                        let name = self.string_no_context(key)?;
+                        let sym = heap.intern(self.worker_id, name);
+                        let start = *self.set_marks.last().unwrap();
+                        if self.fields[start..].iter().any(|x| x.0 == sym) {
                             return Err(format!("attribute '{name}' already defined").into());
                         }
+                        self.fields.push((sym, value));
                     }
                 }
                 ApplyOverrides => {
+                    self.finish_set();
                     let set = self.stack[n - 1].set()?;
-                    let overrides = self.set_attrs(set)["__overrides"];
+                    let overrides = *self.set_attrs(set).get("__overrides").unwrap();
                     self.stack.push(overrides);
                     self.work.push(Task::Run(frame));
                     self.work.push(Task::Overrides);
@@ -1737,7 +1790,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     let name = &program.strings[op.arg() as usize];
                     let base = self.pop();
                     let found = match base.kind(&self.shared.heap) {
-                        Kind::Set(id) => self.set_attrs(id).get(name.as_ref()).copied(),
+                        Kind::Set(id) => self
+                            .set_attrs(id)
+                            .get_sym(module.string_ids[op.arg() as usize])
+                            .copied(),
                         _ => None,
                     };
                     match found {
@@ -1747,10 +1803,10 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 }
                 TrySelectConst => {
                     let (symbol, target) = program.try_consts[op.arg() as usize];
-                    let name = program.string(symbol);
+                    let name = module.string_ids[symbol.0 as usize];
                     let base = self.pop();
                     let found = match base.kind(&self.shared.heap) {
-                        Kind::Set(id) => self.set_attrs(id).get(name).copied(),
+                        Kind::Set(id) => self.set_attrs(id).get_sym(name).copied(),
                         _ => None,
                     };
                     match found {
@@ -1759,9 +1815,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     }
                 }
                 HasAttrConst => {
-                    let name = &program.strings[op.arg() as usize];
+                    let name = module.string_ids[op.arg() as usize];
                     let base = self.pop();
-                    let found = matches!(base.kind(&self.shared.heap), Kind::Set(id) if self.set_attrs(id).contains_key(name.as_ref())
+                    let found = matches!(base.kind(&self.shared.heap), Kind::Set(id) if self.set_attrs(id).get_sym(name).is_some()
                     );
                     self.stack.push(Value::Bool(found));
                 }
@@ -1772,7 +1828,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     }
                 }
                 SelectThunk => {
-                    let key = module.string_ids[op.arg() as usize];
+                    let key = module.string_ids[op.arg() as usize].string();
                     let source = self.pop();
                     let value = self.thunk(ThunkExpr::Select(source, key));
                     self.stack.push(value);

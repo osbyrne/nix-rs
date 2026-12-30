@@ -71,13 +71,14 @@ pub enum OpCode {
     SelectThunk,
     PathConst,
     CheckSetJump,
+    FinishSet,
 }
 
 impl OpCode {
     fn from_u8(value: u8) -> Self {
         use OpCode::*;
         // Ordered exactly like the enum declaration above.
-        const ALL: [OpCode; 49] = [
+        const ALL: [OpCode; 50] = [
             SmallInt,
             Number,
             Text,
@@ -127,6 +128,7 @@ impl OpCode {
             SelectThunk,
             PathConst,
             CheckSetJump,
+            FinishSet,
         ];
         ALL[value as usize]
     }
@@ -263,6 +265,8 @@ impl Instr {
     pub fn List(count: u32) -> Self {
         Self::new(OpCode::List, count)
     }
+    #[allow(non_snake_case)]
+    pub const fn FinishSet() -> Self { Self::new(OpCode::FinishSet, 0) }
     #[allow(non_snake_case)]
     pub const fn NewSet() -> Self {
         Self::new(OpCode::NewSet, 0)
@@ -410,6 +414,7 @@ fn is_unit_op(op: OpCode) -> bool {
             | OpCode::Call
             | OpCode::TailCall
             | OpCode::Return
+            | OpCode::FinishSet
             | OpCode::NewSet
             | OpCode::ApplyOverrides
             | OpCode::Dup

@@ -198,11 +198,12 @@ fn dynamic_keys_see_static_cells_after_overrides() {
         .unwrap();
     assert!(ops[at..].iter().any(|op| op.opcode() == OpCode::Init && op.arg() == 0));
     assert_eq!(
-        &ops[ops.len() - 4..],
+        &ops[ops.len() - 5..],
         &[
             Instr::Local(0),
             Instr::Thunk(2),
             Instr::InsertDynamic(),
+            Instr::FinishSet(),
             Instr::Return()
         ]
     );
@@ -659,6 +660,7 @@ pub(crate) fn check_program(ast: &crate::ast::Ast<'_>) -> Program {
                 | OpCode::NewSet
                 | OpCode::PathConst => (0, 1),
                 OpCode::ResolveWith
+                | OpCode::FinishSet
                 | OpCode::ApplyOverrides
                 | OpCode::Unary
                 | OpCode::CheckBool

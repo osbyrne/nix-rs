@@ -19,6 +19,16 @@ type Result<T> = std::result::Result<T, Box<SyntaxError>>;
 /// assert_eq!(tree[items].len(), 2);
 /// ```
 pub fn parse(source: &str) -> std::result::Result<Ast<'_>, SyntaxError> {
+    parse_source(source, false)
+}
+
+/// Files imported from upstream packages permit a trailing comma after a
+/// named formal. The standalone parser retains its strict syntax contract.
+pub(crate) fn parse_file(source: &str) -> std::result::Result<Ast<'_>, SyntaxError> {
+    parse_source(source, true)
+}
+
+fn parse_source(source: &str, trailing_formal: bool) -> std::result::Result<Ast<'_>, SyntaxError> {
     let mut lexer = Lexer::new(source);
     let current = lexer.next().unwrap()?;
     let eof = Token {
@@ -29,6 +39,7 @@ pub fn parse(source: &str) -> std::result::Result<Ast<'_>, SyntaxError> {
         },
     };
     Parser {
+        trailing_formal,
         source,
         lexer,
         current,
@@ -49,6 +60,7 @@ pub fn parse(source: &str) -> std::result::Result<Ast<'_>, SyntaxError> {
 }
 
 struct Parser<'s> {
+    trailing_formal: bool,
     source: &'s str,
     lexer: Lexer<'s>,
     current: Token,
@@ -288,7 +300,7 @@ impl<'s> Parser<'s> {
             if !self.eat(K::Comma)? {
                 break;
             }
-            if self.current.kind == K::RBrace {
+            if !self.trailing_formal && self.current.kind == K::RBrace {
                 return Err(self.expected("a parameter name or `...`"));
             }
         }

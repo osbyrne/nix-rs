@@ -211,6 +211,8 @@ impl<'a> Compiler<'a> {
         }
         if let Some(body) = body {
             self.work.push(Task::Expr(body));
+        } else {
+            self.later(Instr::FinishSet(), span);
         }
         self.work.push(Task::LeaveScope(mark));
     }

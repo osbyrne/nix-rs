@@ -465,7 +465,7 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
         assert_eq!(builtin as u8 as usize, idx);
         assert_eq!(Builtin::from_u8(idx as u8), builtin);
     }
-    let heap = SharedHeap::new(1, &[]);
+    let heap = SharedHeap::new(1);
     for i in [i64::MIN, -(1<<47)-1, -(1<<47), (1<<47)-1, 1<<47, i64::MAX] {
         assert_eq!(Value::integer(i, &heap, 0).kind(&heap), Kind::Int(i));
     }
@@ -503,7 +503,7 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
 fn atomic_thunk_state_machine_transitions() {
     use std::sync::{Arc, Barrier};
 
-    let heap = SharedHeap::new(1, &[]);
+    let heap = SharedHeap::new(1);
     // Uncontended: Unevaluated -> Pending -> Evaluated (no waiter notification needed)
     let t1 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
     assert!(t1.is_unevaluated());
@@ -543,7 +543,7 @@ fn atomic_thunk_state_machine_transitions() {
     }
 
     // Multi-threaded race on one thunk: exactly 1 winner claims it, all 8 see the result
-    let heap = Arc::new(SharedHeap::new(8, &[]));
+    let heap = Arc::new(SharedHeap::new(8));
     let tid = heap
         .thunks
         .push(0, AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null)));

@@ -13,10 +13,10 @@ use super::{
     regex::{CompiledRegex, SplitPart},
     search_path::{find_file, SearchPathEntry},
     toml::{parse_toml, TomlValue},
-    resolve_path_constants, Attrs, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result,
+    resolve_path_constants, AttrBuilder, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result,
     Task, Value, WorkerVm,
 };
-use crate::{compile, parse};
+use crate::{compile, parser::parse_file};
 use nix_rs_core::{hash::HashAlgorithm, Hash};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -227,7 +227,7 @@ impl WorkerVm<'_, '_> {
                     .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other)).map_err(|e| {
                     EvalError::fatal(format!("cannot read imported file '{}': {e}", canon.display()))
                 })?;
-                let ast = parse(&source).map_err(|e| {
+                let ast = parse_file(&source).map_err(|e| {
                     EvalError::fatal(format!("syntax error in '{}': {e}", canon.display()))
                 })?;
                 let program = compile(&ast);
@@ -236,15 +236,7 @@ impl WorkerVm<'_, '_> {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("/"));
                 let source_name: Arc<str> = canon.to_string_lossy().into_owned().into();
-                let mut string_ids = Vec::with_capacity(program.strings.len());
-                for s in &program.strings {
-                    string_ids.push(
-                        self.shared
-                            .heap
-                            .strings
-                            .push(self.worker_id, NixString::plain(s.clone())),
-                    );
-                }
+                let string_ids = program.strings.iter().map(|s| self.shared.heap.intern_with(self.worker_id,s,||s.clone())).collect();
                 let path_constants = resolve_path_constants(
                     &self.shared.heap,
                     self.worker_id,
@@ -391,7 +383,7 @@ impl WorkerVm<'_, '_> {
             let wrong = std::mem::take(&mut self.states[id].partitions().wrong);
             let right_id = self.alloc_list(right);
             let wrong_id = self.alloc_list(wrong);
-            let mut attrs = Attrs::new();
+            let mut attrs = AttrBuilder::new();
             attrs.insert("right".into(), Value::List(right_id));
             attrs.insert("wrong".into(), Value::List(wrong_id));
             self.push_set(attrs);
@@ -459,7 +451,7 @@ impl WorkerVm<'_, '_> {
         let items = self.list_items(list);
         if idx >= items.len() {
             let groups = std::mem::take(&mut self.states[id].group_bys().groups);
-            let mut attrs = Attrs::new();
+            let mut attrs = AttrBuilder::new();
             for (k, v) in groups {
                 let lid = self.alloc_list(v);
                 attrs.insert(k, Value::List(lid));
@@ -531,7 +523,7 @@ impl WorkerVm<'_, '_> {
         if idx >= items.len() {
             let f = self.states[id].zip_attrs().f;
             let grouped = std::mem::take(&mut self.states[id].zip_attrs().grouped);
-            let mut attrs = Attrs::new();
+            let mut attrs = AttrBuilder::new();
             for (k, vals) in grouped {
                 let k_str = Value::String(self.alloc_string(NixString::plain(k.clone())));
                 let v_list = Value::List(self.alloc_list(vals));
@@ -1090,7 +1082,7 @@ impl WorkerVm<'_, '_> {
     fn toml_to_nix(&mut self, value: TomlValue) -> Result<Value> {
         enum Frame {
             Array(Vec<TomlValue>, Vec<Value>),
-            Table(String, Vec<(String, TomlValue)>, Attrs),
+            Table(String, Vec<(String, TomlValue)>, AttrBuilder),
         }
         let mut stack: Vec<Frame> = Vec::new();
         let mut current = Some(value);
@@ -1118,7 +1110,7 @@ impl WorkerVm<'_, '_> {
                 }
                 TomlValue::Table(map) => {
                     if map.is_empty() {
-                        Some(Value::Set(self.alloc_set(Attrs::new())))
+                        Some(Value::Set(self.alloc_set(AttrBuilder::new())))
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
                         pairs.reverse();
@@ -1126,7 +1118,7 @@ impl WorkerVm<'_, '_> {
                         if k.contains('\0') {
                             return Err("TOML key contains NUL byte".into());
                         }
-                        stack.push(Frame::Table(k, pairs, Attrs::new()));
+                        stack.push(Frame::Table(k, pairs, AttrBuilder::new()));
                         current = Some(v);
                         None
                     }
@@ -1192,7 +1184,7 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn start_scoped_import(&mut self, extra_set: ArenaId, path_arg: Value) {
-        let mut merged = self.set_attrs(extra_set).clone();
+        let mut merged = self.set_attrs(extra_set).to_builder();
         if !merged.contains_key("import") {
             let pid = self
                 .shared

@@ -5,8 +5,8 @@ use super::Kind;
 use super::{
     call::Builtin,
     context::{ContextElement, NixString, StringContext},
-    heap::{ArenaId, SetSlot, ThunkExpr},
-    Attrs, CoerceMode, Result, Task, Value, WorkerVm,
+    heap::{ArenaId, ThunkExpr},
+    AttrBuilder, CoerceMode, Result, Task, Value, WorkerVm,
 };
 use nix_rs_core::{
     derivation::{
@@ -38,7 +38,7 @@ pub(super) struct DrvBuild {
     pending_list: Option<(ArenaId, usize)>,
     pending_env: Vec<(Arc<str>, Value)>,
     pending_key: Option<Arc<str>>,
-    structured_filtered: Attrs,
+    structured_filtered: AttrBuilder,
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +92,7 @@ impl WorkerVm<'_, '_> {
             pending_list: None,
             pending_env: Vec::new(),
             pending_key: None,
-            structured_filtered: Attrs::new(),
+            structured_filtered: AttrBuilder::new(),
         }));
         self.work.push(Task::EndBuiltin);
         self.stack.push(name_val);
@@ -416,7 +416,7 @@ impl WorkerVm<'_, '_> {
                 self.states[id].drv_builds().pending_env = entries;
                 self.drv_next_structured_filter(id);
             } else {
-                let filtered: Attrs = self
+                let filtered: AttrBuilder = self
                     .set_attrs(attrs)
                     .iter()
                     .filter(|(k, _)| {
@@ -620,7 +620,7 @@ impl WorkerVm<'_, '_> {
             .unwrap()
             .insert(drv_path.clone(), drv);
 
-        let mut result = Attrs::new();
+        let mut result = AttrBuilder::new();
         let drv_path_str = self.alloc_string(NixString::with_context(
             drv_path.as_str(),
             StringContext::from_single(ContextElement::DrvDeep(drv_path.clone())),
@@ -708,7 +708,7 @@ impl WorkerVm<'_, '_> {
                 let all_values: Vec<Value> = set_ids.iter().map(|&sid| Value::Set(sid)).collect();
                 let all_list = Value::List(self.alloc_list(all_values));
 
-                let mut common = self.set_attrs(drv_attrs).clone();
+                let mut common = self.set_attrs(drv_attrs).to_builder();
                 // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
                 let mut seen = BTreeSet::new();
                 for (out_name, &sid) in outputs.iter().zip(set_ids) {
@@ -729,7 +729,7 @@ impl WorkerVm<'_, '_> {
                         set.insert("drvPath".into(), drv_path_thunk);
                         set.insert("type".into(), Value::String(type_str));
                         set.insert("outputName".into(), Value::String(out_key));
-                        SetSlot::new(set)
+                        self.shared.heap.freeze(self.worker_id, set)
                     })
                     .collect()
             },

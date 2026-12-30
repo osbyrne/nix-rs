@@ -2,8 +2,8 @@
 //! `<searchPath>` / `builtins.findFile` lookup.
 
 use super::context::clean_path;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{collections::HashMap, fs, sync::OnceLock};
 
 /// Virtual path for Nix's built-in `<nix/fetchurl.nix>` corepkg.
 pub(super) const COREPKGS_FETCHURL_PATH: &str = "/__corepkgs__/fetchurl.nix";
@@ -197,7 +197,8 @@ fn is_uri_scheme(s: &str) -> bool {
 
 /// Resolve a `flake:<id>` entry via user/system flake registries (`registry.json`)
 /// when it points to a local store or filesystem path.
-fn resolve_flake_registry_path(flake_id: &str) -> Option<PathBuf> {
+fn load_registry() -> HashMap<String, PathBuf> {
+    let mut paths = HashMap::new();
     let mut candidates = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         candidates.push(PathBuf::from(xdg).join("nix/registry.json"));
@@ -222,29 +223,33 @@ fn resolve_flake_registry_path(flake_id: &str) -> Option<PathBuf> {
                 .get("from")
                 .and_then(|f| f.get("id"))
                 .and_then(|v| v.as_str());
-            if from_id != Some(flake_id) {
-                continue;
-            }
+            let Some(id) = from_id else { continue };
             if let Some(to) = entry.get("to") {
                 if to.get("type").and_then(|v| v.as_str()) == Some("path") {
                     if let Some(p) = to.get("path").and_then(|v| v.as_str()) {
-                        return Some(PathBuf::from(p));
+                        paths
+                            .entry(id.to_owned())
+                            .or_insert_with(|| PathBuf::from(p));
                     }
                 }
             }
         }
     }
-    None
+    paths
 }
 
 /// Resolve one search-path entry's base path string to a local directory/file path.
-pub(super) fn resolve_entry_base(raw_path: &str, base_dir: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_entry_base(
+    registry: &OnceLock<HashMap<String, PathBuf>>,
+    raw_path: &str,
+    base_dir: &Path,
+) -> Option<PathBuf> {
     if let Some(rest) = raw_path.strip_prefix("flake:") {
         let (flake_id, subpath) = match rest.split_once('/') {
             Some((id, sub)) => (id, Some(sub)),
             None => (rest, None),
         };
-        let mut p = resolve_flake_registry_path(flake_id)?;
+        let mut p = registry.get_or_init(load_registry).get(flake_id)?.clone();
         if let Some(sub) = subpath {
             p = p.join(sub);
         }
@@ -275,6 +280,7 @@ pub(super) fn resolve_entry_base(raw_path: &str, base_dir: &Path) -> Option<Path
 
 /// Find `lookup` in `entries`, matching Nix's `<searchPath>` and `builtins.findFile`.
 pub(super) fn find_file(
+    registry: &OnceLock<HashMap<String, PathBuf>>,
     entries: &[SearchPathEntry],
     base_dir: &Path,
     lookup: &str,
@@ -297,7 +303,7 @@ pub(super) fn find_file(
         let Some(rel) = suffix else {
             continue;
         };
-        let Some(base) = resolve_entry_base(&entry.path, base_dir) else {
+        let Some(base) = resolve_entry_base(registry, &entry.path, base_dir) else {
             continue;
         };
         let candidate = if rel.is_empty() {

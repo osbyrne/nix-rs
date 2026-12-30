@@ -1,8 +1,11 @@
 //! Parallel lazy bytecode VM. One evaluation owns a [SharedHeap] of sharded
 //! lock-free arenas and a lazy work-stealing thread pool. Values stay compact
-//! (<= 16 bytes), thunks transition atomically across threads
+//! (8 bytes), thunks transition atomically across threads
 //! (`Unevaluated -> Pending -> Awaited -> Evaluated/Failed`), and even cyclic
 //! environments have flat destruction with no tracing GC.
+#[forbid(unsafe_code)]
+mod attrs;
+use attrs::{Attrs, SymId};
 #[forbid(unsafe_code)]
 mod builtins_ext;
 #[forbid(unsafe_code)]
@@ -29,7 +32,7 @@ mod toml;
 #[forbid(unsafe_code)]
 mod version;
 
-use crate::bytecode::{decode_binary, decode_unary, Capture, Number, OpCode, Program};
+use crate::bytecode::{decode_binary, decode_unary, Number as LiteralNumber, OpCode, Program};
 use builtins_ext::{
     AllAnyState, CatAttrsState, ConcatMapState, ConvertHashState, ElemState, FindFileState,
     GenericClosureState, GroupByState, PartitionState, ReplaceStringsState, SortState, ToXmlState,
@@ -42,7 +45,7 @@ use call::{
 use context::{clean_path, normalize_path, NixString, StringContext};
 use derivation::{DrvBuild, DrvWrapperState};
 use heap::{
-    ArenaId, AtomicThunk, ClaimResult, EvalCell, SetSlot, SharedHeap, ThunkExpr, MAX_WORKERS,
+    ArenaId, AtomicThunk, ClaimResult, EvalCell, SharedHeap, ThunkExpr, MAX_WORKERS,
     STATE_EVALUATED, STATE_FAILED,
 };
 pub use output::Output;
@@ -52,7 +55,7 @@ pub use search_path::{host_system, parse_nix_path, SearchPathEntry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Scope;
 use std::time::Duration;
 
@@ -92,7 +95,7 @@ impl From<&str> for EvalError {
 
 type Result<T> = std::result::Result<T, EvalError>;
 const MAX_WORK: usize = 1_000_000;
-type Attrs = BTreeMap<Arc<str>, Value>;
+type AttrBuilder = BTreeMap<Arc<str>, Value>;
 
 /// Configuration for [evaluate_with_options].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,77 +235,24 @@ impl CoerceMode {
     };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Value {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(ArenaId),
-    Path(ArenaId),
-    List(ArenaId),
-    Set(ArenaId),
-    Closure(ArenaId),
-    Thunk(ArenaId),
-    With(ArenaId),
-    Builtin(Builtin),
-    Partial(Builtin, ArenaId),
-}
-
-impl Value {
-    #[inline]
-    fn encode(self) -> (u16, u64) {
-        match self {
-            Self::Null => (0, 0),
-            Self::Bool(b) => (1, b as u64),
-            Self::Int(i) => (2, i as u64),
-            Self::Float(f) => (3, f.to_bits()),
-            Self::String(id) => (4, id.0),
-            Self::Path(id) => (5, id.0),
-            Self::List(id) => (6, id.0),
-            Self::Set(id) => (7, id.0),
-            Self::Closure(id) => (8, id.0),
-            Self::Thunk(id) => (9, id.0),
-            Self::With(id) => (10, id.0),
-            Self::Builtin(b) => (11, b as u64),
-            Self::Partial(b, id) => (12 | ((b as u16) << 8), id.0),
-        }
-    }
-
-    #[inline]
-    fn decode(tag: u16, payload: u64) -> Self {
-        match tag & 0xFF {
-            0 => Self::Null,
-            1 => Self::Bool(payload != 0),
-            2 => Self::Int(payload as i64),
-            3 => Self::Float(f64::from_bits(payload)),
-            4 => Self::String(ArenaId(payload)),
-            5 => Self::Path(ArenaId(payload)),
-            6 => Self::List(ArenaId(payload)),
-            7 => Self::Set(ArenaId(payload)),
-            8 => Self::Closure(ArenaId(payload)),
-            9 => Self::Thunk(ArenaId(payload)),
-            10 => Self::With(ArenaId(payload)),
-            11 => Self::Builtin(Builtin::from_u8(payload as u8)),
-            12 => Self::Partial(Builtin::from_u8((tag >> 8) as u8), ArenaId(payload)),
-            _ => unreachable!("corrupt Value tag"),
-        }
-    }
-}
+#[forbid(unsafe_code)]
+mod value;
+use value::{Kind, Value};
 
 #[derive(Clone, Copy)]
 struct Closure {
     program: u32,
     chunk: u32,
     captures: ArenaId,
-    scope: Option<ArenaId>,
+    scope: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Copy)]
 struct Frame {
     closure: Closure,
-    locals: ArenaId,
+    locals: usize,
     pc: u32,
+    span: u32,
 }
 
 enum ProgramStorage<'env> {
@@ -325,7 +275,7 @@ pub(super) struct Module<'env> {
     base_dir: PathBuf,
     source_name: Arc<str>,
     is_file: bool,
-    string_ids: Vec<ArenaId>,
+    string_ids: Vec<SymId>,
     /// Pre-resolved constant path literals for this module.
     path_constants: Vec<std::result::Result<ArenaId, Arc<str>>>,
 }
@@ -339,10 +289,12 @@ fn resolve_path_constants(
     program
         .path_constants
         .iter()
-        .map(|&symbol| match normalize_path(base_dir, program.string(symbol)) {
-            Ok(path) => Ok(heap.paths.push(shard, path)),
-            Err(message) => Err(message.into()),
-        })
+        .map(
+            |&symbol| match normalize_path(base_dir, program.string(symbol)) {
+                Ok(path) => Ok(heap.paths.push(shard, path)),
+                Err(message) => Err(message.into()),
+            },
+        )
         .collect()
 }
 
@@ -389,6 +341,7 @@ impl RenderState {
 #[derive(Clone, Copy)]
 enum Task {
     Run(Frame),
+    EndBuiltin,
     ForceTop,
     DeepForce,
     EndDeepForce,
@@ -401,6 +354,7 @@ enum Task {
     Builtin(Builtin),
     Coerce(CoerceMode),
     CoercePath,
+    AddPath(bool),
     DiscardContext,
     Stringify(Value, CoerceMode),
     Throw,
@@ -409,6 +363,7 @@ enum Task {
     JoinSep(usize, ArenaId),
     JoinPath(usize, u32),
     Compare,
+    CompareSetType(ArenaId, ArenaId, bool),
     CompareOrder,
     Print(Value),
     Render,
@@ -418,7 +373,11 @@ enum Task {
     Emit(&'static str),
     Unmark(bool, ArenaId),
     EndCoerce(bool, ArenaId),
-    FoldlStep { op: Value, list: ArenaId, index: usize },
+    FoldlStep {
+        op: Value,
+        list: ArenaId,
+        index: usize,
+    },
     FilterNext(usize),
     FilterCheck(usize),
     ParallelFilterCollect(usize),
@@ -430,7 +389,9 @@ enum Task {
     AppendContextStep(usize),
     DrvStrictStep(usize),
     DrvWrapperOutputs(usize),
-    ImportLoad { scope: Option<ArenaId> },
+    ImportLoad {
+        scope: Option<ArenaId>,
+    },
     ElemStep(usize),
     AllAnyStep(usize),
     PartitionStep(usize),
@@ -447,117 +408,59 @@ enum Task {
     ToXmlValue(usize),
 }
 
-#[derive(Default)]
-struct BuiltinStates {
-    filters: Vec<FilterState>,
-    parallel_filters: Vec<ParallelFilterState>,
-    list_to_attrs: Vec<ListToAttrsState>,
-    concat_lists: Vec<ConcatListsState>,
-    remove_attrs: Vec<RemoveAttrsState>,
-    append_contexts: Vec<AppendContextState>,
-    drv_builds: Vec<DrvBuild>,
-    drv_wrappers: Vec<DrvWrapperState>,
-    elems: Vec<ElemState>,
-    all_anys: Vec<AllAnyState>,
-    partitions: Vec<PartitionState>,
-    concat_maps: Vec<ConcatMapState>,
-    group_bys: Vec<GroupByState>,
-    cat_attrs: Vec<CatAttrsState>,
-    zip_attrs: Vec<ZipAttrsState>,
-    replace_strings: Vec<ReplaceStringsState>,
-    sorts: Vec<SortState>,
-    generic_closures: Vec<GenericClosureState>,
-    find_files: Vec<FindFileState>,
-    convert_hashes: Vec<ConvertHashState>,
-    to_xmls: Vec<ToXmlState>,
-}
-
-struct BuiltinStateMarks {
-    filters: usize,
-    parallel_filters: usize,
-    list_to_attrs: usize,
-    concat_lists: usize,
-    remove_attrs: usize,
-    append_contexts: usize,
-    drv_builds: usize,
-    drv_wrappers: usize,
-    elems: usize,
-    all_anys: usize,
-    partitions: usize,
-    concat_maps: usize,
-    group_bys: usize,
-    cat_attrs: usize,
-    zip_attrs: usize,
-    replace_strings: usize,
-    sorts: usize,
-    generic_closures: usize,
-    find_files: usize,
-    convert_hashes: usize,
-    to_xmls: usize,
-}
-
-impl BuiltinStates {
-    fn snapshot(&self) -> BuiltinStateMarks {
-        BuiltinStateMarks {
-            filters: self.filters.len(),
-            parallel_filters: self.parallel_filters.len(),
-            list_to_attrs: self.list_to_attrs.len(),
-            concat_lists: self.concat_lists.len(),
-            remove_attrs: self.remove_attrs.len(),
-            append_contexts: self.append_contexts.len(),
-            drv_builds: self.drv_builds.len(),
-            drv_wrappers: self.drv_wrappers.len(),
-            elems: self.elems.len(),
-            all_anys: self.all_anys.len(),
-            partitions: self.partitions.len(),
-            concat_maps: self.concat_maps.len(),
-            group_bys: self.group_bys.len(),
-            cat_attrs: self.cat_attrs.len(),
-            zip_attrs: self.zip_attrs.len(),
-            replace_strings: self.replace_strings.len(),
-            sorts: self.sorts.len(),
-            generic_closures: self.generic_closures.len(),
-            find_files: self.find_files.len(),
-            convert_hashes: self.convert_hashes.len(),
-            to_xmls: self.to_xmls.len(),
+// Each state lives exactly as long as its continuation chain. EndBuiltin
+// runs after the final step, including early exits, and tryEval unwinds to
+// one depth on errors.
+macro_rules! builtin_frames {
+    ($($accessor:ident => $state:ident),* $(,)?) => {
+        enum BuiltinFrame { $($state($state)),* }
+        impl BuiltinFrame {
+            $(fn $accessor(&mut self) -> &mut $state {
+                let Self::$state(state) = self else { unreachable!("wrong builtin continuation") };
+                state
+            })*
         }
-    }
+    };
+}
 
-    fn truncate(&mut self, m: BuiltinStateMarks) {
-        self.filters.truncate(m.filters);
-        self.parallel_filters.truncate(m.parallel_filters);
-        self.list_to_attrs.truncate(m.list_to_attrs);
-        self.concat_lists.truncate(m.concat_lists);
-        self.remove_attrs.truncate(m.remove_attrs);
-        self.append_contexts.truncate(m.append_contexts);
-        self.drv_builds.truncate(m.drv_builds);
-        self.drv_wrappers.truncate(m.drv_wrappers);
-        self.elems.truncate(m.elems);
-        self.all_anys.truncate(m.all_anys);
-        self.partitions.truncate(m.partitions);
-        self.concat_maps.truncate(m.concat_maps);
-        self.group_bys.truncate(m.group_bys);
-        self.cat_attrs.truncate(m.cat_attrs);
-        self.zip_attrs.truncate(m.zip_attrs);
-        self.replace_strings.truncate(m.replace_strings);
-        self.sorts.truncate(m.sorts);
-        self.generic_closures.truncate(m.generic_closures);
-        self.find_files.truncate(m.find_files);
-        self.convert_hashes.truncate(m.convert_hashes);
-        self.to_xmls.truncate(m.to_xmls);
-    }
+builtin_frames! {
+    filters => FilterState,
+    parallel_filters => ParallelFilterState,
+    list_to_attrs => ListToAttrsState,
+    concat_lists => ConcatListsState,
+    remove_attrs => RemoveAttrsState,
+    append_contexts => AppendContextState,
+    drv_builds => DrvBuild,
+    drv_wrappers => DrvWrapperState,
+    elems => ElemState,
+    all_anys => AllAnyState,
+    partitions => PartitionState,
+    concat_maps => ConcatMapState,
+    group_bys => GroupByState,
+    cat_attrs => CatAttrsState,
+    zip_attrs => ZipAttrsState,
+    replace_strings => ReplaceStringsState,
+    sorts => SortState,
+    generic_closures => GenericClosureState,
+    find_files => FindFileState,
+    convert_hashes => ConvertHashState,
+    to_xmls => ToXmlState,
 }
 
 struct SharedState<'env> {
-    modules: RwLock<Vec<Arc<Module<'env>>>>,
+    root_module: Module<'env>,
+    modules: heap::ShardedArena<Module<'static>>,
     import_cache: Mutex<ImportCache>,
     flakes: Option<flake::Sources>,
-    regex_cache: RwLock<HashMap<String, Arc<CompiledRegex>>>,
+    registry: OnceLock<HashMap<String, PathBuf>>,
     root_base_dir: PathBuf,
     impure: bool,
     nix_path: Vec<SearchPathEntry>,
     heap: SharedHeap,
-    globals: Attrs,
+    globals: ArenaId,
+    name_key: SymId,
+    value_key: SymId,
+    file_types: [Value; 4],
     pool: WorkStealingPool,
 }
 
@@ -567,25 +470,40 @@ impl<'env> SharedState<'env> {
             .base_dir
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-        let source_name: Arc<str> = config
-            .source_name
-            .as_deref()
-            .unwrap_or("«string»")
-            .into();
-        let heap = SharedHeap::new(num_workers, &program.strings);
-        let string_ids: Vec<ArenaId> = (0..program.strings.len())
-            .map(ArenaId::from_shard0)
+        let source_name: Arc<str> = config.source_name.as_deref().unwrap_or("«string»").into();
+        let heap = SharedHeap::new(num_workers);
+        for name in [
+            "",
+            "1",
+            "outPath",
+            "__toString",
+            "null",
+            "bool",
+            "int",
+            "float",
+            "string",
+            "path",
+            "list",
+            "set",
+            "lambda",
+        ] {
+            heap.intern(0, name);
+        }
+        let string_ids = program
+            .strings
+            .iter()
+            .map(|s| heap.intern_with(0, s, || s.clone()))
             .collect();
-        let path_constants =
-            resolve_path_constants(&heap, 0, &root_base_dir, program);
-        let root_module = Arc::new(Module {
+        let path_constants = resolve_path_constants(&heap, 0, &root_base_dir, program);
+        let modules = heap::ShardedArena::new(1);
+        let root_module = Module {
             program: ProgramStorage::Borrowed(program),
             base_dir: root_base_dir.clone(),
             source_name,
             is_file: config.is_file,
             string_ids,
             path_constants,
-        });
+        };
         let current_system = if config.impure {
             Some(
                 config
@@ -596,15 +514,26 @@ impl<'env> SharedState<'env> {
         } else {
             None
         };
-        let globals = call::build_globals(&heap, &config.nix_path, current_system);
+        let globals = heap.sets.push(
+            0,
+            heap.freeze(
+                0,
+                call::build_globals(&heap, &config.nix_path, current_system),
+            ),
+        );
         Self {
-            modules: RwLock::new(vec![root_module]),
+            modules,
+            root_module,
             import_cache: Mutex::new(ImportCache::default()),
             flakes: None,
-            regex_cache: RwLock::new(HashMap::new()),
+            registry: OnceLock::new(),
             root_base_dir,
             impure: config.impure,
             nix_path: config.nix_path.clone(),
+            name_key: heap.intern(0, "name"),
+            value_key: heap.intern(0, "value"),
+            file_types: ["regular", "directory", "symlink", "unknown"]
+                .map(|s| Value::symbol(heap.intern(0, s))),
             heap,
             globals,
             pool: WorkStealingPool::new(num_workers),
@@ -616,7 +545,11 @@ struct WorkerVm<'scope, 'env> {
     worker_id: usize,
     shared: &'scope SharedState<'env>,
     scope: &'scope Scope<'scope, 'env>,
-    modules: Vec<Arc<Module<'env>>>,
+    drv_hashes: nix_rs_core::derivation::HashModuloCache,
+    regex_cache: [HashMap<String, CompiledRegex>; 2],
+    locals: Vec<Value>,
+    fields: Vec<(SymId, Value)>,
+    set_marks: Vec<usize>,
     stack: Vec<Value>,
     work: Vec<Task>,
     renders: Vec<RenderState>,
@@ -624,7 +557,7 @@ struct WorkerVm<'scope, 'env> {
     deep_seen: Vec<HashSet<(bool, ArenaId)>>,
     comparisons: Vec<ops::Comparison>,
     order_comparisons: Vec<ops::OrderCompare>,
-    states: BuiltinStates,
+    states: Vec<BuiltinFrame>,
     /// Ancestor thunks inherited from an enclosing parallel batch (checked only
     /// on contended `InProgress` thunks owned by another worker).
     ancestor_thunks: Vec<ArenaId>,
@@ -639,13 +572,7 @@ struct WorkerVm<'scope, 'env> {
 /// thread pool configuration. Returns the rendered value without a trailing
 /// newline. All runtime storage is freed on return.
 pub fn evaluate(program: &Program, output: Output) -> std::result::Result<String, String> {
-    evaluate_with_options(
-        program,
-        EvalOptions {
-            output,
-            threads: 0,
-        },
-    )
+    evaluate_with_options(program, EvalOptions { output, threads: 0 })
 }
 
 /// Execute a program produced by [crate::compile] with explicit [EvalOptions].
@@ -686,10 +613,7 @@ pub struct EvalOutput {
 
 /// Parse, compile, and evaluate a `.nix` file (or directory containing
 /// `default.nix`) with explicit [EvalConfig].
-pub fn evaluate_file(
-    path: &Path,
-    config: &EvalConfig,
-) -> std::result::Result<String, String> {
+pub fn evaluate_file(path: &Path, config: &EvalConfig) -> std::result::Result<String, String> {
     evaluate_file_with_artifacts(path, config).map(|out| out.rendered)
 }
 
@@ -707,7 +631,7 @@ pub fn evaluate_file_with_artifacts(
     let canon = fs::canonicalize(&target).unwrap_or_else(|_| clean_path(&target));
     let source = fs::read_to_string(&canon)
         .map_err(|e| format!("cannot read file '{}': {e}", canon.display()))?;
-    let ast = crate::parse(&source)
+    let ast = crate::parser::parse_file(&source)
         .map_err(|e| format!("syntax error in '{}': {e}", canon.display()))?;
     let program = crate::compile(&ast);
     let mut file_cfg = config.clone();
@@ -753,9 +677,12 @@ fn run_program_with_artifacts(
         let _shutdown = PoolShutdownGuard(&shared.pool);
         let mut vm = WorkerVm::new_main(&shared, scope, config.output);
         if let Some(sources) = &shared.flakes {
-            let request = vm.from_json_value(sources.request.clone()).map_err(|e| e.message)?;
+            let request = vm
+                .from_json_value(sources.request.clone())
+                .map_err(|e| e.message)?;
             vm.work.push(Task::Apply(request));
-            vm.work.push(Task::Apply(Value::Builtin(Builtin::FlakeSource)));
+            vm.work
+                .push(Task::Apply(Value::Builtin(Builtin::FlakeSource)));
         }
         vm.enter(Closure {
             program: 0,
@@ -767,17 +694,25 @@ fn run_program_with_artifacts(
             if vm.work.len() > MAX_WORK {
                 let err = EvalError::fatal("evaluation stack limit exceeded");
                 vm.fail_owned_thunks_from(0, &err);
-                let module = vm.module(vm.current_program).clone();
+                let module = vm.module(vm.current_program);
                 let (line, column) = module.position(vm.offset);
-                return Err(format!("{}:{line}:{column}: {}", module.source_name, err.message));
+                return Err(format!(
+                    "{}:{line}:{column}: {}",
+                    module.source_name, err.message
+                ));
             }
             if let Err(err) = vm.step(task) {
                 vm.fail_owned_thunks_from(0, &err);
-                let module = vm.module(vm.current_program).clone();
+                let module = vm.module(vm.current_program);
                 let (line, column) = module.position(vm.offset);
-                return Err(format!("{}:{line}:{column}: {}", module.source_name, err.message));
+                return Err(format!(
+                    "{}:{line}:{column}: {}",
+                    module.source_name, err.message
+                ));
             }
         }
+        debug_assert!(vm.locals.is_empty() && vm.states.is_empty());
+        debug_assert!(vm.set_marks.is_empty() && vm.fields.is_empty());
         if config.output == Output::Raw {
             return Ok(vm
                 .nix_string(vm.stack[0])
@@ -833,12 +768,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         scope: &'scope Scope<'scope, 'env>,
         worker_id: usize,
     ) -> Self {
-        let initial_modules = shared.modules.read().unwrap().clone();
         Self {
             worker_id,
             shared,
             scope,
-            modules: initial_modules,
+            drv_hashes: Default::default(),
+            regex_cache: Default::default(),
+            locals: Vec::new(),
+            fields: Vec::new(),
+            set_marks: Vec::new(),
             stack: Vec::new(),
             work: Vec::new(),
             renders: Vec::new(),
@@ -846,7 +784,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             deep_seen: Vec::new(),
             comparisons: Vec::new(),
             order_comparisons: Vec::new(),
-            states: BuiltinStates::default(),
+            states: Vec::new(),
             ancestor_thunks: Vec::new(),
             owned_thunks: Vec::new(),
             current_program: 0,
@@ -855,15 +793,14 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    pub(super) fn module(&mut self, program_id: u32) -> &Arc<Module<'env>> {
-        let idx = program_id as usize;
-        if idx >= self.modules.len() {
-            let mods = self.shared.modules.read().unwrap();
-            for m in &mods[self.modules.len()..] {
-                self.modules.push(Arc::clone(m));
-            }
+    pub(super) fn module(&self, program_id: u32) -> &'scope Module<'env> {
+        if program_id == 0 {
+            &self.shared.root_module
+        } else {
+            self.shared
+                .modules
+                .get(ArenaId::from_shard0(program_id as usize - 1))
         }
-        &self.modules[idx]
     }
 
     #[inline]
@@ -872,7 +809,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn string_entry(&self, id: ArenaId) -> &NixString {
+    fn string_entry(&self, id: ArenaId) -> &'scope NixString {
         self.shared.heap.strings.get(id)
     }
 
@@ -882,37 +819,38 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn list_items(&self, id: ArenaId) -> &[Value] {
+    fn list_items(&self, id: ArenaId) -> &'scope [Value] {
         self.shared.heap.lists.get(id)
     }
 
     #[inline]
-    fn set_attrs(&self, id: ArenaId) -> &Attrs {
-        self.shared.heap.sets.get(id).as_ref()
+    fn set_attrs(&self, id: ArenaId) -> attrs::AttrView<'scope> {
+        self.shared.heap.attrs(id)
     }
 
-    /// Mutate a set under construction on its owning worker prior to publication.
-    ///
-    /// # Safety
-    /// The caller must guarantee that `id` was allocated by `self.worker_id`,
-    /// is still private on this worker's stack (never published to another
-    /// thread or captured by any concurrent reader), and has no active shared
-    /// `&Attrs` borrow.
-    #[inline]
-    unsafe fn set_attrs_mut_unshared(&self, id: ArenaId) -> &mut Attrs {
-        debug_assert_eq!(id.shard(), self.worker_id);
-        // SAFETY: Caller upholds the unshared single-owner invariant for `id`.
-        unsafe { self.shared.heap.sets.get(id).as_mut_unshared() }
+    fn push_frozen(&mut self, attrs: Attrs) {
+        self.stack.push(Value::Set(
+            self.shared.heap.sets.push(self.worker_id, attrs),
+        ));
     }
 
-    fn nix_string(&self, value: Value) -> Result<&NixString> {
-        match value {
-            Value::String(id) => Ok(self.string_entry(id)),
+    fn finish_set(&mut self) {
+        let start = self.set_marks.pop().unwrap();
+        self.fields[start..].sort_unstable_by_key(|x| x.0);
+        let attrs = self.fields[start..].into();
+        self.fields.truncate(start);
+        self.pop();
+        self.push_frozen(attrs);
+    }
+
+    fn nix_string(&self, value: Value) -> Result<&'scope NixString> {
+        match value.kind(&self.shared.heap) {
+            Kind::String(id) => Ok(self.string_entry(id)),
             _ => Err("expected a string".into()),
         }
     }
 
-    fn string_no_context(&self, value: Value) -> Result<&str> {
+    fn string_no_context(&self, value: Value) -> Result<&'scope str> {
         let s = self.nix_string(value)?;
         if !s.context.is_empty() {
             return Err(format!(
@@ -936,6 +874,12 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
+    fn push_static(&mut self, text: &'static str) {
+        self.stack.push(Value::String(
+            self.shared.heap.intern(self.worker_id, text).string(),
+        ));
+    }
+
     fn push_string(&mut self, text: String) {
         self.push_nix_string(NixString::plain(text));
     }
@@ -948,7 +892,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     #[inline]
     fn alloc_list(&self, list: Vec<Value>) -> ArenaId {
-        self.shared.heap.lists.push(self.worker_id, list)
+        self.shared.heap.lists.push(self.worker_id, list.into())
     }
 
     #[inline]
@@ -958,12 +902,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn alloc_set(&self, set: Attrs) -> ArenaId {
-        self.shared.heap.sets.push(self.worker_id, SetSlot::new(set))
+    fn alloc_set(&self, set: AttrBuilder) -> ArenaId {
+        self.shared
+            .heap
+            .sets
+            .push(self.worker_id, self.shared.heap.freeze(self.worker_id, set))
     }
 
     #[inline]
-    fn push_set(&mut self, set: Attrs) {
+    fn push_set(&mut self, set: AttrBuilder) {
         let id = self.alloc_set(set);
         self.stack.push(Value::Set(id));
     }
@@ -978,23 +925,54 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         Value::Thunk(id)
     }
 
-    fn enter(&mut self, closure: Closure) -> ArenaId {
-        let module = self.module(closure.program).clone();
+    fn enter(&mut self, closure: Closure) -> usize {
+        let module = self.module(closure.program);
         let program = module.program();
         let chunk = &program.chunks[closure.chunk as usize];
         let count = chunk.locals as usize;
         let pc = chunk.code_start;
-        let locals = self
-            .shared
-            .heap
-            .cells
-            .push_n(self.worker_id, count, EvalCell::empty);
+        let locals = self.locals.len();
+        self.locals.resize(locals + count, Value::EMPTY);
         self.work.push(Task::Run(Frame {
             closure,
             locals,
+            span: chunk.spans_start,
             pc,
         }));
         locals
+    }
+
+    #[inline]
+    fn read_local(&self, slot: usize) -> Option<Value> {
+        let v = self.locals[slot];
+        match v.as_cell() {
+            Some(id) => self.shared.heap.cells.get(id).read(),
+            None => (v != Value::EMPTY).then_some(v),
+        }
+    }
+
+    fn write_local(&mut self, slot: usize, value: Value) {
+        if let Some(id) = self.locals[slot].as_cell() {
+            self.shared.heap.cells.get(id).write(value);
+        } else {
+            self.locals[slot] = value;
+        }
+    }
+
+    // Dynamic escape analysis. Promote exactly once, including when a
+    // recursive binding captures an as-yet uninitialized forward reference.
+    fn capture_local(&mut self, slot: usize) -> ArenaId {
+        let value = self.locals[slot];
+        if let Some(id) = value.as_cell() {
+            return id;
+        }
+        let id = self
+            .shared
+            .heap
+            .cells
+            .push(self.worker_id, EvalCell::new(value));
+        self.locals[slot] = Value::cell(id);
+        id
     }
 
     #[inline]
@@ -1005,7 +983,14 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     }
 
     #[inline]
-    fn finish_thunk_err(&self, id: ArenaId, program: u32, offset: u32, msg: Arc<str>, catchable: bool) {
+    fn finish_thunk_err(
+        &self,
+        id: ArenaId,
+        program: u32,
+        offset: u32,
+        msg: Arc<str>,
+        catchable: bool,
+    ) {
         if self
             .shared
             .heap
@@ -1099,10 +1084,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     // Suspend the consumer if needed. The thunk's result goes above all
     // existing operands, even when the requested slot isn't the top one.
+    #[inline]
     fn ready(&mut self, slot: usize, resume: Task) -> Result<bool> {
-        let Value::Thunk(id) = self.stack[slot] else {
+        let Some(id) = self.stack[slot].as_thunk() else {
             return Ok(true);
         };
+        self.force_slot(slot, id, resume)
+    }
+
+    fn force_slot(&mut self, slot: usize, id: ArenaId, resume: Task) -> Result<bool> {
         match self.shared.heap.thunks.get(id).try_claim(self.worker_id) {
             ClaimResult::Evaluated(value) => {
                 self.stack[slot] = value;
@@ -1167,7 +1157,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     /// Any error fails ONLY thunks claimed during this sub-execution and restores
     /// all worker state stacks cleanly.
     pub(super) fn eval_value_to_whnf(&mut self, value: Value) -> Result<Value> {
-        let Value::Thunk(id) = value else {
+        let Some(id) = value.as_thunk() else {
             return Ok(value);
         };
         if let Some(done) = self.shared.heap.thunks.get(id).try_read_finished() {
@@ -1177,13 +1167,16 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             });
         }
 
+        let locals_base = self.locals.len();
+        let fields_base = self.fields.len();
+        let sets_base = self.set_marks.len();
         let stack_base = self.stack.len();
         let work_base = self.work.len();
         let renders_base = self.renders.len();
         let deep_seen_base = self.deep_seen.len();
         let comparisons_base = self.comparisons.len();
         let order_comparisons_base = self.order_comparisons.len();
-        let state_marks = self.states.snapshot();
+        let state_depth = self.states.len();
         let owned_base = self.owned_thunks.len();
         let saved_coercing = std::mem::take(&mut self.coercing);
         let saved_program = self.current_program;
@@ -1207,11 +1200,18 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
         let outcome = if let Some(e) = err {
             self.fail_owned_thunks_from(owned_base, &e);
+            self.locals.truncate(locals_base);
+            self.fields.truncate(fields_base);
+            self.set_marks.truncate(sets_base);
             self.stack.truncate(stack_base);
             self.work.truncate(work_base);
             Err(e)
         } else {
             let val = self.stack.pop().unwrap();
+            debug_assert_eq!(self.locals.len(), locals_base);
+            debug_assert_eq!(self.states.len(), state_depth);
+            debug_assert_eq!(self.set_marks.len(), sets_base);
+            debug_assert_eq!(self.fields.len(), fields_base);
             debug_assert_eq!(self.stack.len(), stack_base);
             debug_assert_eq!(self.owned_thunks.len(), owned_base);
             Ok(val)
@@ -1221,7 +1221,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         self.deep_seen.truncate(deep_seen_base);
         self.comparisons.truncate(comparisons_base);
         self.order_comparisons.truncate(order_comparisons_base);
-        self.states.truncate(state_marks);
+        self.states.truncate(state_depth);
         self.coercing = saved_coercing;
         self.current_program = saved_program;
         self.offset = saved_offset;
@@ -1237,8 +1237,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 let _ = self.eval_value_to_whnf(item);
             }
             BatchKind::ForceListToAttrs => {
-                if let Ok(Value::Set(set_id)) = self.eval_value_to_whnf(item) {
-                    if let Some(&name_val) = self.set_attrs(set_id).get("name") {
+                if let Ok(Kind::Set(set_id)) = self
+                    .eval_value_to_whnf(item)
+                    .map(|v| v.kind(&self.shared.heap))
+                {
+                    if let Some(&name_val) = self.set_attrs(set_id).get_sym(self.shared.name_key) {
                         let _ = self.eval_value_to_whnf(name_val);
                     }
                 }
@@ -1264,8 +1267,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             let Ok(forced) = self.eval_value_to_whnf(val) else {
                 continue;
             };
-            match forced {
-                Value::Set(id) => {
+            match forced.kind(&self.shared.heap) {
+                Kind::Set(id) => {
                     if !visited.insert((true, id)) {
                         continue;
                     }
@@ -1287,7 +1290,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                         }
                     }
                 }
-                Value::List(id) => {
+                Kind::List(id) => {
                     if depth == 0 || !visited.insert((false, id)) {
                         continue;
                     }
@@ -1304,6 +1307,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     fn step(&mut self, task: Task) -> Result<()> {
         match task {
             Task::Run(frame) => return self.run(frame),
+            Task::EndBuiltin => {
+                self.states.pop().expect("missing builtin frame");
+            }
             Task::ForceTop => {
                 let top = self.stack.len() - 1;
                 let _ = self.ready(top, Task::ForceTop)?;
@@ -1314,6 +1320,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.deep_seen.pop();
             }
             Task::Call => return self.call(),
+            Task::AddPath(named) => return self.add_path(named),
             Task::Apply(arg) => {
                 self.stack.push(arg);
                 self.work.push(Task::Call);
@@ -1330,7 +1337,9 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             Task::Throw => {
                 let message = self.pop();
-                return Err(EvalError::thrown(self.nix_string(message)?.text.to_string()));
+                return Err(EvalError::thrown(
+                    self.nix_string(message)?.text.to_string(),
+                ));
             }
             Task::Abort => {
                 let message = self.pop();
@@ -1393,6 +1402,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::ToXmlStep(id) => return self.to_xml_step(id),
             Task::ToXmlValue(id) => return self.to_xml_value(id),
             _ if !self.ready(self.stack.len() - 1, task)? => {}
+            Task::CompareSetType(a, b, right) => return self.compare_set_type(a, b, right),
             Task::Memoize(id, slot) => {
                 // Force through chains of aliases before clearing a blackhole.
                 let result = self.pop();
@@ -1421,11 +1431,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             }
             Task::Overrides => {
                 let overlay = self.pop().set()?;
-                let set = self.stack.last().unwrap().set()?;
-                let extra = self.set_attrs(overlay).clone();
-                // SAFETY: `set` is under construction on the owning worker's stack
-                // and has never been published to any other thread.
-                unsafe { self.set_attrs_mut_unshared(set) }.extend(extra);
+                let base = self.pop().set()?;
+                let merged = self.set_attrs(base).merge(self.set_attrs(overlay));
+                self.set_marks.push(self.fields.len());
+                self.fields.extend_from_slice(&merged);
+                self.push_frozen(merged);
             }
             Task::Coerce(mode) => return self.coerce(mode),
             Task::CoercePath => return self.coerce_path(),
@@ -1440,8 +1450,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             return Ok(());
         }
         let val = self.pop();
-        match val {
-            Value::List(id) => {
+        match val.kind(&self.shared.heap) {
+            Kind::List(id) => {
                 if !self.deep_seen.last_mut().unwrap().insert((false, id)) {
                     return Ok(());
                 }
@@ -1452,7 +1462,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     self.work.push(Task::DeepForce);
                 }
             }
-            Value::Set(id) => {
+            Kind::Set(id) => {
                 if !self.deep_seen.last_mut().unwrap().insert((true, id)) {
                     return Ok(());
                 }
@@ -1470,18 +1480,13 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     /// Speculatively evaluate unevaluated thunks in `values` across the
     /// work-stealing thread pool when enough parallel work is present.
-    fn pre_force_parallel_values(
-        &mut self,
-        values: &[Value],
-        min_thunks: usize,
-        kind: BatchKind,
-    ) {
+    fn pre_force_parallel_values(&mut self, values: &[Value], min_thunks: usize, kind: BatchKind) {
         if self.shared.pool.num_workers() <= 1 || values.len() < min_thunks {
             return;
         }
         let mut to_eval = Vec::new();
         for &v in values {
-            if let Value::Thunk(tid) = v {
+            if let Kind::Thunk(tid) = v.kind(&self.shared.heap) {
                 if self.shared.heap.thunks.get(tid).is_unevaluated() {
                     to_eval.push(v);
                 }
@@ -1492,23 +1497,22 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
         }
     }
 
-    fn lookup(&mut self, name_id: ArenaId, scope: Option<ArenaId>, chain: Value) -> Result<()> {
-        let key = self.string_entry(name_id).text.as_ref();
+    fn lookup(&mut self, key: SymId, scope: Option<ArenaId>, chain: Value) -> Result<()> {
         if let Some(scope_set) = scope {
-            if let Some(&value) = self.set_attrs(scope_set).get(key) {
+            if let Some(&value) = self.set_attrs(scope_set).get_sym(key) {
                 self.stack.push(value);
                 return Ok(());
             }
         }
-        if let Some(&value) = self.shared.globals.get(key) {
+        if let Some(&value) = self.set_attrs(self.shared.globals).get_sym(key) {
             self.stack.push(value);
             return Ok(());
         }
-        self.lookup_in_with(name_id, chain)
+        self.lookup_in_with(key.string(), chain)
     }
 
     fn lookup_in_with(&mut self, name_id: ArenaId, chain: Value) -> Result<()> {
-        if let Value::With(id) = chain {
+        if let Kind::With(id) = chain.kind(&self.shared.heap) {
             let &(scope, parent) = self.shared.heap.namespaces.get(id);
             self.stack.push(scope);
             self.work.push(Task::Lookup(name_id, parent));
@@ -1521,395 +1525,397 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     fn run(&mut self, mut frame: Frame) -> Result<()> {
         let prog_id = frame.closure.program;
-        let module = self.module(prog_id).clone();
+        let module = self.module(prog_id);
         let program = module.program();
-        let op = program.code[frame.pc as usize];
-        let span_start = program.offset_at(frame.pc);
         self.current_program = prog_id;
-        self.offset = span_start;
-        use OpCode::*;
+        loop {
+            let op = program.code[frame.pc as usize];
+            // Compiler jumps only go forward. Walk the sparse span stream once
+            // across resumptions, skipping blocks on longer jumps.
+            let spans = &program.spans;
+            if spans
+                .get(frame.span as usize + 1)
+                .is_some_and(|s| s.0 <= frame.pc)
+            {
+                frame.span += 1;
+                if spans
+                    .get(frame.span as usize + 1)
+                    .is_some_and(|s| s.0 <= frame.pc)
+                {
+                    frame.span = (spans.partition_point(|s| s.0 <= frame.pc) - 1) as u32;
+                }
+            }
+            let span_start = spans[frame.span as usize].1;
+            self.offset = span_start;
+            use OpCode::*;
 
-        if matches!(op.opcode(), LoadLocalSelect) {
-            let index = op.arg() as usize;
-            let (slot, symbol) = program.local_selects[index];
-            let key = module.string_ids[symbol.0 as usize];
-            let value = self
-                .shared
-                .heap
-                .cells
-                .get(frame.locals.offset(slot as usize))
-                .read()
-                .ok_or("uninitialized variable")?;
-            self.stack.push(value);
+            if matches!(op.opcode(), LoadLocalSelect) {
+                let index = op.arg() as usize;
+                let (slot, symbol) = program.local_selects[index];
+                let key = module.string_ids[symbol.0 as usize].string();
+                let value = self
+                    .read_local(frame.locals + slot as usize)
+                    .ok_or("uninitialized variable")?;
+                self.stack.push(value);
+                frame.pc += 1;
+                let top = self.stack.len() - 1;
+                let resume_at = self.work.len();
+                if !self.ready(top, Task::SelectAttr(key))? {
+                    self.work.insert(resume_at, Task::Run(frame));
+                    return Ok(());
+                }
+                let set = self.pop().set()?;
+                let name = program.string(symbol);
+                let value = self
+                    .set_attrs(set)
+                    .get_sym(module.string_ids[symbol.0 as usize])
+                    .copied()
+                    .ok_or_else(|| format!("attribute '{name}' missing"))?;
+                self.stack.push(value);
+                continue;
+            }
+
+            let n = self.stack.len();
+            let retry = Task::Run(frame);
+            match op.opcode() {
+                Select | TrySelect | HasAttr | Binary => {
+                    if !self.ready(n - 2, retry)? || !self.ready(n - 1, retry)? {
+                        return Ok(());
+                    }
+                }
+                InsertDynamic if !self.ready(n - 2, retry)? => return Ok(()),
+                SelectConst | TrySelectConst | HasAttrConst | CheckSetJump => {
+                    if !self.ready(n - 1, retry)? {
+                        return Ok(());
+                    }
+                }
+                Unary | Assert | JumpIfFalse | AndJump | OrJump | ImplyJump | CheckBool => {
+                    if !self.ready(n - 1, retry)? {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
             frame.pc += 1;
-            self.work.push(Task::Run(frame));
-            let top = self.stack.len() - 1;
-            if self.ready(top, Task::SelectAttr(key))? {
-                self.work.push(Task::SelectAttr(key));
-            }
-            return Ok(());
-        }
-
-        let n = self.stack.len();
-        let retry = Task::Run(frame);
-        match op.opcode() {
-            Select | TrySelect | HasAttr | Binary => {
-                if !self.ready(n - 2, retry)? || !self.ready(n - 1, retry)? {
+            let local = |i: u32| frame.locals + i as usize;
+            let heap = &self.shared.heap;
+            let capture = |i: u32| *heap.captures.get(frame.closure.captures.offset(i as usize));
+            match op.opcode() {
+                Return => {
+                    self.locals.truncate(frame.locals);
                     return Ok(());
                 }
-            }
-            InsertDynamic if !self.ready(n - 2, retry)? => return Ok(()),
-            SelectConst | TrySelectConst | HasAttrConst | CheckSetJump => {
-                if !self.ready(n - 1, retry)? {
-                    return Ok(());
+                SmallInt => self.stack.push(self.int(op.signed_arg() as i64)),
+                Number => {
+                    let num = program.numbers[op.arg() as usize];
+                    self.stack.push(match num {
+                        LiteralNumber::Integer(i) => self.int(i),
+                        LiteralNumber::Float(f) => Value::Float(f),
+                    });
                 }
-            }
-            Unary | Assert | JumpIfFalse | AndJump | OrJump | ImplyJump | CheckBool => {
-                if !self.ready(n - 1, retry)? {
-                    return Ok(());
+                Text => {
+                    self.stack
+                        .push(Value::symbol(module.string_ids[op.arg() as usize]));
                 }
-            }
-            _ => {}
-        }
-        frame.pc += 1;
-        let local = |i: u32| frame.locals.offset(i as usize);
-        let capture = |i: u32| {
-            *self
-                .shared
-                .heap
-                .captures
-                .get(frame.closure.captures.offset(i as usize))
-        };
-        match op.opcode() {
-            Return => return Ok(()),
-            SmallInt => self.stack.push(Value::Int(op.signed_arg() as i64)),
-            Number => {
-                let num = program.numbers[op.arg() as usize];
-                self.stack.push(num.into());
-            }
-            Text => {
-                let sid = module.string_ids[op.arg() as usize];
-                self.stack.push(Value::String(sid));
-            }
-            Bool => self.stack.push(Value::Bool(op.arg() != 0)),
-            CurrentPosition => {
-                if module.is_file {
-                    let (line, col) = module.position(span_start);
-                    let file_id = self.alloc_string(NixString::plain(module.source_name.clone()));
-                    let mut attrs = Attrs::new();
-                    attrs.insert("column".into(), Value::Int(col as i64));
-                    attrs.insert("file".into(), Value::String(file_id));
-                    attrs.insert("line".into(), Value::Int(line as i64));
-                    self.push_set(attrs);
-                } else {
-                    self.stack.push(Value::Null);
+                Bool => self.stack.push(Value::Bool(op.arg() != 0)),
+                CurrentPosition => {
+                    if module.is_file {
+                        let (line, col) = module.position(span_start);
+                        let file_id =
+                            self.alloc_string(NixString::plain(module.source_name.clone()));
+                        let mut attrs = AttrBuilder::new();
+                        attrs.insert("column".into(), self.int(col as i64));
+                        attrs.insert("file".into(), Value::String(file_id));
+                        attrs.insert("line".into(), self.int(line as i64));
+                        self.push_set(attrs);
+                    } else {
+                        self.stack.push(Value::Null);
+                    }
                 }
-            }
-            SearchPath => {
-                let name = program.strings[op.arg() as usize].to_owned();
-                if let Some(corepkg) = search_path::resolve_corepkg(&name) {
-                    self.push_path(corepkg);
-                    self.work.push(Task::Run(frame));
-                    return Ok(());
-                }
-                if !self.shared.impure && self.shared.nix_path.is_empty() {
-                    return Err(format!(
+                SearchPath => {
+                    let name = program.strings[op.arg() as usize].to_owned();
+                    if let Some(corepkg) = search_path::resolve_corepkg(&name) {
+                        self.push_path(corepkg);
+                        continue;
+                    }
+                    if !self.shared.impure && self.shared.nix_path.is_empty() {
+                        return Err(format!(
                         "cannot look up '<{name}>' in pure evaluation mode (use '--impure' to override)"
                     )
                     .into());
+                    }
+                    let found = search_path::find_file(
+                        &self.shared.registry,
+                        &self.shared.nix_path,
+                        &self.shared.root_base_dir,
+                        &name,
+                    )?;
+                    self.push_path(found);
                 }
-                let found = search_path::find_file(
-                    &self.shared.nix_path,
-                    &self.shared.root_base_dir,
-                    &name,
-                )?;
-                self.push_path(found);
-            }
-            ToPathPart => {
-                self.work.push(Task::Run(frame));
-                self.work.push(Task::Coerce(CoerceMode::NO_COPY));
-                return Ok(());
-            }
-            JoinPath => {
-                let count = op.arg() as usize;
-                self.work.push(Task::Run(frame));
-                self.work.push(Task::JoinPath(count, prog_id));
-                return Ok(());
-            }
-            Local | Upvalue => {
-                let slot = if matches!(op.opcode(), Local) {
-                    local(op.arg())
-                } else {
-                    capture(op.arg())
-                };
-                let value = self
-                    .shared
-                    .heap
-                    .cells
-                    .get(slot)
-                    .read()
-                    .ok_or("uninitialized variable")?;
-                self.stack.push(value);
-            }
-            Init => {
-                let value = self.pop();
-                self.shared.heap.cells.get(local(op.arg())).write(value);
-            }
-            InitDefault => {
-                let value = self.pop();
-                self.shared
-                    .heap
-                    .cells
-                    .get(local(op.arg()))
-                    .write_if_empty(value);
-            }
-            Global | ResolveWith => {
-                let chain = if matches!(op.opcode(), ResolveWith) {
-                    self.pop()
-                } else {
-                    Value::Null
-                };
-                let name_id = module.string_ids[op.arg() as usize];
-                self.work.push(Task::Run(frame));
-                return self.lookup(name_id, frame.closure.scope, chain);
-            }
-            EmptyWith => self.stack.push(Value::Null),
-            ExtendWith => {
-                let scope = self.pop();
-                let parent = self.pop();
-                let id = self
-                    .shared
-                    .heap
-                    .namespaces
-                    .push(self.worker_id, (scope, parent));
-                self.stack.push(Value::With(id));
-            }
-            Thunk | Closure => {
-                let chunk_id = op.arg();
-                let cap_specs: Vec<Capture> = {
-                    let chunk = &program.chunks[chunk_id as usize];
-                    let start = chunk.captures_start as usize;
-                    let end = start + chunk.captures_len as usize;
-                    program.captures[start..end].to_vec()
-                };
-                let mut spec_iter = cap_specs.iter();
-                let captures = self.shared.heap.captures.push_n(
-                    self.worker_id,
-                    cap_specs.len(),
-                    || {
-                        let spec = *spec_iter.next().unwrap();
-                        match spec.local_slot() {
-                            Some(slot) => local(slot),
-                            None => capture(spec.index()),
-                        }
-                    },
-                );
-                let closure = self::Closure {
-                    program: prog_id,
-                    chunk: chunk_id,
-                    captures,
-                    scope: frame.closure.scope,
-                };
-                let value = if matches!(op.opcode(), Thunk) {
-                    self.thunk(ThunkExpr::Suspended(closure))
-                } else {
-                    let cid = self
-                        .shared
-                        .heap
-                        .closures
-                        .push(self.worker_id, (closure, self.offset));
-                    Value::Closure(cid)
-                };
-                self.stack.push(value);
-            }
-            Call => {
-                self.work.push(Task::Run(frame));
-                self.work.push(Task::Call);
-                return Ok(());
-            }
-            TailCall => {
-                self.work.push(Task::Call);
-                return Ok(());
-            }
-            List => {
-                let count = op.arg() as usize;
-                let items = self.stack.split_off(n - count);
-                self.push_list(items);
-            }
-            NewSet => self.push_set(Attrs::new()),
-            Dup => self.stack.push(self.stack[n - 1]),
-            Insert | InsertDynamic => {
-                let value = self.pop();
-                let key = if matches!(op.opcode(), Insert) {
-                    Value::String(module.string_ids[op.arg() as usize])
-                } else {
-                    self.pop()
-                };
-                if key != Value::Null {
-                    let name: Arc<str> = self.string_no_context(key)?.into();
-                    let set = self.stack.last().unwrap().set()?;
-                    // SAFETY: `set` is under construction on the owning worker's stack
-                    // and has not been published to any other thread.
-                    if unsafe { self.set_attrs_mut_unshared(set) }
-                        .insert(name.clone(), value)
-                        .is_some()
-                    {
-                        return Err(format!("attribute '{name}' already defined").into());
+                ToPathPart => {
+                    self.work.push(Task::Run(frame));
+                    self.work.push(Task::Coerce(CoerceMode::NO_COPY));
+                    return Ok(());
+                }
+                JoinPath => {
+                    let count = op.arg() as usize;
+                    self.work.push(Task::Run(frame));
+                    self.work.push(Task::JoinPath(count, prog_id));
+                    return Ok(());
+                }
+                Local | Upvalue => {
+                    let value = if matches!(op.opcode(), Local) {
+                        self.read_local(local(op.arg()))
+                    } else {
+                        heap.cells.get(capture(op.arg())).read()
+                    };
+                    self.stack.push(value.ok_or("uninitialized variable")?);
+                }
+                Init | InitDefault => {
+                    let value = self.pop();
+                    let slot = local(op.arg());
+                    if op.opcode() == Init || self.read_local(slot).is_none() {
+                        self.write_local(slot, value);
                     }
                 }
-            }
-            ApplyOverrides => {
-                let set = self.stack[n - 1].set()?;
-                let overrides = self.set_attrs(set)["__overrides"];
-                self.stack.push(overrides);
-                self.work.push(Task::Run(frame));
-                self.work.push(Task::Overrides);
-                return Ok(());
-            }
-            Select | TrySelect | HasAttr => {
-                let key = self.pop();
-                let base = self.pop();
-                let name = self.string_no_context(key)?.to_string();
-                let found = match base {
-                    Value::Set(id) => self.set_attrs(id).get(name.as_str()).copied(),
-                    _ => None,
-                };
-                match op.opcode() {
-                    HasAttr => self.stack.push(Value::Bool(found.is_some())),
-                    TrySelect => match found {
-                        Some(value) => self.stack.push(value),
-                        None => frame.pc = op.arg(),
-                    },
-                    _ => match found {
+                Global | ResolveWith => {
+                    let chain = if matches!(op.opcode(), ResolveWith) {
+                        self.pop()
+                    } else {
+                        Value::Null
+                    };
+                    let name_id = module.string_ids[op.arg() as usize];
+                    let mark = self.work.len();
+                    self.lookup(
+                        name_id,
+                        frame.closure.scope.map(|id| ArenaId(id.get() - 1)),
+                        chain,
+                    )?;
+                    if self.work.len() > mark {
+                        self.work.insert(mark, Task::Run(frame));
+                        return Ok(());
+                    }
+                }
+                EmptyWith => self.stack.push(Value::Null),
+                ExtendWith => {
+                    let scope = self.pop();
+                    let parent = self.pop();
+                    let id = self
+                        .shared
+                        .heap
+                        .namespaces
+                        .push(self.worker_id, (scope, parent));
+                    self.stack.push(Value::With(id));
+                }
+                Thunk | Closure => {
+                    let chunk_id = op.arg();
+                    let cap_specs = {
+                        let chunk = &program.chunks[chunk_id as usize];
+                        let start = chunk.captures_start as usize;
+                        let end = start + chunk.captures_len as usize;
+                        &program.captures[start..end]
+                    };
+                    let mut spec_iter = cap_specs.iter();
+                    let captures = heap.captures.push_n(self.worker_id, cap_specs.len(), || {
+                        let spec = *spec_iter.next().unwrap();
+                        match spec.local_slot() {
+                            Some(slot) => self.capture_local(local(slot)),
+                            None => capture(spec.index()),
+                        }
+                    });
+                    let closure = self::Closure {
+                        program: prog_id,
+                        chunk: chunk_id,
+                        captures,
+                        scope: frame.closure.scope,
+                    };
+                    let value = if matches!(op.opcode(), Thunk) {
+                        self.thunk(ThunkExpr::Suspended(closure))
+                    } else {
+                        let cid = self
+                            .shared
+                            .heap
+                            .closures
+                            .push(self.worker_id, (closure, self.offset));
+                        Value::Closure(cid)
+                    };
+                    self.stack.push(value);
+                }
+                Call => {
+                    self.work.push(Task::Run(frame));
+                    self.work.push(Task::Call);
+                    return Ok(());
+                }
+                TailCall => {
+                    self.locals.truncate(frame.locals);
+                    self.work.push(Task::Call);
+                    return Ok(());
+                }
+                List => {
+                    let count = op.arg() as usize;
+                    let items = self.stack.split_off(n - count);
+                    self.push_list(items);
+                }
+                NewSet => {
+                    self.set_marks.push(self.fields.len());
+                    self.stack.push(Value::Null);
+                }
+                FinishSet => self.finish_set(),
+                Dup => self.stack.push(self.stack[n - 1]),
+                Insert => {
+                    let value = self.pop();
+                    self.fields
+                        .push((module.string_ids[op.arg() as usize], value));
+                }
+                InsertDynamic => {
+                    let value = self.pop();
+                    let key = self.pop();
+                    if key != Value::Null {
+                        let name = self.string_no_context(key)?;
+                        let sym = heap.intern(self.worker_id, name);
+                        let start = *self.set_marks.last().unwrap();
+                        if self.fields[start..].iter().any(|x| x.0 == sym) {
+                            return Err(format!("attribute '{name}' already defined").into());
+                        }
+                        self.fields.push((sym, value));
+                    }
+                }
+                ApplyOverrides => {
+                    self.finish_set();
+                    let set = self.stack[n - 1].set()?;
+                    let overrides = *self.set_attrs(set).get("__overrides").unwrap();
+                    self.stack.push(overrides);
+                    self.work.push(Task::Run(frame));
+                    self.work.push(Task::Overrides);
+                    return Ok(());
+                }
+                Select | TrySelect | HasAttr => {
+                    let key = self.pop();
+                    let base = self.pop();
+                    let name = self.string_no_context(key)?;
+                    let found = match base.kind(&self.shared.heap) {
+                        Kind::Set(id) => match key.as_symbol() {
+                            Some(k) => self.set_attrs(id).get_sym(k),
+                            None => self.set_attrs(id).get(name),
+                        }
+                        .copied(),
+                        _ => None,
+                    };
+                    match op.opcode() {
+                        HasAttr => self.stack.push(Value::Bool(found.is_some())),
+                        TrySelect => match found {
+                            Some(value) => self.stack.push(value),
+                            None => frame.pc = op.arg(),
+                        },
+                        _ => match found {
+                            Some(value) => self.stack.push(value),
+                            None => return Err(format!("attribute '{name}' missing").into()),
+                        },
+                    }
+                }
+                SelectConst => {
+                    let name = &program.strings[op.arg() as usize];
+                    let base = self.pop();
+                    let found = match base.kind(&self.shared.heap) {
+                        Kind::Set(id) => self
+                            .set_attrs(id)
+                            .get_sym(module.string_ids[op.arg() as usize])
+                            .copied(),
+                        _ => None,
+                    };
+                    match found {
                         Some(value) => self.stack.push(value),
                         None => return Err(format!("attribute '{name}' missing").into()),
-                    },
+                    }
                 }
-            }
-            SelectConst => {
-                let name = program.strings[op.arg() as usize].clone();
-                let base = self.pop();
-                let found = match base {
-                    Value::Set(id) => self.set_attrs(id).get(name.as_ref()).copied(),
-                    _ => None,
-                };
-                match found {
-                    Some(value) => self.stack.push(value),
-                    None => return Err(format!("attribute '{name}' missing").into()),
+                TrySelectConst => {
+                    let (symbol, target) = program.try_consts[op.arg() as usize];
+                    let name = module.string_ids[symbol.0 as usize];
+                    let base = self.pop();
+                    let found = match base.kind(&self.shared.heap) {
+                        Kind::Set(id) => self.set_attrs(id).get_sym(name).copied(),
+                        _ => None,
+                    };
+                    match found {
+                        Some(value) => self.stack.push(value),
+                        None => frame.pc = target,
+                    }
                 }
-            }
-            TrySelectConst => {
-                let (symbol, target) = program.try_consts[op.arg() as usize];
-                let name = program.string(symbol);
-                let base = self.pop();
-                let found = match base {
-                    Value::Set(id) => self.set_attrs(id).get(name).copied(),
-                    _ => None,
-                };
-                match found {
-                    Some(value) => self.stack.push(value),
-                    None => frame.pc = target,
+                HasAttrConst => {
+                    let name = module.string_ids[op.arg() as usize];
+                    let base = self.pop();
+                    let found = matches!(base.kind(&self.shared.heap), Kind::Set(id) if self.set_attrs(id).get_sym(name).is_some()
+                    );
+                    self.stack.push(Value::Bool(found));
                 }
-            }
-            HasAttrConst => {
-                let name = program.strings[op.arg() as usize].clone();
-                let base = self.pop();
-                let found = matches!(
-                    base,
-                    Value::Set(id) if self.set_attrs(id).contains_key(name.as_ref())
-                );
-                self.stack.push(Value::Bool(found));
-            }
-            CheckSetJump => {
-                if !matches!(self.stack[n - 1], Value::Set(_)) {
-                    self.stack.pop();
-                    frame.pc = op.arg();
+                CheckSetJump => {
+                    if !matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::Set(_)) {
+                        self.stack.pop();
+                        frame.pc = op.arg();
+                    }
                 }
-            }
-            SelectThunk => {
-                let key = module.string_ids[op.arg() as usize];
-                let source = self.pop();
-                let value = self.thunk(ThunkExpr::Select(source, key));
-                self.stack.push(value);
-            }
-            ApplyThunk => {
-                let arg = self.pop();
-                let function = self.pop();
-                let value = self.thunk(ThunkExpr::Apply(function, arg));
-                self.stack.push(value);
-            }
-            PathConst => {
-                let index = op.arg() as usize;
-                match &module.path_constants[index] {
-                    Ok(id) => self.stack.push(Value::Path(*id)),
-                    Err(message) => return Err(message.to_string().into()),
+                SelectThunk => {
+                    let key = module.string_ids[op.arg() as usize].string();
+                    let source = self.pop();
+                    let value = self.thunk(ThunkExpr::Select(source, key));
+                    self.stack.push(value);
                 }
-            }
-            Unary => {
-                let unary = decode_unary(op.arg()).expect("valid unary opcode argument");
-                self.unary(unary)?;
-            }
-            Binary => {
-                let binary = decode_binary(op.arg()).expect("valid binary opcode argument");
-                self.work.push(Task::Run(frame));
-                return self.binary(binary);
-            }
-            Jump => frame.pc = op.arg(),
-            CheckBool => {
-                self.stack[n - 1].boolean()?;
-            }
-            Assert => {
-                if !self.pop().boolean()? {
-                    return Err(EvalError::thrown("assertion failed"));
+                ApplyThunk => {
+                    let arg = self.pop();
+                    let function = self.pop();
+                    let value = self.thunk(ThunkExpr::Apply(function, arg));
+                    self.stack.push(value);
                 }
-            }
-            JumpIfFalse => {
-                if !self.pop().boolean()? {
-                    frame.pc = op.arg();
+                PathConst => {
+                    let index = op.arg() as usize;
+                    match &module.path_constants[index] {
+                        Ok(id) => self.stack.push(Value::Path(*id)),
+                        Err(message) => return Err(message.to_string().into()),
+                    }
                 }
-            }
-            AndJump | OrJump | ImplyJump => {
-                let value = self.pop().boolean()?;
-                let kind = op.opcode();
-                if value == matches!(kind, OrJump) {
-                    self.stack.push(Value::Bool(!matches!(kind, AndJump)));
-                    frame.pc = op.arg();
+                Unary => {
+                    let unary = decode_unary(op.arg()).expect("valid unary opcode argument");
+                    self.unary(unary)?;
                 }
+                Binary => {
+                    let binary = decode_binary(op.arg()).expect("valid binary opcode argument");
+                    let mark = self.work.len();
+                    self.binary(binary)?;
+                    if self.work.len() > mark {
+                        self.work.insert(mark, Task::Run(frame));
+                        return Ok(());
+                    }
+                }
+                Jump => frame.pc = op.arg(),
+                CheckBool => {
+                    self.stack[n - 1].boolean()?;
+                }
+                Assert => {
+                    if !self.pop().boolean()? {
+                        return Err(EvalError::thrown("assertion failed"));
+                    }
+                }
+                JumpIfFalse => {
+                    if !self.pop().boolean()? {
+                        frame.pc = op.arg();
+                    }
+                }
+                AndJump | OrJump | ImplyJump => {
+                    let value = self.pop().boolean()?;
+                    let kind = op.opcode();
+                    if value == matches!(kind, OrJump) {
+                        self.stack.push(Value::Bool(!matches!(kind, AndJump)));
+                        frame.pc = op.arg();
+                    }
+                }
+                ToStringWithContext => {
+                    self.work.push(Task::Run(frame));
+                    self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
+                    return Ok(());
+                }
+                JoinString => self.join(op.arg() as usize, "")?,
+                LoadLocalSelect => unreachable!("handled before dispatch"),
             }
-            ToStringWithContext => {
-                self.work.push(Task::Run(frame));
-                self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
-                return Ok(());
-            }
-            JoinString => self.join(op.arg() as usize, "")?,
-            LoadLocalSelect => unreachable!("handled before dispatch"),
-        }
-        self.work.push(Task::Run(frame));
-        Ok(())
-    }
-}
-
-impl Value {
-    fn boolean(self) -> Result<bool> {
-        match self {
-            Self::Bool(value) => Ok(value),
-            _ => Err("expected a Boolean".into()),
-        }
-    }
-
-    fn set(self) -> Result<ArenaId> {
-        match self {
-            Self::Set(id) => Ok(id),
-            _ => Err("expected an attribute set".into()),
-        }
-    }
-}
-
-impl From<Number> for Value {
-    fn from(value: Number) -> Self {
-        match value {
-            Number::Integer(i) => Self::Int(i),
-            Number::Float(f) => Self::Float(f),
         }
     }
 }

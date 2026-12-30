@@ -29,6 +29,7 @@ pub fn compile(ast: &Ast<'_>) -> Program {
         numbers: HashMap::new(),
         path_symbols: HashMap::new(),
         frames: Vec::new(),
+        spare: Vec::new(),
         names: Vec::new(),
         declarations: Vec::new(),
         with: None,
@@ -57,6 +58,7 @@ pub(super) struct Local {
     pub(super) slot: u32,
 }
 
+#[derive(Default)]
 pub(super) struct Frame {
     chunk: usize,
     scope: usize,
@@ -77,6 +79,7 @@ pub(super) struct Compiler<'a> {
     numbers: HashMap<(u8, u64), u32>,
     path_symbols: HashMap<Symbol, u32>,
     pub(super) frames: Vec<Frame>,
+    spare: Vec<Frame>,
     /// `names` is indexed by symbol index. `None` means unbound.
     pub(super) names: Vec<Option<Local>>,
     declarations: Vec<(Symbol, Option<Local>)>,
@@ -251,18 +254,11 @@ impl<'a> Compiler<'a> {
             spans_start: 0,
             spans_len: 0,
         });
-        self.frames.push(Frame {
-            chunk,
-            scope: self.declarations.len(),
-            code: Vec::new(),
-            spans: Vec::new(),
-            labels: Vec::new(),
-            captures: Vec::new(),
-            locals: 0,
-            initialized: Vec::new(),
-            volatile: Vec::new(),
-            try_labels: Vec::new(),
-        });
+        // Reuse temporary buffers across sibling thunks and lambdas.
+        let mut frame = self.spare.pop().unwrap_or_default();
+        frame.chunk = chunk;
+        frame.scope = self.declarations.len();
+        self.frames.push(frame);
     }
 
     fn end(&mut self, span: Span) {
@@ -274,12 +270,11 @@ impl<'a> Compiler<'a> {
             }
         }
         self.emit(Instr::Return(), span);
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
         self.leave_scope(frame.scope);
         let start = self.program.code.len() as u32;
         let code_len = frame.code.len() as u32;
-        let mut code = frame.code;
-        for instr in &mut code {
+        for instr in &mut frame.code {
             match instr.opcode() {
                 OpCode::Jump
                 | OpCode::JumpIfFalse
@@ -301,13 +296,13 @@ impl<'a> Compiler<'a> {
             self.program.try_consts[index as usize].1 = start + target;
         }
         let code_start = self.program.code.len() as u32;
-        self.program.code.extend(code);
+        self.program.code.append(&mut frame.code);
         let captures_start = self.program.captures.len() as u32;
         let captures_len = frame.captures.len() as u32;
-        self.program.captures.extend(frame.captures);
+        self.program.captures.append(&mut frame.captures);
         let spans_start = self.program.spans.len() as u32;
         let spans_len = frame.spans.len() as u32;
-        for (pc, offset) in frame.spans {
+        for (pc, offset) in frame.spans.drain(..) {
             self.program.spans.push((start + pc, offset));
         }
         let chunk = &mut self.program.chunks[frame.chunk];
@@ -318,6 +313,12 @@ impl<'a> Compiler<'a> {
         chunk.captures_len = captures_len;
         chunk.spans_start = spans_start;
         chunk.spans_len = spans_len;
+        frame.locals = 0;
+        frame.labels.clear();
+        frame.initialized.clear();
+        frame.volatile.clear();
+        frame.try_labels.clear();
+        self.spare.push(frame);
     }
 
     pub(super) fn emit(&mut self, op: Instr, span: Span) {

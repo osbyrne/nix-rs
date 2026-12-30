@@ -9,5 +9,6 @@ description = "Parallel bytecode VM Nix evaluator without Boehm GC"
 [dependencies]
 serde_json = "1"
 regex-automata = "0.4"
+aho-corasick = "1"
 nix-rs-core = { workspace = true }
 nix-rs-fetcher = { workspace = true }

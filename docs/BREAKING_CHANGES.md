@@ -8,6 +8,14 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### `nix-rs-eval` set construction and file evaluation
+
+Earlier bytecode left a mutable set on the operand stack after `NewSet`. The VM now keeps fields private until the new `OpCode::FinishSet` replaces the construction slot with an immutable set. Recompile existing programs from source. Handwritten emitters must end each set with `Instr::FinishSet()` after the last insertion, including empty sets. Exhaustive opcode matches must handle the new instruction. Existing opcode numbers are unchanged.
+
+File evaluation and imports now accept a comma after a final named formal, as in `{ x, }: x`. The standalone `parse()` API and inline expressions retain their strict grammar. Callers evaluating upstream files can stop stripping those commas before importing them.
+
+Derivations with an explicit `__structuredAttrs = false` now retain its empty environment entry, changing previously incorrect store paths. Regenerate those derivations and their dependents. Derivation equality now compares output paths when both values provide them. No CLI flags or environment variables changed.
+
 ### `nix-rs-eval` frontend semantics, slim AST, and packed 32-bit bytecode
 
 Previously in `nix-rs-eval`:
@@ -24,7 +32,7 @@ New behavior:
 - `Node` is 24 bytes; `Param` is a packed 8-byte tagged value and patterns live in an `Ast` side table addressed by `PatternId`; `binding` and `Part::Interpolation` source spans were removed. String/path fragments decode lazily from source without copying literal slices.
 - `Op` is replaced by a 4-byte packed `Instr(u32)` (`opcode: 8`, `arg: 24`, with `SmallInt(i24)` inline); `Capture` and `Formal` are 4 bytes. `Program` owns flat `code`, `captures`, `formals`, `strings`, `numbers`, `path_constants`, `try_consts`, `local_selects`, and sparse RLE `spans` arenas; `Chunk` stores start/len ranges and accessors (`chunk.code(&program)`, `chunk.captures(&program)`, `chunk.spans(&program)`, `chunk.formals(&program)`). New superinstructions and guards include `SelectConst`, `TrySelectConst`, `HasAttrConst`, `LoadLocalSelect`, `SelectThunk`, `ApplyThunk`, `PathConst`, `CheckSetJump`, `SmallInt`, and `TailCall`. Constant path literals are pre-resolved per `Module`.
 - Thunks are elided for WHNF constants (`Integer`, `Float`, `Uri`, constant strings, `__curPos`), lambdas, and initialized non-volatile locals/upvalues; `inherit (source)` projections and simple delayed applications use `SelectThunk` / `ApplyThunk`. Right-hand sides of recursive sets still allocate thunks where evaluation order requires them.
-- Intentional semantic divergences from Nix 2.36: trailing commas in lambda pattern formals, dynamic attributes in `inherit`/`let`, and `rec`/double explicit set merges are rejected, and non-set dynamic selects/has-attr short-circuit before key evaluation. Source imported from current nixpkgs may need trailing pattern commas removed; tests comparing against nixpkgs normalize them in a temporary copy.
+- Intentional semantic divergences from Nix 2.36: trailing commas in lambda pattern formals, dynamic attributes in `inherit`/`let`, and `rec`/double explicit set merges are rejected, and non-set dynamic selects/has-attr short-circuit before key evaluation. The strict trailing-comma rule applies only to standalone expressions as of P8-07.
 
 Migration notes:
 - Remove matches on `Expr::CurrentPosition`, `Binding::span`, and `Part::Interpolation.span`; obtain patterns through `Ast::pattern(id)` instead of matching inline `Pattern` fields.

@@ -6,8 +6,8 @@ use regex_automata::util::syntax;
 use regex_automata::Input;
 
 pub(super) struct CompiledRegex {
-    anchored: Regex,
-    unanchored: Regex,
+    regex: Regex,
+    caps: regex_automata::util::captures::Captures,
     group_count: usize,
 }
 
@@ -130,59 +130,63 @@ fn translate_posix_ere(pattern: &str) -> Result<String, String> {
 }
 
 impl CompiledRegex {
-    pub(super) fn compile(pattern: &str) -> Result<Self, String> {
+    pub(super) fn compile(pattern: &str, anchored: bool) -> Result<Self, String> {
         let translated = translate_posix_ere(pattern)?;
         let syntax_cfg = syntax::Config::new()
             .dot_matches_new_line(true)
             .multi_line(false)
             .unicode(true);
 
-        let unanchored = Regex::builder()
+        // A start anchor alone would make a shorter alternative win in
+        // match "a|ab" "ab". Compile the end anchor only for whole matches.
+        let source = if anchored {
+            format!("\\A(?:{translated})\\z")
+        } else {
+            translated
+        };
+        let regex = Regex::builder()
             .syntax(syntax_cfg)
-            .build(&translated)
+            .build(&source)
             .map_err(|_| format!("invalid regular expression '{pattern}'"))?;
-
-        let anchored_pat = format!("\\A(?:{translated})\\z");
-        let anchored = Regex::builder()
-            .syntax(syntax_cfg)
-            .build(&anchored_pat)
-            .map_err(|_| format!("invalid regular expression '{pattern}'"))?;
-
-        let group_count = unanchored.group_info().all_group_len().saturating_sub(1);
+        let group_count = regex.group_info().all_group_len().saturating_sub(1);
+        let caps = regex.create_captures();
         Ok(Self {
-            anchored,
-            unanchored,
+            regex,
+            caps,
             group_count,
         })
     }
 
     /// Match the entire string against this regex, returning capture groups 1..=N
     /// (`None` for unmatched optional groups) or `None` if the string does not match.
-    pub(super) fn nix_match(&self, text: &str) -> Option<Vec<Option<String>>> {
-        let mut caps = self.anchored.create_captures();
-        self.anchored.captures(text, &mut caps);
+    pub(super) fn nix_match(&mut self, text: &str) -> Option<Vec<Option<String>>> {
+        let caps = &mut self.caps;
+        self.regex.captures(text, caps);
         if !caps.is_match() {
             return None;
         }
         let mut out = Vec::with_capacity(self.group_count);
         for g in 1..=self.group_count {
-            out.push(caps.get_group(g).map(|sp| text[sp.start..sp.end].to_owned()));
+            out.push(
+                caps.get_group(g)
+                    .map(|sp| text[sp.start..sp.end].to_owned()),
+            );
         }
         Some(out)
     }
 
     /// Split `text` on all non-overlapping matches, returning alternating
     /// non-matching text segments and capture-group lists.
-    pub(super) fn nix_split(&self, text: &str) -> Vec<SplitPart> {
+    pub(super) fn nix_split(&mut self, text: &str) -> Vec<SplitPart> {
         let mut out = Vec::new();
-        let mut caps = self.unanchored.create_captures();
+        let caps = &mut self.caps;
         let mut last_end = 0usize;
         let mut search_pos = 0usize;
         let len = text.len();
 
         while search_pos <= len {
             let input = Input::new(text).span(search_pos..len);
-            self.unanchored.search_captures(&input, &mut caps);
+            self.regex.search_captures(&input, caps);
             let Some(m) = caps.get_match() else {
                 break;
             };
@@ -192,7 +196,10 @@ impl CompiledRegex {
             out.push(SplitPart::Text(text[last_end..start].to_owned()));
             let mut groups = Vec::with_capacity(self.group_count);
             for g in 1..=self.group_count {
-                groups.push(caps.get_group(g).map(|sp| text[sp.start..sp.end].to_owned()));
+                groups.push(
+                    caps.get_group(g)
+                        .map(|sp| text[sp.start..sp.end].to_owned()),
+                );
             }
             out.push(SplitPart::Match(groups));
 

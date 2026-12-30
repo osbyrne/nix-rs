@@ -1,8 +1,11 @@
 //! Thread-safe sharded arenas, lock-free atomic thunks, and wait-graph cycle
 //! detection for parallel Nix evaluation without a global GC lock.
 
-use super::{Attrs, Closure, Value};
 use super::context::NixString;
+use super::{
+    attrs::{Attrs, Interner},
+    Closure, Value,
+};
 use nix_rs_core::{derivation::Derivation, StorePath};
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
@@ -24,13 +27,13 @@ pub(super) const STATE_AWAITED: u8 = 2;
 pub(super) const STATE_EVALUATED: u8 = 3;
 pub(super) const STATE_FAILED: u8 = 4;
 
-const INDEX_BITS: u32 = 40;
+const INDEX_BITS: u32 = 34;
 const INDEX_MASK: u64 = (1u64 << INDEX_BITS) - 1;
 
 /// Compact handle into a [ShardedArena]: top bits store the owning shard,
-/// bottom 40 bits store the monotonic per-shard index.
-/// Shard 0 indices equal their raw integer value, preserving direct lookup
-/// for pre-loaded `Program::strings` symbols.
+/// bottom 34 bits store the monotonic per-shard index.
+/// Six shard bits leave a 40-bit handle, so partial applications can
+/// carry an additional eight-bit builtin discriminant inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ArenaId(pub(super) u64);
 
@@ -38,7 +41,7 @@ impl ArenaId {
     #[inline]
     pub(super) const fn new(shard: usize, index: usize) -> Self {
         debug_assert!(shard < MAX_WORKERS);
-        debug_assert!((index as u64) <= INDEX_MASK);
+        assert!((index as u64) <= INDEX_MASK);
         Self(((shard as u64) << INDEX_BITS) | (index as u64))
     }
 
@@ -278,111 +281,20 @@ impl<T> ShardedArena<T> {
     }
 }
 
-/// Attribute set slot stored in `SharedHeap::sets`.
-///
-/// Safety invariant: an attribute set is only mutated via `as_mut_unshared`
-/// by its owning worker while it is still private on that worker's stack
-/// (during `NewSet`/`Insert`/`InsertDynamic`/`Overrides`), before its
-/// `ArenaId` is ever published to any other thread. After publication, it is
-/// read-only across all threads.
-pub(super) struct SetSlot(UnsafeCell<Attrs>);
-
-// SAFETY: `Attrs` (`BTreeMap<Arc<str>, Value>`) is `Send + Sync`, and all
-// mutation occurs exclusively on the creating worker before publication;
-// post-publication access is strictly shared read-only.
-unsafe impl Send for SetSlot {}
-// SAFETY: See `Send` justification above; concurrent threads only ever obtain
-// `&Attrs` via `as_ref` after the owning worker finishes constructing the set.
-unsafe impl Sync for SetSlot {}
-
-impl SetSlot {
-    #[inline]
-    pub(super) fn new(attrs: Attrs) -> Self {
-        Self(UnsafeCell::new(attrs))
-    }
-
-    #[inline]
-    pub(super) fn as_ref(&self) -> &Attrs {
-        // SAFETY: Any shared reference to `SetSlot` outside the active
-        // construction sequence is read-only; no concurrent `&mut Attrs` exists.
-        unsafe { &*self.0.get() }
-    }
-
-    /// Return a mutable reference to an attribute set still private to its creator.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive logical ownership of this `SetSlot` (still
-    /// private on the creating worker's stack, never published to another
-    /// thread) and must not hold any overlapping `&Attrs` reference.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(super) unsafe fn as_mut_unshared(&self) -> &mut Attrs {
-        // SAFETY: Caller guarantees exclusive access and no aliasing borrows.
-        unsafe { &mut *self.0.get() }
-    }
-}
-
-/// Lock-free atomic cell holding `Option<Value>` using an even/odd version
-/// seqlock over two `AtomicU64` words (100% safe Rust, zero data races).
-///
-/// `ver_tag` layout:
-/// - `0` => uninitialized (`None`)
-/// - bits 16..64 => monotonic version counter (odd while writing, even when stable)
-/// - bits 0..16 => encoded `Value` tag (plus `Builtin` discriminant for `Partial`)
-pub(super) struct EvalCell {
-    ver_tag: AtomicU64,
-    payload: AtomicU64,
-}
+/// Single-writer local promoted on first capture. The reserved empty tag
+/// distinguishes a forward reference from every valid value, including +0.
+pub(super) struct EvalCell(AtomicU64);
 
 impl EvalCell {
-    #[inline]
-    pub(super) fn empty() -> Self {
-        Self {
-            ver_tag: AtomicU64::new(0),
-            payload: AtomicU64::new(0),
-        }
+    pub(super) fn new(value: Value) -> Self {
+        Self(AtomicU64::new(value.0))
     }
-
-    #[inline]
     pub(super) fn read(&self) -> Option<Value> {
-        loop {
-            let vt1 = self.ver_tag.load(Ordering::Acquire);
-            if vt1 == 0 {
-                return None;
-            }
-            if ((vt1 >> 16) & 1) != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let payload = self.payload.load(Ordering::Acquire);
-            let vt2 = self.ver_tag.load(Ordering::Acquire);
-            if vt1 == vt2 {
-                return Some(Value::decode((vt1 & 0xFFFF) as u16, payload));
-            }
-        }
+        let v = Value(self.0.load(Ordering::Acquire));
+        (v != Value::EMPTY).then_some(v)
     }
-
-    /// Write a value into the cell. Local frame cells are written only by the
-    /// thread executing that frame (`call`, `Init`, `InitDefault`), so plain
-    /// Release stores suffice while keeping concurrent reads 100% atomic.
-    #[inline]
     pub(super) fn write(&self, value: Value) {
-        let (tag, payload) = value.encode();
-        let old = self.ver_tag.load(Ordering::Relaxed);
-        let writing_ver = (old >> 16) + 1; // odd
-        self.ver_tag.store(writing_ver << 16, Ordering::Release);
-        self.payload.store(payload, Ordering::Release);
-        let done_ver = writing_ver + 1; // even
-        self.ver_tag
-            .store((done_ver << 16) | (tag as u64), Ordering::Release);
-    }
-
-    #[inline]
-    pub(super) fn write_if_empty(&self, value: Value) {
-        if self.ver_tag.load(Ordering::Relaxed) != 0 {
-            return;
-        }
-        self.write(value);
+        self.0.store(value.0, Ordering::Release);
     }
 }
 
@@ -605,10 +517,9 @@ impl AtomicThunk {
         unsafe {
             *self.payload.get() = ThunkPayload::Failed(program, offset, message, catchable);
         }
-        let prev = self.state_owner.swap(
-            pack_state_owner(STATE_FAILED, NO_WORKER),
-            Ordering::AcqRel,
-        );
+        let prev = self
+            .state_owner
+            .swap(pack_state_owner(STATE_FAILED, NO_WORKER), Ordering::AcqRel);
         unpack_state(prev) == STATE_AWAITED
     }
 }
@@ -736,9 +647,41 @@ impl WaitGraph {
     }
 }
 
+/// A suffix always indexes the original storage, even after many tails.
+pub(super) struct NixList {
+    values: Arc<[Value]>,
+    start: usize,
+}
+
+impl From<Vec<Value>> for NixList {
+    fn from(values: Vec<Value>) -> Self {
+        Self {
+            values: values.into(),
+            start: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for NixList {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.values[self.start..]
+    }
+}
+
+impl NixList {
+    pub(super) fn tail(&self) -> Option<Self> {
+        (!self.is_empty()).then(|| Self {
+            values: self.values.clone(),
+            start: self.start + 1,
+        })
+    }
+}
+
 /// Shared concurrent heap owned by one `evaluate()` call and accessed lock-free
 /// by all workers in the thread pool.
 pub(super) struct SharedHeap {
+    pub(super) integers: ShardedArena<i64>,
     pub(super) cells: ShardedArena<EvalCell>,
     pub(super) captures: ShardedArena<ArenaId>,
     pub(super) closures: ShardedArena<(Closure, u32)>,
@@ -747,8 +690,9 @@ pub(super) struct SharedHeap {
     pub(super) namespaces: ShardedArena<(Value, Value)>,
     pub(super) strings: ShardedArena<NixString>,
     pub(super) paths: ShardedArena<PathBuf>,
-    pub(super) lists: ShardedArena<Vec<Value>>,
-    pub(super) sets: ShardedArena<SetSlot>,
+    pub(super) lists: ShardedArena<NixList>,
+    pub(super) sets: ShardedArena<Attrs>,
+    pub(super) symbols: Interner,
     pub(super) derivations: RwLock<BTreeMap<StorePath, Derivation>>,
     pub(super) copied_paths: RwLock<BTreeMap<StorePath, PathBuf>>,
     pub(super) git_filtered_paths: RwLock<std::collections::BTreeSet<StorePath>>,
@@ -758,13 +702,11 @@ pub(super) struct SharedHeap {
 }
 
 impl SharedHeap {
-    pub(super) fn new(num_workers: usize, program_strings: &[Arc<str>]) -> Self {
+    pub(super) fn new(num_workers: usize) -> Self {
         let strings = ShardedArena::new(num_workers);
-        for s in program_strings {
-            strings.push(0, NixString::plain(s.clone()));
-        }
         let wait_stripes = (0..NUM_WAIT_STRIPES).map(|_| WaitStripe::new()).collect();
         Self {
+            integers: ShardedArena::new(num_workers),
             cells: ShardedArena::new(num_workers),
             captures: ShardedArena::new(num_workers),
             closures: ShardedArena::new(num_workers),
@@ -775,6 +717,7 @@ impl SharedHeap {
             paths: ShardedArena::new(num_workers),
             lists: ShardedArena::new(num_workers),
             sets: ShardedArena::new(num_workers),
+            symbols: Interner::new(num_workers),
             derivations: RwLock::new(BTreeMap::new()),
             copied_paths: RwLock::new(BTreeMap::new()),
             git_filtered_paths: RwLock::new(std::collections::BTreeSet::new()),

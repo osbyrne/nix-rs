@@ -36,6 +36,7 @@ pub(super) enum Key {
 #[derive(Default)]
 struct Fields<'a> {
     named: Vec<(Symbol, Span, Body<'a>)>,
+    index: std::collections::HashMap<Symbol, usize>,
     dynamic: Vec<(NodeId, Span, Body<'a>)>,
 }
 
@@ -44,11 +45,19 @@ impl<'a> Fields<'a> {
         match key {
             Key::Dynamic(id) => self.dynamic.push((id, span, value)),
             Key::Static(name) => {
-                if let Some((_, _, first)) = self
-                    .named
-                    .iter_mut()
-                    .find(|(existing, _, _)| *existing == name)
-                {
+                // Linear search is cheaper for small sets. Index large ones
+                // without changing declaration order or merge semantics.
+                let existing = if self.named.len() < 24 {
+                    self.named.iter().position(|x| x.0 == name)
+                } else {
+                    if self.index.is_empty() {
+                        self.index
+                            .extend(self.named.iter().enumerate().map(|(i, x)| (x.0, i)));
+                    }
+                    self.index.get(&name).copied()
+                };
+                if let Some(i) = existing {
+                    let first = &mut self.named[i].2;
                     // Validation guarantees only sets can share a static key.
                     // The first definition determines the recursive flag.
                     let (Body::Set(first), Body::Set(next)) = (first, value) else {
@@ -56,6 +65,9 @@ impl<'a> Fields<'a> {
                     };
                     first.parts.extend(next.parts);
                 } else {
+                    if !self.index.is_empty() {
+                        self.index.insert(name, self.named.len());
+                    }
                     self.named.push((name, span, value));
                 }
             }
@@ -108,9 +120,7 @@ impl<'a> Compiler<'a> {
             };
             for &binding in bindings {
                 match binding {
-                    Binding::Assign { path, value } => {
-                        self.assign(&mut fields, &ast[path], value)
-                    }
+                    Binding::Assign { path, value } => self.assign(&mut fields, &ast[path], value),
                     Binding::Inherit { from, names } => {
                         // One shared lazy source, evaluated in the new scope.
                         let source = from.map(|id| {
@@ -211,6 +221,8 @@ impl<'a> Compiler<'a> {
         }
         if let Some(body) = body {
             self.work.push(Task::Expr(body));
+        } else {
+            self.later(Instr::FinishSet(), span);
         }
         self.work.push(Task::LeaveScope(mark));
     }

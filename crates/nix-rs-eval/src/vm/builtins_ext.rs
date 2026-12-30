@@ -5,17 +5,19 @@
 //! `any`, `partition`, `sort`, `groupBy`, `catAttrs`, `zipAttrsWith`,
 //! `genericClosure`, `convertHash`, `toXML`, etc.
 
+use super::Kind;
 use super::{
     call::Builtin,
     context::{clean_path, NixString, StringContext},
     heap::{ArenaId, ThunkExpr},
     regex::{CompiledRegex, SplitPart},
+    resolve_path_constants,
     search_path::{find_file, SearchPathEntry},
     toml::{parse_toml, TomlValue},
-    resolve_path_constants, Attrs, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result,
-    Task, Value, WorkerVm,
+    AttrBuilder, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result, Task, Value,
+    WorkerVm,
 };
-use crate::{compile, parse};
+use crate::{compile, parser::parse_file};
 use nix_rs_core::{hash::HashAlgorithm, Hash};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -177,17 +179,21 @@ pub(super) struct ToXmlState {
 }
 
 impl WorkerVm<'_, '_> {
-    pub(super) fn compile_regex(&self, pattern: &str) -> Result<Arc<CompiledRegex>> {
-        if let Some(cached) = self.shared.regex_cache.read().unwrap().get(pattern) {
-            return Ok(Arc::clone(cached));
+    // Per-worker capture buffers require no synchronization and are reused
+    // for every subsequent invocation of the same pattern and mode.
+    pub(super) fn compile_regex(
+        &mut self,
+        pattern: &str,
+        anchored: bool,
+    ) -> Result<&mut CompiledRegex> {
+        let cache = &mut self.regex_cache[anchored as usize];
+        if !cache.contains_key(pattern) {
+            cache.insert(
+                pattern.to_owned(),
+                CompiledRegex::compile(pattern, anchored)?,
+            );
         }
-        let compiled = Arc::new(CompiledRegex::compile(pattern)?);
-        self.shared
-            .regex_cache
-            .write()
-            .unwrap()
-            .insert(pattern.to_owned(), Arc::clone(&compiled));
-        Ok(compiled)
+        Ok(cache.get_mut(pattern).unwrap())
     }
 
     pub(super) fn import_load(&mut self, scope: Option<ArenaId>) -> Result<()> {
@@ -222,11 +228,16 @@ impl WorkerVm<'_, '_> {
         let program_id = match program_id {
             Some(id) => id,
             None => {
-                let source = self.read_source(&canon)
-                    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other)).map_err(|e| {
-                    EvalError::fatal(format!("cannot read imported file '{}': {e}", canon.display()))
-                })?;
-                let ast = parse(&source).map_err(|e| {
+                let source = self
+                    .read_source(&canon)
+                    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+                    .map_err(|e| {
+                        EvalError::fatal(format!(
+                            "cannot read imported file '{}': {e}",
+                            canon.display()
+                        ))
+                    })?;
+                let ast = parse_file(&source).map_err(|e| {
                     EvalError::fatal(format!("syntax error in '{}': {e}", canon.display()))
                 })?;
                 let program = compile(&ast);
@@ -235,38 +246,33 @@ impl WorkerVm<'_, '_> {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("/"));
                 let source_name: Arc<str> = canon.to_string_lossy().into_owned().into();
-                let mut string_ids = Vec::with_capacity(program.strings.len());
-                for s in &program.strings {
-                    string_ids.push(
+                let string_ids = program
+                    .strings
+                    .iter()
+                    .map(|s| {
                         self.shared
                             .heap
-                            .strings
-                            .push(self.worker_id, NixString::plain(s.clone())),
-                    );
-                }
-                let path_constants = resolve_path_constants(
-                    &self.shared.heap,
-                    self.worker_id,
-                    &base_dir,
-                    &program,
-                );
-                let module = Arc::new(Module {
+                            .intern_with(self.worker_id, s, || s.clone())
+                    })
+                    .collect();
+                let path_constants =
+                    resolve_path_constants(&self.shared.heap, self.worker_id, &base_dir, &program);
+                let module = Module {
                     program: ProgramStorage::Owned(program),
                     base_dir,
                     source_name,
                     is_file: true,
                     string_ids,
                     path_constants,
-                });
+                };
 
                 let mut cache = self.shared.import_cache.lock().unwrap();
                 if let Some(&existing) = cache.modules_by_path.get(&canon) {
                     existing
                 } else {
-                    let mut mods = self.shared.modules.write().unwrap();
-                    let id = mods.len() as u32;
-                    mods.push(module);
-                    drop(mods);
+                    // The import cache mutex serializes all writers of shard 0.
+                    let slot = self.shared.modules.push(0, module);
+                    let id = u32::try_from(slot.index() + 1).expect("module limit");
                     cache.modules_by_path.insert(canon.clone(), id);
                     id
                 }
@@ -278,7 +284,7 @@ impl WorkerVm<'_, '_> {
                 program: program_id,
                 chunk: 0,
                 captures: ArenaId::from_shard0(0),
-                scope: Some(scope_set),
+                scope: std::num::NonZeroU64::new(scope_set.0 + 1),
             };
             self.enter(closure);
         } else {
@@ -305,25 +311,25 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn elem_step(&mut self, id: usize) -> Result<()> {
-        if self.states.elems[id].comparing {
+        if self.states[id].elems().comparing {
             let matched = self.pop().boolean()?;
             if matched {
                 self.stack.push(Value::Bool(true));
                 return Ok(());
             }
-            self.states.elems[id].comparing = false;
-            self.states.elems[id].index += 1;
+            self.states[id].elems().comparing = false;
+            self.states[id].elems().index += 1;
         }
-        let list = self.states.elems[id].list;
-        let idx = self.states.elems[id].index;
+        let list = self.states[id].elems().list;
+        let idx = self.states[id].elems().index;
         let items = self.list_items(list);
         if idx >= items.len() {
             self.stack.push(Value::Bool(false));
             return Ok(());
         }
-        let target = self.states.elems[id].target;
+        let target = self.states[id].elems().target;
         let item = items[idx];
-        self.states.elems[id].comparing = true;
+        self.states[id].elems().comparing = true;
         self.work.push(Task::ElemStep(id));
         self.comparisons.push(Default::default());
         self.stack.extend([target, item]);
@@ -332,12 +338,12 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn all_any_step(&mut self, id: usize) -> Result<()> {
-        if self.states.all_anys[id].checking {
+        if self.states[id].all_anys().checking {
             if !self.ready(self.stack.len() - 1, Task::AllAnyStep(id))? {
                 return Ok(());
             }
             let res = self.pop().boolean()?;
-            let is_all = self.states.all_anys[id].is_all;
+            let is_all = self.states[id].all_anys().is_all;
             if is_all && !res {
                 self.stack.push(Value::Bool(false));
                 return Ok(());
@@ -346,20 +352,20 @@ impl WorkerVm<'_, '_> {
                 self.stack.push(Value::Bool(true));
                 return Ok(());
             }
-            self.states.all_anys[id].checking = false;
-            self.states.all_anys[id].index += 1;
+            self.states[id].all_anys().checking = false;
+            self.states[id].all_anys().index += 1;
         }
-        let list = self.states.all_anys[id].list;
-        let idx = self.states.all_anys[id].index;
+        let list = self.states[id].all_anys().list;
+        let idx = self.states[id].all_anys().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let is_all = self.states.all_anys[id].is_all;
+            let is_all = self.states[id].all_anys().is_all;
             self.stack.push(Value::Bool(is_all));
             return Ok(());
         }
-        let pred = self.states.all_anys[id].pred;
+        let pred = self.states[id].all_anys().pred;
         let elem = items[idx];
-        self.states.all_anys[id].checking = true;
+        self.states[id].all_anys().checking = true;
         self.work.push(Task::AllAnyStep(id));
         self.stack.extend([pred, elem]);
         self.work.push(Task::Call);
@@ -367,39 +373,39 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn partition_step(&mut self, id: usize) -> Result<()> {
-        if self.states.partitions[id].checking {
+        if self.states[id].partitions().checking {
             if !self.ready(self.stack.len() - 1, Task::PartitionStep(id))? {
                 return Ok(());
             }
             let keep = self.pop().boolean()?;
-            let list = self.states.partitions[id].list;
-            let idx = self.states.partitions[id].index;
+            let list = self.states[id].partitions().list;
+            let idx = self.states[id].partitions().index;
             let elem = self.list_items(list)[idx];
             if keep {
-                self.states.partitions[id].right.push(elem);
+                self.states[id].partitions().right.push(elem);
             } else {
-                self.states.partitions[id].wrong.push(elem);
+                self.states[id].partitions().wrong.push(elem);
             }
-            self.states.partitions[id].checking = false;
-            self.states.partitions[id].index += 1;
+            self.states[id].partitions().checking = false;
+            self.states[id].partitions().index += 1;
         }
-        let list = self.states.partitions[id].list;
-        let idx = self.states.partitions[id].index;
+        let list = self.states[id].partitions().list;
+        let idx = self.states[id].partitions().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let right = std::mem::take(&mut self.states.partitions[id].right);
-            let wrong = std::mem::take(&mut self.states.partitions[id].wrong);
+            let right = std::mem::take(&mut self.states[id].partitions().right);
+            let wrong = std::mem::take(&mut self.states[id].partitions().wrong);
             let right_id = self.alloc_list(right);
             let wrong_id = self.alloc_list(wrong);
-            let mut attrs = Attrs::new();
+            let mut attrs = AttrBuilder::new();
             attrs.insert("right".into(), Value::List(right_id));
             attrs.insert("wrong".into(), Value::List(wrong_id));
             self.push_set(attrs);
             return Ok(());
         }
-        let pred = self.states.partitions[id].pred;
+        let pred = self.states[id].partitions().pred;
         let elem = items[idx];
-        self.states.partitions[id].checking = true;
+        self.states[id].partitions().checking = true;
         self.work.push(Task::PartitionStep(id));
         self.stack.extend([pred, elem]);
         self.work.push(Task::Call);
@@ -407,29 +413,29 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn concat_map_step(&mut self, id: usize) -> Result<()> {
-        if self.states.concat_maps[id].awaiting_list {
+        if self.states[id].concat_maps().awaiting_list {
             if !self.ready(self.stack.len() - 1, Task::ConcatMapStep(id))? {
                 return Ok(());
             }
-            let Value::List(sub) = self.pop() else {
+            let Kind::List(sub) = self.pop().kind(&self.shared.heap) else {
                 return Err("expected a list from function in builtins.concatMap".into());
             };
             let elems = self.list_items(sub).to_vec();
-            self.states.concat_maps[id].out.extend(elems);
-            self.states.concat_maps[id].awaiting_list = false;
-            self.states.concat_maps[id].index += 1;
+            self.states[id].concat_maps().out.extend(elems);
+            self.states[id].concat_maps().awaiting_list = false;
+            self.states[id].concat_maps().index += 1;
         }
-        let list = self.states.concat_maps[id].list;
-        let idx = self.states.concat_maps[id].index;
+        let list = self.states[id].concat_maps().list;
+        let idx = self.states[id].concat_maps().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let out = std::mem::take(&mut self.states.concat_maps[id].out);
+            let out = std::mem::take(&mut self.states[id].concat_maps().out);
             self.push_list(out);
             return Ok(());
         }
-        let f = self.states.concat_maps[id].f;
+        let f = self.states[id].concat_maps().f;
         let elem = items[idx];
-        self.states.concat_maps[id].awaiting_list = true;
+        self.states[id].concat_maps().awaiting_list = true;
         self.work.push(Task::ConcatMapStep(id));
         self.stack.extend([f, elem]);
         self.work.push(Task::Call);
@@ -437,29 +443,30 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn group_by_step(&mut self, id: usize) -> Result<()> {
-        if self.states.group_bys[id].awaiting_key {
+        if self.states[id].group_bys().awaiting_key {
             if !self.ready(self.stack.len() - 1, Task::GroupByStep(id))? {
                 return Ok(());
             }
             let key_val = self.pop();
             let key: Arc<str> = self.string_no_context(key_val)?.into();
-            let list = self.states.group_bys[id].list;
-            let idx = self.states.group_bys[id].index;
+            let list = self.states[id].group_bys().list;
+            let idx = self.states[id].group_bys().index;
             let elem = self.list_items(list)[idx];
-            self.states.group_bys[id]
+            self.states[id]
+                .group_bys()
                 .groups
                 .entry(key)
                 .or_default()
                 .push(elem);
-            self.states.group_bys[id].awaiting_key = false;
-            self.states.group_bys[id].index += 1;
+            self.states[id].group_bys().awaiting_key = false;
+            self.states[id].group_bys().index += 1;
         }
-        let list = self.states.group_bys[id].list;
-        let idx = self.states.group_bys[id].index;
+        let list = self.states[id].group_bys().list;
+        let idx = self.states[id].group_bys().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let groups = std::mem::take(&mut self.states.group_bys[id].groups);
-            let mut attrs = Attrs::new();
+            let groups = std::mem::take(&mut self.states[id].group_bys().groups);
+            let mut attrs = AttrBuilder::new();
             for (k, v) in groups {
                 let lid = self.alloc_list(v);
                 attrs.insert(k, Value::List(lid));
@@ -467,9 +474,9 @@ impl WorkerVm<'_, '_> {
             self.push_set(attrs);
             return Ok(());
         }
-        let f = self.states.group_bys[id].f;
+        let f = self.states[id].group_bys().f;
         let elem = items[idx];
-        self.states.group_bys[id].awaiting_key = true;
+        self.states[id].group_bys().awaiting_key = true;
         self.work.push(Task::GroupByStep(id));
         self.stack.extend([f, elem]);
         self.work.push(Task::Call);
@@ -477,35 +484,35 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn cat_attrs_step(&mut self, id: usize) -> Result<()> {
-        if self.states.cat_attrs[id].awaiting_set {
+        if self.states[id].cat_attrs().awaiting_set {
             if !self.ready(self.stack.len() - 1, Task::CatAttrsStep(id))? {
                 return Ok(());
             }
             let set = self.pop().set()?;
-            let key = self.states.cat_attrs[id].key.clone();
+            let key = self.states[id].cat_attrs().key.clone();
             if let Some(&val) = self.set_attrs(set).get(&key) {
-                self.states.cat_attrs[id].out.push(val);
+                self.states[id].cat_attrs().out.push(val);
             }
-            self.states.cat_attrs[id].awaiting_set = false;
-            self.states.cat_attrs[id].index += 1;
+            self.states[id].cat_attrs().awaiting_set = false;
+            self.states[id].cat_attrs().index += 1;
         }
-        let list = self.states.cat_attrs[id].list;
-        let idx = self.states.cat_attrs[id].index;
+        let list = self.states[id].cat_attrs().list;
+        let idx = self.states[id].cat_attrs().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let out = std::mem::take(&mut self.states.cat_attrs[id].out);
+            let out = std::mem::take(&mut self.states[id].cat_attrs().out);
             self.push_list(out);
             return Ok(());
         }
         let elem = items[idx];
-        self.states.cat_attrs[id].awaiting_set = true;
+        self.states[id].cat_attrs().awaiting_set = true;
         self.stack.push(elem);
         self.work.push(Task::CatAttrsStep(id));
         Ok(())
     }
 
     pub(super) fn zip_attrs_step(&mut self, id: usize) -> Result<()> {
-        if self.states.zip_attrs[id].awaiting_set {
+        if self.states[id].zip_attrs().awaiting_set {
             if !self.ready(self.stack.len() - 1, Task::ZipAttrsStep(id))? {
                 return Ok(());
             }
@@ -516,22 +523,23 @@ impl WorkerVm<'_, '_> {
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
             for (k, v) in entries {
-                self.states.zip_attrs[id]
+                self.states[id]
+                    .zip_attrs()
                     .grouped
                     .entry(k)
                     .or_default()
                     .push(v);
             }
-            self.states.zip_attrs[id].awaiting_set = false;
-            self.states.zip_attrs[id].index += 1;
+            self.states[id].zip_attrs().awaiting_set = false;
+            self.states[id].zip_attrs().index += 1;
         }
-        let list = self.states.zip_attrs[id].list;
-        let idx = self.states.zip_attrs[id].index;
+        let list = self.states[id].zip_attrs().list;
+        let idx = self.states[id].zip_attrs().index;
         let items = self.list_items(list);
         if idx >= items.len() {
-            let f = self.states.zip_attrs[id].f;
-            let grouped = std::mem::take(&mut self.states.zip_attrs[id].grouped);
-            let mut attrs = Attrs::new();
+            let f = self.states[id].zip_attrs().f;
+            let grouped = std::mem::take(&mut self.states[id].zip_attrs().grouped);
+            let mut attrs = AttrBuilder::new();
             for (k, vals) in grouped {
                 let k_str = Value::String(self.alloc_string(NixString::plain(k.clone())));
                 let v_list = Value::List(self.alloc_list(vals));
@@ -542,7 +550,7 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let elem = items[idx];
-        self.states.zip_attrs[id].awaiting_set = true;
+        self.states[id].zip_attrs().awaiting_set = true;
         self.stack.push(elem);
         self.work.push(Task::ZipAttrsStep(id));
         Ok(())
@@ -552,32 +560,32 @@ impl WorkerVm<'_, '_> {
         if !self.ready(self.stack.len() - 1, Task::ReplaceStringsStep(id))? {
             return Ok(());
         }
-        let phase = self.states.replace_strings[id].phase;
+        let phase = self.states[id].replace_strings().phase;
         let val = self.pop();
         match phase {
             ReplacePhase::From => {
                 let s = self.nix_string(val)?.text.clone();
-                self.states.replace_strings[id].from.push(s);
-                self.states.replace_strings[id].index += 1;
-                let idx = self.states.replace_strings[id].index;
-                let from_list = self.states.replace_strings[id].from_list;
+                self.states[id].replace_strings().from.push(s);
+                self.states[id].replace_strings().index += 1;
+                let idx = self.states[id].replace_strings().index;
+                let from_list = self.states[id].replace_strings().from_list;
                 if idx < self.list_items(from_list).len() {
                     let next = self.list_items(from_list)[idx];
                     self.stack.push(next);
                     self.work.push(Task::ReplaceStringsStep(id));
                     self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                 } else {
-                    self.states.replace_strings[id].phase = ReplacePhase::To;
-                    self.states.replace_strings[id].index = 0;
-                    let to_list = self.states.replace_strings[id].to_list;
+                    self.states[id].replace_strings().phase = ReplacePhase::To;
+                    self.states[id].replace_strings().index = 0;
+                    let to_list = self.states[id].replace_strings().to_list;
                     if !self.list_items(to_list).is_empty() {
                         let next = self.list_items(to_list)[0];
                         self.stack.push(next);
                         self.work.push(Task::ReplaceStringsStep(id));
                         self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                     } else {
-                        self.states.replace_strings[id].phase = ReplacePhase::Target;
-                        let target = self.states.replace_strings[id].target;
+                        self.states[id].replace_strings().phase = ReplacePhase::Target;
+                        let target = self.states[id].replace_strings().target;
                         self.stack.push(target);
                         self.work.push(Task::ReplaceStringsStep(id));
                         self.work.push(Task::Coerce(CoerceMode::NO_COPY));
@@ -586,18 +594,18 @@ impl WorkerVm<'_, '_> {
             }
             ReplacePhase::To => {
                 let ns = self.nix_string(val)?.clone();
-                self.states.replace_strings[id].to.push(ns);
-                self.states.replace_strings[id].index += 1;
-                let idx = self.states.replace_strings[id].index;
-                let to_list = self.states.replace_strings[id].to_list;
+                self.states[id].replace_strings().to.push(ns);
+                self.states[id].replace_strings().index += 1;
+                let idx = self.states[id].replace_strings().index;
+                let to_list = self.states[id].replace_strings().to_list;
                 if idx < self.list_items(to_list).len() {
                     let next = self.list_items(to_list)[idx];
                     self.stack.push(next);
                     self.work.push(Task::ReplaceStringsStep(id));
                     self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                 } else {
-                    self.states.replace_strings[id].phase = ReplacePhase::Target;
-                    let target = self.states.replace_strings[id].target;
+                    self.states[id].replace_strings().phase = ReplacePhase::Target;
+                    let target = self.states[id].replace_strings().target;
                     self.stack.push(target);
                     self.work.push(Task::ReplaceStringsStep(id));
                     self.work.push(Task::Coerce(CoerceMode::NO_COPY));
@@ -605,21 +613,54 @@ impl WorkerVm<'_, '_> {
             }
             ReplacePhase::Target => {
                 let target = self.nix_string(val)?.clone();
-                let from = std::mem::take(&mut self.states.replace_strings[id].from);
-                let to = std::mem::take(&mut self.states.replace_strings[id].to);
+                let from = std::mem::take(&mut self.states[id].replace_strings().from);
+                let to = std::mem::take(&mut self.states[id].replace_strings().to);
                 let mut out = String::with_capacity(target.text.len());
                 let mut ctx = target.context.clone();
                 let s = target.text.as_ref();
                 let bytes = s.as_bytes();
+                // Preserve first-pattern priority. Empty patterns consume a
+                // Unicode scalar after the replacement, including an end match.
+                if from.len() >= 8 && s.len() >= 256 && from.iter().all(|p| !p.is_empty()) {
+                    if let Ok(ac) = aho_corasick::AhoCorasick::builder()
+                        .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                        .build(from.iter().map(|p| p.as_bytes()))
+                    {
+                        let mut start = 0;
+                        for m in ac.find_iter(bytes) {
+                            out.push_str(&s[start..m.start()]);
+                            let replacement = &to[m.pattern().as_usize()];
+                            out.push_str(&replacement.text);
+                            ctx.extend_from(&replacement.context);
+                            start = m.end();
+                        }
+                        out.push_str(&s[start..]);
+                        self.push_nix_string(NixString::with_context(out, ctx));
+                        return Ok(());
+                    }
+                }
+                let mut starts = [false; 256];
+                let mut empty = false;
+                for pat in &from {
+                    if let Some(&b) = pat.as_bytes().first() {
+                        starts[b as usize] = true;
+                    } else {
+                        empty = true;
+                    }
+                }
                 let mut p = 0usize;
                 while p <= bytes.len() {
-                    let mut matched = None;
-                    for (idx, pat) in from.iter().enumerate() {
-                        if s[p..].starts_with(pat.as_ref()) {
-                            matched = Some(idx);
+                    if !empty {
+                        let first = p;
+                        while p < bytes.len() && !starts[bytes[p] as usize] {
+                            p += 1;
+                        }
+                        out.push_str(&s[first..p]);
+                        if p == bytes.len() {
                             break;
                         }
                     }
+                    let matched = from.iter().position(|pat| s[p..].starts_with(pat.as_ref()));
                     if let Some(idx) = matched {
                         out.push_str(&to[idx].text);
                         ctx.extend_from(&to[idx].context);
@@ -649,12 +690,12 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn sort_step(&mut self, id: usize) -> Result<()> {
-        if self.states.sorts[id].awaiting_cmp {
+        if self.states[id].sorts().awaiting_cmp {
             if !self.ready(self.stack.len() - 1, Task::SortStep(id))? {
                 return Ok(());
             }
             let right_less = self.pop().boolean()?;
-            let st = &mut self.states.sorts[id];
+            let st = self.states[id].sorts();
             st.awaiting_cmp = false;
             if right_less {
                 let v = st.items[st.j];
@@ -668,7 +709,7 @@ impl WorkerVm<'_, '_> {
         }
 
         loop {
-            let st = &mut self.states.sorts[id];
+            let st = self.states[id].sorts();
             // Finish any active merge run if one half is exhausted.
             if st.i < st.mid && st.j < st.right {
                 let cmp = st.cmp;
@@ -714,28 +755,28 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn generic_closure_step(&mut self, id: usize) -> Result<()> {
         loop {
-            let phase = self.states.generic_closures[id].phase;
+            let phase = self.states[id].generic_closures().phase;
             match phase {
                 ClosurePhase::GotStartSet => {
                     if !self.ready(self.stack.len() - 1, Task::GenericClosureStep(id))? {
                         return Ok(());
                     }
-                    let Value::List(list_id) = self.pop() else {
+                    let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
                         return Err(
                             "attribute 'startSet' of builtins.genericClosure must be a list".into(),
                         );
                     };
                     let items = self.list_items(list_id).to_vec();
-                    self.states.generic_closures[id].queue.extend(items);
-                    self.states.generic_closures[id].phase = ClosurePhase::PopItem;
+                    self.states[id].generic_closures().queue.extend(items);
+                    self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                 }
                 ClosurePhase::PopItem => {
-                    let Some(item) = self.states.generic_closures[id].queue.pop_front() else {
-                        let out = std::mem::take(&mut self.states.generic_closures[id].out);
+                    let Some(item) = self.states[id].generic_closures().queue.pop_front() else {
+                        let out = std::mem::take(&mut self.states[id].generic_closures().out);
                         self.push_list(out);
                         return Ok(());
                     };
-                    self.states.generic_closures[id].phase = ClosurePhase::GotItem;
+                    self.states[id].generic_closures().phase = ClosurePhase::GotItem;
                     self.stack.push(item);
                     self.work.push(Task::GenericClosureStep(id));
                     return Ok(());
@@ -750,8 +791,8 @@ impl WorkerVm<'_, '_> {
                         .set_attrs(set_id)
                         .get("key")
                         .ok_or("element of builtins.genericClosure missing 'key' attribute")?;
-                    self.states.generic_closures[id].current_item = item;
-                    self.states.generic_closures[id].phase = ClosurePhase::GotKey;
+                    self.states[id].generic_closures().current_item = item;
+                    self.states[id].generic_closures().phase = ClosurePhase::GotKey;
                     self.stack.push(key_val);
                     self.work.push(Task::GenericClosureStep(id));
                     return Ok(());
@@ -761,20 +802,20 @@ impl WorkerVm<'_, '_> {
                         return Ok(());
                     }
                     let key = self.pop();
-                    let already_seen = match key {
-                        Value::Int(i) => !self.states.generic_closures[id].seen_ints.insert(i),
-                        Value::String(sid) => {
+                    let already_seen = match key.kind(&self.shared.heap) {
+                        Kind::Int(i) => !self.states[id].generic_closures().seen_ints.insert(i),
+                        Kind::String(sid) => {
                             let s = self.string_entry(sid).text.clone();
-                            !self.states.generic_closures[id].seen_strings.insert(s)
+                            !self.states[id].generic_closures().seen_strings.insert(s)
                         }
                         _ => {
-                            self.states.generic_closures[id].current_key = key;
-                            if self.states.generic_closures[id].seen_other.is_empty() {
-                                self.states.generic_closures[id].seen_other.push(key);
+                            self.states[id].generic_closures().current_key = key;
+                            if self.states[id].generic_closures().seen_other.is_empty() {
+                                self.states[id].generic_closures().seen_other.push(key);
                                 false
                             } else {
-                                let other = self.states.generic_closures[id].seen_other[0];
-                                self.states.generic_closures[id].phase =
+                                let other = self.states[id].generic_closures().seen_other[0];
+                                self.states[id].generic_closures().phase =
                                     ClosurePhase::CompareSeen(0);
                                 self.work.push(Task::GenericClosureStep(id));
                                 self.comparisons.push(Default::default());
@@ -785,13 +826,13 @@ impl WorkerVm<'_, '_> {
                         }
                     };
                     if already_seen {
-                        self.states.generic_closures[id].phase = ClosurePhase::PopItem;
+                        self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                         continue;
                     }
-                    let item = self.states.generic_closures[id].current_item;
-                    let op = self.states.generic_closures[id].operator;
-                    self.states.generic_closures[id].out.push(item);
-                    self.states.generic_closures[id].phase = ClosurePhase::GotOpList;
+                    let item = self.states[id].generic_closures().current_item;
+                    let op = self.states[id].generic_closures().operator;
+                    self.states[id].generic_closures().out.push(item);
+                    self.states[id].generic_closures().phase = ClosurePhase::GotOpList;
                     self.work.push(Task::GenericClosureStep(id));
                     self.stack.extend([op, item]);
                     self.work.push(Task::Call);
@@ -800,14 +841,14 @@ impl WorkerVm<'_, '_> {
                 ClosurePhase::CompareSeen(seen_idx) => {
                     let eq = self.pop().boolean()?;
                     if eq {
-                        self.states.generic_closures[id].phase = ClosurePhase::PopItem;
+                        self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                         continue;
                     }
                     let next_idx = seen_idx + 1;
-                    if next_idx < self.states.generic_closures[id].seen_other.len() {
-                        let key = self.states.generic_closures[id].current_key;
-                        let other = self.states.generic_closures[id].seen_other[next_idx];
-                        self.states.generic_closures[id].phase =
+                    if next_idx < self.states[id].generic_closures().seen_other.len() {
+                        let key = self.states[id].generic_closures().current_key;
+                        let other = self.states[id].generic_closures().seen_other[next_idx];
+                        self.states[id].generic_closures().phase =
                             ClosurePhase::CompareSeen(next_idx);
                         self.work.push(Task::GenericClosureStep(id));
                         self.comparisons.push(Default::default());
@@ -815,12 +856,12 @@ impl WorkerVm<'_, '_> {
                         self.work.push(Task::Compare);
                         return Ok(());
                     }
-                    let key = self.states.generic_closures[id].current_key;
-                    self.states.generic_closures[id].seen_other.push(key);
-                    let item = self.states.generic_closures[id].current_item;
-                    let op = self.states.generic_closures[id].operator;
-                    self.states.generic_closures[id].out.push(item);
-                    self.states.generic_closures[id].phase = ClosurePhase::GotOpList;
+                    let key = self.states[id].generic_closures().current_key;
+                    self.states[id].generic_closures().seen_other.push(key);
+                    let item = self.states[id].generic_closures().current_item;
+                    let op = self.states[id].generic_closures().operator;
+                    self.states[id].generic_closures().out.push(item);
+                    self.states[id].generic_closures().phase = ClosurePhase::GotOpList;
                     self.work.push(Task::GenericClosureStep(id));
                     self.stack.extend([op, item]);
                     self.work.push(Task::Call);
@@ -830,14 +871,12 @@ impl WorkerVm<'_, '_> {
                     if !self.ready(self.stack.len() - 1, Task::GenericClosureStep(id))? {
                         return Ok(());
                     }
-                    let Value::List(list_id) = self.pop() else {
-                        return Err(
-                            "operator of builtins.genericClosure must return a list".into(),
-                        );
+                    let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
+                        return Err("operator of builtins.genericClosure must return a list".into());
                     };
                     let next_items = self.list_items(list_id).to_vec();
-                    self.states.generic_closures[id].queue.extend(next_items);
-                    self.states.generic_closures[id].phase = ClosurePhase::PopItem;
+                    self.states[id].generic_closures().queue.extend(next_items);
+                    self.states[id].generic_closures().phase = ClosurePhase::PopItem;
                 }
             }
         }
@@ -847,50 +886,59 @@ impl WorkerVm<'_, '_> {
         if !self.ready(self.stack.len() - 1, Task::FindFileStep(id))? {
             return Ok(());
         }
-        let phase = self.states.find_files[id].phase;
+        let phase = self.states[id].find_files().phase;
         let val = self.pop();
         match phase {
             FindFilePhase::EntrySet => {
                 let set = val.set()?;
-                self.states.find_files[id].current_set = set;
+                self.states[id].find_files().current_set = set;
                 let attrs = self.set_attrs(set);
                 let prefix_val = *attrs
                     .get("prefix")
                     .ok_or("attribute 'prefix' missing in builtins.findFile")?;
-                self.states.find_files[id].phase = FindFilePhase::GotPrefix;
+                self.states[id].find_files().phase = FindFilePhase::GotPrefix;
                 self.stack.push(prefix_val);
                 self.work.push(Task::FindFileStep(id));
             }
             FindFilePhase::GotPrefix => {
                 let prefix = self.string_no_context(val)?.to_owned();
-                self.states.find_files[id].current_prefix = prefix;
-                let set = self.states.find_files[id].current_set;
+                self.states[id].find_files().current_prefix = prefix;
+                let set = self.states[id].find_files().current_set;
                 let path_val = *self
                     .set_attrs(set)
                     .get("path")
                     .ok_or("attribute 'path' missing in builtins.findFile")?;
-                self.states.find_files[id].phase = FindFilePhase::GotPath;
+                self.states[id].find_files().phase = FindFilePhase::GotPath;
                 self.stack.push(path_val);
                 self.work.push(Task::FindFileStep(id));
             }
             FindFilePhase::GotPath => {
-                let path_str = match val {
-                    Value::String(sid) => self.string_entry(sid).text.to_string(),
-                    Value::Path(pid) => self.path_entry(pid).to_string_lossy().into_owned(),
-                    _ => return Err("attribute 'path' in builtins.findFile must be a string or path".into()),
+                let path_str = match val.kind(&self.shared.heap) {
+                    Kind::String(sid) => self.string_entry(sid).text.to_string(),
+                    Kind::Path(pid) => self.path_entry(pid).to_string_lossy().into_owned(),
+                    _ => {
+                        return Err(
+                            "attribute 'path' in builtins.findFile must be a string or path".into(),
+                        )
+                    }
                 };
                 let entry = SearchPathEntry {
-                    prefix: std::mem::take(&mut self.states.find_files[id].current_prefix),
+                    prefix: std::mem::take(&mut self.states[id].find_files().current_prefix),
                     path: path_str,
                 };
-                let lookup = self.states.find_files[id].lookup.clone();
-                if let Ok(found) = find_file(&[entry], &self.shared.root_base_dir, &lookup) {
+                let lookup = self.states[id].find_files().lookup.clone();
+                if let Ok(found) = find_file(
+                    &self.shared.registry,
+                    &[entry],
+                    &self.shared.root_base_dir,
+                    &lookup,
+                ) {
                     self.push_path(found);
                     return Ok(());
                 }
-                self.states.find_files[id].index += 1;
-                let idx = self.states.find_files[id].index;
-                let list = self.states.find_files[id].list;
+                self.states[id].find_files().index += 1;
+                let idx = self.states[id].find_files().index;
+                let list = self.states[id].find_files().list;
                 if idx >= self.list_items(list).len() {
                     return Err(format!(
                         "file '{lookup}' was not found in the Nix search path (add it using $NIX_PATH or -I)"
@@ -898,7 +946,7 @@ impl WorkerVm<'_, '_> {
                     .into());
                 }
                 let next = self.list_items(list)[idx];
-                self.states.find_files[id].phase = FindFilePhase::EntrySet;
+                self.states[id].find_files().phase = FindFilePhase::EntrySet;
                 self.stack.push(next);
                 self.work.push(Task::FindFileStep(id));
             }
@@ -910,22 +958,23 @@ impl WorkerVm<'_, '_> {
         if !self.ready(self.stack.len() - 1, Task::ConvertHashStep(id))? {
             return Ok(());
         }
-        let phase = self.states.convert_hashes[id].phase;
+        let phase = self.states[id].convert_hashes().phase;
         let val = self.pop();
         match phase {
             ConvertHashPhase::GotHash => {
                 let h = self.string_no_context(val)?.to_owned();
-                self.states.convert_hashes[id].hash_str = h;
-                let attrs = self.set_attrs(self.states.convert_hashes[id].attrs);
+                self.states[id].convert_hashes().hash_str = h;
+                let set = self.states[id].convert_hashes().attrs;
+                let attrs = self.set_attrs(set);
                 if let Some(&algo_val) = attrs.get("hashAlgo") {
-                    self.states.convert_hashes[id].phase = ConvertHashPhase::GotAlgo;
+                    self.states[id].convert_hashes().phase = ConvertHashPhase::GotAlgo;
                     self.stack.push(algo_val);
                     self.work.push(Task::ConvertHashStep(id));
                 } else {
                     let fmt_val = *attrs
                         .get("toHashFormat")
                         .ok_or("attribute 'toHashFormat' missing in builtins.convertHash")?;
-                    self.states.convert_hashes[id].phase = ConvertHashPhase::GotFormat;
+                    self.states[id].convert_hashes().phase = ConvertHashPhase::GotFormat;
                     self.stack.push(fmt_val);
                     self.work.push(Task::ConvertHashStep(id));
                 }
@@ -933,20 +982,21 @@ impl WorkerVm<'_, '_> {
             ConvertHashPhase::GotAlgo => {
                 if val != Value::Null {
                     let algo = HashAlgorithm::parse(self.string_no_context(val)?)?;
-                    self.states.convert_hashes[id].algo = Some(algo);
+                    self.states[id].convert_hashes().algo = Some(algo);
                 }
-                let attrs = self.set_attrs(self.states.convert_hashes[id].attrs);
+                let set = self.states[id].convert_hashes().attrs;
+                let attrs = self.set_attrs(set);
                 let fmt_val = *attrs
                     .get("toHashFormat")
                     .ok_or("attribute 'toHashFormat' missing in builtins.convertHash")?;
-                self.states.convert_hashes[id].phase = ConvertHashPhase::GotFormat;
+                self.states[id].convert_hashes().phase = ConvertHashPhase::GotFormat;
                 self.stack.push(fmt_val);
                 self.work.push(Task::ConvertHashStep(id));
             }
             ConvertHashPhase::GotFormat => {
                 let fmt = self.string_no_context(val)?;
-                let hash_str = self.states.convert_hashes[id].hash_str.clone();
-                let algo = self.states.convert_hashes[id].algo;
+                let hash_str = self.states[id].convert_hashes().hash_str.clone();
+                let algo = self.states[id].convert_hashes().algo;
                 let parsed = Hash::parse_nix(algo, &hash_str)?;
                 let rendered = match fmt {
                     "sri" => parsed.to_sri(),
@@ -954,10 +1004,10 @@ impl WorkerVm<'_, '_> {
                     "nix32" | "base32" => parsed.to_base32(),
                     "base64" => parsed.to_base64(),
                     other => {
-                        return Err(
-                            format!("unsupported hash format '{other}' in builtins.convertHash")
-                                .into(),
+                        return Err(format!(
+                            "unsupported hash format '{other}' in builtins.convertHash"
                         )
+                        .into())
                     }
                 };
                 self.push_string(rendered);
@@ -967,19 +1017,19 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn to_xml_step(&mut self, id: usize) -> Result<()> {
-        while let Some(ev) = self.states.to_xmls[id].pending.pop() {
+        while let Some(ev) = self.states[id].to_xmls().pending.pop() {
             match ev {
-                XmlEvent::Raw(s) => self.states.to_xmls[id].out.push_str(s),
+                XmlEvent::Raw(s) => self.states[id].to_xmls().out.push_str(s),
                 XmlEvent::AttrOpen(key_id) => {
                     let k = self.string_entry(key_id).text.clone();
-                    let out = &mut self.states.to_xmls[id].out;
+                    let out = &mut self.states[id].to_xmls().out;
                     out.push_str("<attr name=\"");
                     xml_escape(out, &k);
                     out.push_str("\">");
                 }
-                XmlEvent::AttrClose => self.states.to_xmls[id].out.push_str("</attr>"),
+                XmlEvent::AttrClose => self.states[id].to_xmls().out.push_str("</attr>"),
                 XmlEvent::Unmark(is_set, aid) => {
-                    self.states.to_xmls[id].seen.remove(&(is_set, aid));
+                    self.states[id].to_xmls().seen.remove(&(is_set, aid));
                 }
                 XmlEvent::Value(v) => {
                     self.stack.push(v);
@@ -988,9 +1038,9 @@ impl WorkerVm<'_, '_> {
                 }
             }
         }
-        let mut out = std::mem::take(&mut self.states.to_xmls[id].out);
+        let mut out = std::mem::take(&mut self.states[id].to_xmls().out);
         out.push_str("</expr>\n");
-        let ctx = std::mem::take(&mut self.states.to_xmls[id].context);
+        let ctx = std::mem::take(&mut self.states[id].to_xmls().context);
         self.push_nix_string(NixString::with_context(out, ctx));
         Ok(())
     }
@@ -1000,45 +1050,45 @@ impl WorkerVm<'_, '_> {
             return Ok(());
         }
         let val = self.pop();
-        match val {
-            Value::Null => self.states.to_xmls[id].out.push_str("<null />"),
-            Value::Bool(b) => {
-                self.states.to_xmls[id].out.push_str(if b {
+        match val.kind(&self.shared.heap) {
+            Kind::Null => self.states[id].to_xmls().out.push_str("<null />"),
+            Kind::Bool(b) => {
+                self.states[id].to_xmls().out.push_str(if b {
                     "<bool value=\"true\" />"
                 } else {
                     "<bool value=\"false\" />"
                 });
             }
-            Value::Int(i) => {
+            Kind::Int(i) => {
                 use std::fmt::Write;
-                write!(self.states.to_xmls[id].out, "<int value=\"{i}\" />").unwrap();
+                write!(self.states[id].to_xmls().out, "<int value=\"{i}\" />").unwrap();
             }
-            Value::Float(f) => {
+            Kind::Float(f) => {
                 use std::fmt::Write;
-                write!(self.states.to_xmls[id].out, "<float value=\"{f}\" />").unwrap();
+                write!(self.states[id].to_xmls().out, "<float value=\"{f}\" />").unwrap();
             }
-            Value::String(sid) => {
+            Kind::String(sid) => {
                 let s = self.string_entry(sid).clone();
-                self.states.to_xmls[id].context.extend_from(&s.context);
-                let out = &mut self.states.to_xmls[id].out;
+                self.states[id].to_xmls().context.extend_from(&s.context);
+                let out = &mut self.states[id].to_xmls().out;
                 out.push_str("<string value=\"");
                 xml_escape(out, &s.text);
                 out.push_str("\" />");
             }
-            Value::Path(pid) => {
+            Kind::Path(pid) => {
                 let p = self.path_entry(pid).to_string_lossy().into_owned();
-                let out = &mut self.states.to_xmls[id].out;
+                let out = &mut self.states[id].to_xmls().out;
                 out.push_str("<path value=\"");
                 xml_escape(out, &p);
                 out.push_str("\" />");
             }
-            Value::List(lid) => {
-                if !self.states.to_xmls[id].seen.insert((false, lid)) {
-                    self.states.to_xmls[id].out.push_str("<repeated />");
+            Kind::List(lid) => {
+                if !self.states[id].to_xmls().seen.insert((false, lid)) {
+                    self.states[id].to_xmls().out.push_str("<repeated />");
                 } else {
-                    self.states.to_xmls[id].out.push_str("<list>");
+                    self.states[id].to_xmls().out.push_str("<list>");
                     let items = self.list_items(lid).to_vec();
-                    let pending = &mut self.states.to_xmls[id].pending;
+                    let pending = &mut self.states[id].to_xmls().pending;
                     pending.push(XmlEvent::Unmark(false, lid));
                     pending.push(XmlEvent::Raw("</list>"));
                     for item in items.into_iter().rev() {
@@ -1046,11 +1096,11 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Set(sid) => {
-                if !self.states.to_xmls[id].seen.insert((true, sid)) {
-                    self.states.to_xmls[id].out.push_str("<repeated />");
+            Kind::Set(sid) => {
+                if !self.states[id].to_xmls().seen.insert((true, sid)) {
+                    self.states[id].to_xmls().out.push_str("<repeated />");
                 } else {
-                    self.states.to_xmls[id].out.push_str("<attrs>");
+                    self.states[id].to_xmls().out.push_str("<attrs>");
                     let entries: Vec<(Arc<str>, Value)> = self
                         .set_attrs(sid)
                         .iter()
@@ -1061,7 +1111,7 @@ impl WorkerVm<'_, '_> {
                         let kid = self.alloc_string(NixString::plain(k));
                         keyed.push((kid, v));
                     }
-                    let pending = &mut self.states.to_xmls[id].pending;
+                    let pending = &mut self.states[id].to_xmls().pending;
                     pending.push(XmlEvent::Unmark(true, sid));
                     pending.push(XmlEvent::Raw("</attrs>"));
                     for (kid, v) in keyed.into_iter().rev() {
@@ -1071,10 +1121,10 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Closure(_) | Value::Builtin(_) | Value::Partial(..) => {
-                self.states.to_xmls[id].out.push_str("<function />");
+            Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..) => {
+                self.states[id].to_xmls().out.push_str("<function />");
             }
-            Value::Thunk(_) | Value::With(_) => unreachable!(),
+            Kind::Thunk(_) | Kind::With(_) => unreachable!(),
         }
         self.work.push(Task::ToXmlStep(id));
         Ok(())
@@ -1088,14 +1138,14 @@ impl WorkerVm<'_, '_> {
     fn toml_to_nix(&mut self, value: TomlValue) -> Result<Value> {
         enum Frame {
             Array(Vec<TomlValue>, Vec<Value>),
-            Table(String, Vec<(String, TomlValue)>, Attrs),
+            Table(String, Vec<(String, TomlValue)>, AttrBuilder),
         }
         let mut stack: Vec<Frame> = Vec::new();
         let mut current = Some(value);
         while let Some(node) = current.take() {
             let converted = match node {
                 TomlValue::Bool(b) => Some(Value::Bool(b)),
-                TomlValue::Int(i) => Some(Value::Int(i)),
+                TomlValue::Int(i) => Some(self.int(i)),
                 TomlValue::Float(f) => Some(Value::Float(f)),
                 TomlValue::String(s) => {
                     if s.contains('\0') {
@@ -1116,7 +1166,7 @@ impl WorkerVm<'_, '_> {
                 }
                 TomlValue::Table(map) => {
                     if map.is_empty() {
-                        Some(Value::Set(self.alloc_set(Attrs::new())))
+                        Some(Value::Set(self.alloc_set(AttrBuilder::new())))
                     } else {
                         let mut pairs: Vec<_> = map.into_iter().collect();
                         pairs.reverse();
@@ -1124,7 +1174,7 @@ impl WorkerVm<'_, '_> {
                         if k.contains('\0') {
                             return Err("TOML key contains NUL byte".into());
                         }
-                        stack.push(Frame::Table(k, pairs, Attrs::new()));
+                        stack.push(Frame::Table(k, pairs, AttrBuilder::new()));
                         current = Some(v);
                         None
                     }
@@ -1177,8 +1227,9 @@ impl WorkerVm<'_, '_> {
                     let mut gvals = Vec::with_capacity(groups.len());
                     for g in groups {
                         match g {
-                            Some(s) => gvals
-                                .push(Value::String(self.alloc_string(NixString::plain(s)))),
+                            Some(s) => {
+                                gvals.push(Value::String(self.alloc_string(NixString::plain(s))))
+                            }
                             None => gvals.push(Value::Null),
                         }
                     }
@@ -1190,7 +1241,7 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn start_scoped_import(&mut self, extra_set: ArenaId, path_arg: Value) {
-        let mut merged = self.set_attrs(extra_set).clone();
+        let mut merged = self.set_attrs(extra_set).to_builder();
         if !merged.contains_key("import") {
             let pid = self
                 .shared

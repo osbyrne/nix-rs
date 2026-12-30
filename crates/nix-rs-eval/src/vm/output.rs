@@ -1,3 +1,4 @@
+use super::Kind;
 use super::{
     context::{clean_path, path_to_store_string, NixString, StringContext},
     heap::ArenaId,
@@ -56,15 +57,15 @@ impl WorkerVm<'_, '_> {
         let start = self.stack.len() - count;
         let mut raw = String::new();
         for &part in &self.stack[start..] {
-            match part {
-                Value::String(id) => {
+            match part.kind(&self.shared.heap) {
+                Kind::String(id) => {
                     let s = self.string_entry(id);
                     if !s.context.is_empty() {
                         return Err("path cannot refer to a store path context".into());
                     }
                     raw.push_str(&s.text);
                 }
-                Value::Path(id) => {
+                Kind::Path(id) => {
                     raw.push_str(&self.path_entry(id).to_string_lossy());
                 }
                 _ => return Err("cannot coerce value to a path part".into()),
@@ -79,23 +80,23 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn coerce(&mut self, mode: CoerceMode) -> Result<()> {
         let value = self.pop();
-        if let Value::List(id) | Value::Set(id) = value {
-            let set = matches!(value, Value::Set(_));
+        if let Kind::List(id) | Kind::Set(id) = value.kind(&self.shared.heap) {
+            let set = matches!(value.kind(&self.shared.heap), Kind::Set(_));
             if !self.coercing.insert((set, id)) {
                 return Err("infinite recursion coercing a string".into());
             }
             self.work.push(Task::EndCoerce(set, id));
         }
-        match value {
-            Value::String(_) => self.stack.push(value),
-            Value::Path(id) => {
+        match value.kind(&self.shared.heap) {
+            Kind::String(_) => self.stack.push(value),
+            Kind::Path(id) => {
                 if mode.copy_to_store {
                     let resolved = self.resolve_source_path(self.path_entry(id))?;
                     let (ns, is_git) = match self.flake_root_to_store_string(&resolved)? {
                         Some(pair) => pair,
                         None => (path_to_store_string(&resolved)?, false),
                     };
-                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
                             .heap
                             .copied_paths
@@ -118,20 +119,20 @@ impl WorkerVm<'_, '_> {
                     self.push_string(text);
                 }
             }
-            Value::Int(i) if mode.coerce_more => self.push_string(i.to_string()),
-            Value::Float(f) if mode.coerce_more => self.push_string(format!("{f:.6}")),
-            Value::Bool(true) if mode.coerce_more => self.push_string("1".into()),
-            Value::Bool(false) | Value::Null if mode.coerce_more => {
-                self.push_string(String::new())
+            Kind::Int(i) if mode.coerce_more => self.push_string(i.to_string()),
+            Kind::Float(f) if mode.coerce_more => self.push_string(format!("{f:.6}")),
+            Kind::Bool(true) if mode.coerce_more => self.push_static("1"),
+            Kind::Bool(false) | Kind::Null if mode.coerce_more => {
+                self.push_static("")
             }
-            Value::List(id) if mode.coerce_more => {
+            Kind::List(id) if mode.coerce_more => {
                 let items = self.list_items(id).to_vec();
                 self.pre_force_parallel_values(&items, 16, BatchKind::ForceWhnf);
                 self.work.push(Task::Join(items.len(), " "));
                 self.work
                     .extend(items.into_iter().rev().map(|v| Task::Stringify(v, mode)));
             }
-            Value::Set(id) => {
+            Kind::Set(id) => {
                 self.work.push(Task::Coerce(mode));
                 let attrs = self.set_attrs(id);
                 if let Some(&function) = attrs.get("__toString") {
@@ -152,9 +153,9 @@ impl WorkerVm<'_, '_> {
 
     pub(super) fn coerce_path(&mut self) -> Result<()> {
         let value = self.pop();
-        match value {
-            Value::Path(_) | Value::String(_) => self.stack.push(value),
-            Value::Set(id) => {
+        match value.kind(&self.shared.heap) {
+            Kind::Path(_) | Kind::String(_) => self.stack.push(value),
+            Kind::Set(id) => {
                 self.work.push(Task::Coerce(CoerceMode::NO_COPY));
                 let attrs = self.set_attrs(id);
                 if let Some(&function) = attrs.get("__toString") {
@@ -179,9 +180,9 @@ impl WorkerVm<'_, '_> {
     }
 
     pub(super) fn value_to_path(&self, value: Value) -> Result<PathBuf> {
-        match value {
-            Value::Path(id) => Ok(self.path_entry(id).clone()),
-            Value::String(id) => {
+        match value.kind(&self.shared.heap) {
+            Kind::Path(id) => Ok(self.path_entry(id).clone()),
+            Kind::String(id) => {
                 let s = &self.string_entry(id).text;
                 if s.contains('\0') {
                     return Err("path cannot contain NUL bytes".into());
@@ -211,16 +212,16 @@ impl WorkerVm<'_, '_> {
         let mut to_eval = Vec::new();
         let mut has_drv_sets = false;
         for &v in values {
-            match v {
-                Value::Thunk(tid) => {
+            match v.kind(&self.shared.heap) {
+                Kind::Thunk(tid) => {
                     if self.shared.heap.thunks.get(tid).is_unevaluated() {
                         to_eval.push(v);
                     }
                 }
-                Value::Set(sid) if json => {
+                Kind::Set(sid) if json => {
                     let attrs = self.set_attrs(sid);
                     if !attrs.contains_key("__toString") {
-                        if let Some(&Value::Thunk(out_tid)) = attrs.get("outPath") {
+                        if let Some(Kind::Thunk(out_tid)) = attrs.get("outPath").map(|v| v.kind(&self.shared.heap)) {
                             if self.shared.heap.thunks.get(out_tid).is_unevaluated() {
                                 has_drv_sets = true;
                                 to_eval.push(Value::Thunk(out_tid));
@@ -244,31 +245,31 @@ impl WorkerVm<'_, '_> {
     pub(super) fn render(&mut self) -> Result<()> {
         let json = self.renders.last().unwrap().output == Output::Json;
         let value = self.pop();
-        match value {
-            Value::Null => self.renders.last_mut().unwrap().text.push_str("null"),
-            Value::Bool(b) => {
+        match value.kind(&self.shared.heap) {
+            Kind::Null => self.renders.last_mut().unwrap().text.push_str("null"),
+            Kind::Bool(b) => {
                 self.renders
                     .last_mut()
                     .unwrap()
                     .text
                     .push_str(if b { "true" } else { "false" })
             }
-            Value::Int(i) => write!(self.renders.last_mut().unwrap().text, "{i}").unwrap(),
-            Value::Float(f) if json => {
+            Kind::Int(i) => write!(self.renders.last_mut().unwrap().text, "{i}").unwrap(),
+            Kind::Float(f) if json => {
                 self.renders
                     .last_mut()
                     .unwrap()
                     .text
                     .push_str(&json_float(f));
             }
-            Value::Float(f) => {
+            Kind::Float(f) => {
                 self.renders
                     .last_mut()
                     .unwrap()
                     .text
                     .push_str(&format_float(f));
             }
-            Value::String(i) => {
+            Kind::String(i) => {
                 let s = self.shared.heap.strings.get(i);
                 let state = self.renders.last_mut().unwrap();
                 quote(&mut state.text, &s.text, json);
@@ -276,7 +277,7 @@ impl WorkerVm<'_, '_> {
                     state.context.extend_from(&s.context);
                 }
             }
-            Value::Path(i) => {
+            Kind::Path(i) => {
                 if self.shared.flakes.is_some() {
                     let path = self.logical_path(self.path_entry(i))?;
                     let display = path.to_string_lossy();
@@ -289,7 +290,7 @@ impl WorkerVm<'_, '_> {
                 } else if json {
                     let resolved = self.path_entry(i).clone();
                     let ns = path_to_store_string(&resolved)?;
-                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.0.first() {
+                    if let Some(super::context::ContextElement::Plain(sp)) = ns.context.iter().next() {
                         self.shared
                             .heap
                             .copied_paths
@@ -306,8 +307,8 @@ impl WorkerVm<'_, '_> {
                     self.renders.last_mut().unwrap().text.push_str(&display);
                 }
             }
-            Value::List(id) | Value::Set(id) => {
-                let set = matches!(value, Value::Set(_));
+            Kind::List(id) | Kind::Set(id) => {
+                let set = matches!(value.kind(&self.shared.heap), Kind::Set(_));
                 let is_empty_list = !set && self.list_items(id).is_empty();
                 let state = self.renders.last_mut().unwrap();
                 // The plain printer treats the outer list as a copy and
@@ -332,12 +333,12 @@ impl WorkerVm<'_, '_> {
                             self.work.push(Task::Render);
                             self.work.push(Task::Coerce(CoerceMode::INTERPOLATE));
                         } else {
-                            self.work.push(Task::Print(attrs["outPath"]));
+                            self.work.push(Task::Print(*attrs.get("outPath").unwrap()));
                         }
                         return Ok(());
                     }
-                    let entries: Vec<_> = attrs.iter().map(|(k, &v)| (k.clone(), v)).collect();
-                    let values: Vec<Value> = entries.iter().map(|&(_, v)| v).collect();
+                    let entries = attrs.lexical();
+                    let values: Vec<Value> = entries.iter().map(|&&(_, v)| v).collect();
                     self.pre_force_render_children(&values, json);
 
                     self.work.push(Task::Emit("}"));
@@ -346,12 +347,12 @@ impl WorkerVm<'_, '_> {
                         .unwrap()
                         .text
                         .push_str(if json { "{" } else { "{ " });
-                    for (i, (name, item)) in entries.into_iter().enumerate().rev() {
+                    for (i, &(name, item)) in entries.into_iter().enumerate().rev() {
                         if !json {
                             self.work.push(Task::Emit("; "));
                         }
                         self.work.push(Task::Print(item));
-                        let key_id = self.alloc_string(NixString::plain(name));
+                        let key_id = name.string();
                         self.work.push(Task::Key(key_id));
                         if json && i != 0 {
                             self.work.push(Task::Emit(","));
@@ -378,9 +379,9 @@ impl WorkerVm<'_, '_> {
                     }
                 }
             }
-            Value::Closure(id) if !json => {
+            Kind::Closure(id) if !json => {
                 let (closure, offset) = *self.shared.heap.closures.get(id);
-                let module = self.module(closure.program).clone();
+                let module = self.module(closure.program);
                 let (line, col) = module.position(offset);
                 let name = module
                     .program()
@@ -395,7 +396,7 @@ impl WorkerVm<'_, '_> {
                 }
                 write!(text, " @ {}:{line}:{col}»", module.source_name).unwrap();
             }
-            Value::Builtin(b) if !json => {
+            Kind::Builtin(b) if !json => {
                 write!(
                     self.renders.last_mut().unwrap().text,
                     "«primop {}»",
@@ -403,7 +404,7 @@ impl WorkerVm<'_, '_> {
                 )
                 .unwrap()
             }
-            Value::Partial(b, _) if !json => {
+            Kind::Partial(b, _) if !json => {
                 write!(
                     self.renders.last_mut().unwrap().text,
                     "«partially applied primop {}»",

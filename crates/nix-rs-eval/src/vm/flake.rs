@@ -1,6 +1,7 @@
 //! Evaluate the flake fixed point using ordinary VM functions and thunks.
 //! The private source primitive is only passed to the driver, never installed
 //! in the environment of an imported module.
+use std::sync::RwLock;
 use super::{context::ContextElement, *};
 use nix_rs_core::{make_fixed_output_path, FileIngestionMethod, StorePath, DEFAULT_STORE_DIR};
 use nix_rs_fetcher::flake::{parse_url, store_path, Source};
@@ -203,7 +204,7 @@ impl WorkerVm<'_, '_> {
             info["shortRev"] = json!(rev.chars().take(7).collect::<String>());
         }
         let info = self.from_json_value(info)?.set()?;
-        let mut info = self.set_attrs(info).clone();
+        let mut info = self.set_attrs(info).to_builder();
         info.insert(
             "outPath".into(),
             self.thunk(ThunkExpr::SourceHash(id, true)),
@@ -218,8 +219,8 @@ impl WorkerVm<'_, '_> {
             None
         };
         let file = source.root.join(&source.dir).join("flake.nix");
-        let mut data = Attrs::new();
-        data.insert("id".into(), Value::Int(id as i64));
+        let mut data = AttrBuilder::new();
+        data.insert("id".into(), self.int(id as i64));
         data.insert("file".into(), self.from_json_value(json!(file))?);
         data.insert("dir".into(), self.from_json_value(json!(source.dir))?);
         data.insert("info".into(), Value::Set(self.alloc_set(info)));

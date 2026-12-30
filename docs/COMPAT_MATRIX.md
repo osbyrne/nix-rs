@@ -327,3 +327,26 @@ At `a66a50f48e80`, nix-rs read all four package names and versions correctly.
 Evaluating their `.drv` paths reached `stage0-posix/hex0.nix`, where the
 native evaluator could not resolve `<nix/fetchurl.nix>`. All four errors
 count toward the compatibility score.
+
+<!-- compat-bench-v1 28d551e8322a859d115c046b2b0406e87d2dfd51 Linux-x86_64 -->
+### nix-rs 0.1.11 · `28d551e8322a` · Linux-x86_64
+
+Suite v1 ran at 2026-12-30T02:43:07+00:00 with nix (Determinate Nix 3.26.0) 2.36.1, `nixos-27.05pre1152056.08188e722768` and 3 measured runs per case.
+
+**Compatibility 12/12 (100.00%)** · JSON 5/5 (100.00%) · `.drv` 7/7 (100.00%) · nixpkgs `.drv` 4/4 (100.00%)
+
+| Case | Check | Result | Nix wall / CPU / RSS | nix-rs wall / CPU / RSS | Speedup | RSS ratio |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `expr/manifest` | json | match | 43.91 / 39.07 / 40948 | 2.65 / 2.29 / 6300 | 16.537× | 0.154× |
+| `expr/wrapper` | drv | match | 85.26 / 38.77 / 41060 | 2.87 / 2.50 / 6676 | 29.706× | 0.163× |
+| `lib/services` | json | match | 45.93 / 41.64 / 41712 | 6.81 / 6.36 / 8084 | 6.747× | 0.194× |
+| `lib/build-matrix` | json | match | 46.88 / 41.91 / 41476 | 9.37 / 9.36 / 8340 | 5.004× | 0.201× |
+| `nixpkgs/versions` | json | match | 264.19 / 200.29 / 84692 | 154.11 / 198.26 / 79508 | 1.714× | 0.939× |
+| `nixpkgs/hello` | drv | match | 609.10 / 578.55 / 108384 | 528.25 / 616.19 / 111172 | 1.153× | 1.026× |
+| `nixpkgs/jq` | drv | match | 629.71 / 592.34 / 108680 | 545.93 / 608.72 / 112100 | 1.153× | 1.031× |
+| `nixpkgs/ripgrep` | drv | match | 948.43 / 1204.51 / 166924 | 1132.09 / 1301.90 / 226468 | 0.838× | 1.357× |
+| `nixpkgs/direnv` | drv | match | 1020.03 / 1419.02 / 173416 | 1275.68 / 1439.12 / 236228 | 0.800× | 1.362× |
+| `flake/manifest` | drv | match | 87.11 / 40.54 / 41476 | 3.29 / 2.91 / 7200 | 26.519× | 0.174× |
+| `flake/ci` | json | match | 87.37 / 40.63 / 41472 | 3.39 / 3.03 / 6968 | 25.766× | 0.168× |
+| `flake/shell` | drv | match | 87.64 / 40.81 / 41756 | 3.81 / 3.35 / 7532 | 23.020× | 0.180× |
+<!-- /compat-bench-v1 28d551e8322a859d115c046b2b0406e87d2dfd51 Linux-x86_64 -->

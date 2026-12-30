@@ -11,7 +11,8 @@ fn json(source: &str) -> String {
 
 #[test]
 fn compact_values_and_shared_thunks() {
-    assert!(std::mem::size_of::<Value>() <= 16);
+    assert_eq!(std::mem::size_of::<Value>(), 8);
+    assert_eq!(std::mem::size_of::<EvalCell>(), 8);
     // Recomputing x would allocate a different set and print it twice.
     let shared = "let x = { a = 1; }; in [ x x ]";
     assert_eq!(
@@ -175,7 +176,9 @@ fn deep_execution_forcing_rendering_and_drop_use_the_heap() {
                 "50005000"
             );
             assert_eq!(
-                json("builtins.length (builtins.filter (x: x < 100) (builtins.genList (i: i) 5000))"),
+                json(
+                    "builtins.length (builtins.filter (x: x < 100) (builtins.genList (i: i) 5000))"
+                ),
                 "100"
             );
         })
@@ -190,10 +193,7 @@ fn core_builtins_lists_attrs_json_hashes_and_placeholder() {
         json("builtins.attrNames { z = 1; a = 2; m = 3; }"),
         r#"["a","m","z"]"#
     );
-    assert_eq!(
-        json("builtins.attrValues { b = 2; a = 1; }"),
-        "[1,2]"
-    );
+    assert_eq!(json("builtins.attrValues { b = 2; a = 1; }"), "[1,2]");
     assert_eq!(
         json(
             r#"builtins.listToAttrs [
@@ -218,29 +218,33 @@ fn core_builtins_lists_attrs_json_hashes_and_placeholder() {
         json(r#"builtins.foldl' (acc: x: acc + 1) 0 [ (throw "a") (throw "b") ]"#),
         "2"
     );
-    assert!(
-        eval(r#"builtins.foldl' (acc: x: acc) (throw "init") []"#, Output::Json)
-            .unwrap_err()
-            .contains("init")
-    );
-    assert_eq!(
-        json("builtins.filter (x: x > 2) [ 1 2 3 4 5 ]"),
-        "[3,4,5]"
-    );
+    assert!(eval(
+        r#"builtins.foldl' (acc: x: acc) (throw "init") []"#,
+        Output::Json
+    )
+    .unwrap_err()
+    .contains("init"));
+    assert_eq!(json("builtins.filter (x: x > 2) [ 1 2 3 4 5 ]"), "[3,4,5]");
     assert_eq!(
         json(r#"builtins.length (builtins.filter (x: true) [ (throw "lazy") ])"#),
         "1"
     );
     assert_eq!(
-        json(r#"builtins.fromJSON (builtins.toJSON { b = [ 1 1.5 true false null "hi" ]; a = {}; })"#),
+        json(
+            r#"builtins.fromJSON (builtins.toJSON { b = [ 1 1.5 true false null "hi" ]; a = {}; })"#
+        ),
         r#"{"a":{},"b":[1,1.5,true,false,null,"hi"]}"#
     );
     assert_eq!(
-        json(r#"[ (builtins.typeOf (builtins.fromJSON "1")) (builtins.typeOf (builtins.fromJSON "1.0")) (builtins.typeOf (builtins.fromJSON "1e2")) ]"#),
+        json(
+            r#"[ (builtins.typeOf (builtins.fromJSON "1")) (builtins.typeOf (builtins.fromJSON "1.0")) (builtins.typeOf (builtins.fromJSON "1e2")) ]"#
+        ),
         r#"["int","float","float"]"#
     );
     assert_eq!(
-        json(r#"[ (builtins.hashString "md5" "abc") (builtins.hashString "sha1" "abc") (builtins.hashString "sha256" "abc") (builtins.hashString "sha512" "abc") ]"#),
+        json(
+            r#"[ (builtins.hashString "md5" "abc") (builtins.hashString "sha1" "abc") (builtins.hashString "sha256" "abc") (builtins.hashString "sha512" "abc") ]"#
+        ),
         r#"["900150983cd24fb0d6963f7d28e17f72","a9993e364706816aba3e25717850c26c9cd0d89d","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"]"#
     );
     assert_eq!(
@@ -265,6 +269,7 @@ fn filesystem_builtins_and_paths() {
         r#"{{
             content = builtins.readFile "{file_s}";
             contentPath = builtins.readFile {file_s};
+            named = builtins.path {{ name = "renamed" + ".txt"; path = {file_s}; }};
             sha256 = builtins.hashFile "sha256" "{file_s}";
             md5 = builtins.hashFile "md5" {file_s};
             sha1 = builtins.hashFile "sha1" "{file_s}";
@@ -278,6 +283,10 @@ fn filesystem_builtins_and_paths() {
     );
     let out = json(&expr);
     let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["named"],
+        "/nix/store/akr48svyi8n6b08fz5sqljn6qsaqbjaw-renamed.txt"
+    );
     assert_eq!(parsed["content"], "hello world\n");
     assert_eq!(parsed["contentPath"], "hello world\n");
     assert_eq!(
@@ -303,12 +312,18 @@ fn filesystem_builtins_and_paths() {
     assert_eq!(parsed["existsMissing"], false);
     assert_eq!(parsed["joined"], file_s);
 
-    assert!(eval(&format!(r#"builtins.hashFile "sha256" "{dir_s}""#), Output::Json).is_err());
+    assert!(eval(
+        &format!(r#"builtins.hashFile "sha256" "{dir_s}""#),
+        Output::Json
+    )
+    .is_err());
     fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn derivations_and_string_contexts_match_upstream_bit_for_bit() {
+    assert_eq!(eval(r#"(derivation { name="explicit-false"; system="x86_64-linux"; builder="/bin/sh"; __structuredAttrs=false; }).drvPath"#,Output::Raw).unwrap(),
+        "/nix/store/77h5dybnz77dqwl8s8cyp6m0wnzrl1cv-explicit-false.drv");
     // Exact graph from crates/nix-rs-core/tests/drvs/graph.nix
     let graph = r#"
       let
@@ -435,7 +450,8 @@ fn derivations_and_string_contexts_match_upstream_bit_for_bit() {
     );
 
     // Disallowed context sites must reject strings with context
-    let mk_a = r#"let a = derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; }; in "#;
+    let mk_a =
+        r#"let a = derivation { name = "a"; system = "x86_64-linux"; builder = "/bin/sh"; }; in "#;
     for expr in [
         r#"{ ${a.outPath} = 1; }"#,
         r#"{ a = 1; }.${a.outPath} or 2"#,
@@ -453,7 +469,11 @@ fn derivations_and_string_contexts_match_upstream_bit_for_bit() {
     }
 }
 
-fn eval_threads(source: &str, output: Output, threads: usize) -> std::result::Result<String, String> {
+fn eval_threads(
+    source: &str,
+    output: Output,
+    threads: usize,
+) -> std::result::Result<String, String> {
     let program = compile(&parse(source).unwrap());
     evaluate_with_options(&program, EvalOptions { output, threads })
 }
@@ -464,13 +484,24 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
         assert_eq!(builtin as u8 as usize, idx);
         assert_eq!(Builtin::from_u8(idx as u8), builtin);
     }
+    let heap = SharedHeap::new(1);
+    for i in [
+        i64::MIN,
+        -(1 << 47) - 1,
+        -(1 << 47),
+        (1 << 47) - 1,
+        1 << 47,
+        i64::MAX,
+    ] {
+        assert_eq!(Value::integer(i, &heap, 0).kind(&heap), Kind::Int(i));
+    }
     let samples = [
         Value::Null,
         Value::Bool(false),
         Value::Bool(true),
-        Value::Int(i64::MIN),
-        Value::Int(0),
-        Value::Int(i64::MAX),
+        Value::integer(i64::MIN, &heap, 0),
+        Value::integer(0, &heap, 0),
+        Value::integer(i64::MAX, &heap, 0),
         Value::Float(-0.0),
         Value::Float(std::f64::consts::PI),
         Value::String(ArenaId::new(3, 42)),
@@ -485,8 +516,11 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
         Value::Partial(Builtin::Parallel, ArenaId::new(2, 333)),
     ];
     for v in samples {
-        let (tag, payload) = v.encode();
-        let decoded = Value::decode(tag, payload);
+        let cell = EvalCell::new(Value::EMPTY);
+        assert_eq!(cell.read(), None);
+        cell.write(v);
+        let decoded = cell.read().unwrap();
+        assert_eq!(decoded.kind(&heap), v.kind(&heap));
         assert_eq!(decoded, v);
     }
 }
@@ -495,16 +529,17 @@ fn builtin_discriminants_and_value_encoding_roundtrip() {
 fn atomic_thunk_state_machine_transitions() {
     use std::sync::{Arc, Barrier};
 
+    let heap = SharedHeap::new(1);
     // Uncontended: Unevaluated -> Pending -> Evaluated (no waiter notification needed)
     let t1 = AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null));
     assert!(t1.is_unevaluated());
     assert!(matches!(t1.try_claim(0), ClaimResult::Claimed(_)));
     assert!(!t1.is_unevaluated());
     assert_eq!(t1.owner(), 0);
-    assert!(!t1.finish_ok(Value::Int(42)));
+    assert!(!t1.finish_ok(Value::integer(42, &heap, 0)));
     assert!(matches!(
         t1.try_read_finished(),
-        Some(Ok(Value::Int(42)))
+        Some(Ok(v)) if v == Value::integer(42, &heap, 0)
     ));
 
     // Contended: Unevaluated -> Pending -> Awaited -> Evaluated (must notify waiters)
@@ -515,7 +550,7 @@ fn atomic_thunk_state_machine_transitions() {
     assert!(t2.finish_ok(Value::Bool(true)));
     assert!(matches!(
         t2.try_read_finished(),
-        Some(Ok(Value::Bool(true)))
+        Some(Ok(v)) if v == Value::Bool(true)
     ));
 
     // Contended failure: Unevaluated -> Pending -> Awaited -> Failed
@@ -534,10 +569,11 @@ fn atomic_thunk_state_machine_transitions() {
     }
 
     // Multi-threaded race on one thunk: exactly 1 winner claims it, all 8 see the result
-    let heap = Arc::new(SharedHeap::new(8, &[]));
-    let tid = heap
-        .thunks
-        .push(0, AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null)));
+    let heap = Arc::new(SharedHeap::new(8));
+    let tid = heap.thunks.push(
+        0,
+        AtomicThunk::new(ThunkExpr::Apply(Value::Null, Value::Null)),
+    );
     let barrier = Arc::new(Barrier::new(8));
     let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::scope(|s| {
@@ -552,22 +588,22 @@ fn atomic_thunk_state_machine_transitions() {
                     ClaimResult::Claimed(_) => {
                         winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(2));
-                        if thunk.finish_ok(Value::Int(999)) {
+                        if thunk.finish_ok(Value::integer(999, &heap, 0)) {
                             heap.notify_thunk(tid);
                         }
                     }
-                    ClaimResult::Evaluated(v) => assert_eq!(v, Value::Int(999)),
+                    ClaimResult::Evaluated(v) => assert_eq!(v, Value::integer(999, &heap, 0)),
                     ClaimResult::InProgress(_) => {
                         let stripe = heap.wait_stripe(tid);
                         let mut g = stripe.mutex.lock().unwrap();
                         loop {
                             if let Some(Ok(v)) = thunk.try_read_finished() {
-                                assert_eq!(v, Value::Int(999));
+                                assert_eq!(v, Value::integer(999, &heap, 0));
                                 break;
                             }
                             let _ = thunk.mark_awaited();
                             if let Some(Ok(v)) = thunk.try_read_finished() {
-                                assert_eq!(v, Value::Int(999));
+                                assert_eq!(v, Value::integer(999, &heap, 0));
                                 break;
                             }
                             g = stripe.cv.wait(g).unwrap();
@@ -651,7 +687,12 @@ fn builtins_parallel_and_deep_seq_semantics() {
         );
         // deepSeq handles cycles and forces nested errors
         assert_eq!(
-            eval_threads("let x = [x]; in builtins.deepSeq x 1", Output::Json, threads).unwrap(),
+            eval_threads(
+                "let x = [x]; in builtins.deepSeq x 1",
+                Output::Json,
+                threads
+            )
+            .unwrap(),
             "1"
         );
         assert!(eval_threads(
@@ -801,9 +842,12 @@ fn bit_for_bit_determinism_single_vs_multi_thread() {
     for source in cases {
         let program = compile(&parse(source).unwrap());
         for output in [Output::Json, Output::Nix] {
-            let single = evaluate_with_options(&program, EvalOptions { output, threads: 1 }).unwrap();
-            let multi4 = evaluate_with_options(&program, EvalOptions { output, threads: 4 }).unwrap();
-            let multi8 = evaluate_with_options(&program, EvalOptions { output, threads: 8 }).unwrap();
+            let single =
+                evaluate_with_options(&program, EvalOptions { output, threads: 1 }).unwrap();
+            let multi4 =
+                evaluate_with_options(&program, EvalOptions { output, threads: 4 }).unwrap();
+            let multi8 =
+                evaluate_with_options(&program, EvalOptions { output, threads: 8 }).unwrap();
             assert_eq!(multi4, single, "threads=4 diverged for {output:?}");
             assert_eq!(multi8, single, "threads=8 diverged for {output:?}");
         }
@@ -1004,7 +1048,11 @@ fn nixpkgs_lib_builtins_tail_semantics() {
             r#""e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855""#,
         ),
     ] {
-        assert_eq!(eval(src, Output::Json).unwrap(), expected, "failed on: {src}");
+        assert_eq!(
+            eval(src, Output::Json).unwrap(),
+            expected,
+            "failed on: {src}"
+        );
     }
 
     // tryEval must NOT catch abort or type errors
@@ -1012,7 +1060,11 @@ fn nixpkgs_lib_builtins_tail_semantics() {
     assert!(eval(r#"builtins.tryEval (1 + "a")"#, Output::Json).is_err());
     assert!(eval(r#"builtins.match "(?:a)" "a""#, Output::Json).is_err());
     assert!(eval(r#"builtins.match "a\\sb" "a b""#, Output::Json).is_err());
-    assert!(eval(r#"builtins.functionArgs { __functor = s: x: x; }"#, Output::Json).is_err());
+    assert!(eval(
+        r#"builtins.functionArgs { __functor = s: x: x; }"#,
+        Output::Json
+    )
+    .is_err());
 }
 
 #[test]
@@ -1028,8 +1080,11 @@ fn file_import_scoped_import_and_nix_path_lookup() {
         "let h = import ./helper.nix; in { val = h 21; hasPos = __curPos != null && __curPos.line == 1; }\n",
     )
     .unwrap();
-    std::fs::write(dir.join("scoped.nix"), "{ a = injected; b = import ./scoped_child.nix; }\n")
-        .unwrap();
+    std::fs::write(
+        dir.join("scoped.nix"),
+        "{ a = injected; b = import ./scoped_child.nix; }\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("scoped_child.nix"), "injected + 1\n").unwrap();
 
     // Parse NIX_PATH with URI schemes intact
@@ -1054,8 +1109,9 @@ fn file_import_scoped_import_and_nix_path_lookup() {
 
     // Pure mode rejects <searchPath> and omits currentSystem
     let pure_prog = compile(&parse("<mylib>").unwrap());
-    assert!(evaluate_with_config(&pure_prog, &EvalConfig::default().with_output(Output::Json))
-        .is_err());
+    assert!(
+        evaluate_with_config(&pure_prog, &EvalConfig::default().with_output(Output::Json)).is_err()
+    );
     let pure_sys = compile(&parse("builtins ? currentSystem").unwrap());
     assert_eq!(
         evaluate_with_config(&pure_sys, &EvalConfig::default().with_output(Output::Json)).unwrap(),
@@ -1092,4 +1148,99 @@ fn file_import_scoped_import_and_nix_path_lookup() {
     assert_eq!(file_out, r#"{"hasPos":true,"val":42}"#);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boxed_boundaries_and_nan_payloads_are_distinct() {
+    let heap = SharedHeap::new(1);
+    for bits in [
+        0_u64,
+        1,
+        1 << 63,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0x7ff5_0000_0000_0001,
+        0xffff_ffff_ffff_ffff,
+    ] {
+        let f = f64::from_bits(bits);
+        let cell = EvalCell::new(Value::Float(f));
+        let Kind::Float(decoded) = cell.read().unwrap().kind(&heap) else {
+            panic!("tag collision")
+        };
+        if f.is_nan() {
+            assert!(decoded.is_nan());
+        } else {
+            assert_eq!(decoded.to_bits(), bits);
+        }
+    }
+    assert_eq!(
+        json("[ (140737488355327 + 1) (140737488355328 == 140737488355328) (0.0 == (-0.0)) ]"),
+        "[140737488355328,true,true]"
+    );
+    assert!(std::mem::size_of::<NixString>() <= 24);
+}
+
+#[test]
+fn concurrent_interning_canonicalizes_spelling_and_keeps_lexical_order() {
+    let heap = SharedHeap::new(8);
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|id| {
+                let (heap, barrier) = (&heap, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    (0..256)
+                        .map(|i| heap.intern(id, &format!("key{i}")))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    });
+    let expr = r#"builtins.attrValues ({ z = 2; a = 1; q = 3; } // { z = 7; b = 4; })"#;
+    for n in [1, 2, 4, 8] {
+        assert_eq!(eval_threads(expr, Output::Json, n).unwrap(), "[1,4,3,7]");
+    }
+}
+
+#[test]
+fn builtin_unwind_restores_locals_and_private_set_construction() {
+    let expr = r#"let f = x: builtins.tryEval (builtins.all (v:
+        (rec { ${throw "key"} = x; }).missing) [ 1 ]);
+        in { z = builtins.map (i: (f i).success) [ 1 2 ]; a = 3; }"#;
+    assert_eq!(json(expr), r#"{"a":3,"z":[false,false]}"#);
+    let expr = "let f = xs: if xs == [] then 42 else f (builtins.tail xs); in f (builtins.genList (x: x) 10000)";
+    assert_eq!(json(expr), "42");
+}
+
+#[test]
+fn string_fast_paths_keep_first_match_and_unicode_boundaries() {
+    let text = "abé".repeat(100);
+    let source = format!(
+        r#"builtins.replaceStrings ["a" "ab" "é" "b" "d" "f" "g" "h"] ["X" "Z" "Y" "" "" "" "" ""] "{text}""#
+    );
+    assert_eq!(eval(&source, Output::Raw).unwrap(), "XY".repeat(100));
+    assert_eq!(
+        json(r#"builtins.replaceStrings [""] ["-"] "é""#),
+        r#""-é-""#
+    );
+    assert_eq!(
+        json(
+            r#"[ (builtins.match "(a|ab)" "ab") (builtins.split "(a|ab)" "ab") (builtins.match "(a|ab)" "c") ]"#
+        ),
+        r#"[["ab"],["",["a"],"b"],null]"#
+    );
+}
+
+#[test]
+fn derivation_equality_forces_only_type_and_output_path() {
+    let source = r#"let d = { type = "deri" + "vation"; outPath = "x"; unused = throw "unused"; }; in [
+        (d == { type = "derivation"; outPath = "x"; })
+        (d == { type = "derivation"; outPath = "y"; })
+        ({type = "derivation"; a = 1;} == {type = "derivation"; b = 1;})
+        ({a = 1;} == {type = throw "lazy";})
+    ]"#;
+    assert_eq!(json(source), "[true,false,false,false]");
 }

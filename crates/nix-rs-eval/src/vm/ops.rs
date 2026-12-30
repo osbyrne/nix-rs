@@ -1,9 +1,9 @@
+use super::Kind::{self, *};
 use super::{context::clean_path, heap::ArenaId, CoerceMode, Result, Task, Value, WorkerVm};
 use crate::ast::{BinaryOp, UnaryOp};
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use BinaryOp::*;
-use Value::*;
 
 pub(super) struct OrderCompare {
     op: BinaryOp,
@@ -42,10 +42,10 @@ impl Comparison {
 impl WorkerVm<'_, '_> {
     pub(super) fn unary(&mut self, op: UnaryOp) -> Result<()> {
         let value = self.pop();
-        self.stack.push(match (op, value) {
-            (UnaryOp::Not, v) => Bool(!v.boolean()?),
-            (UnaryOp::Negate, Int(i)) => Int(i.checked_neg().ok_or("integer overflow")?),
-            (UnaryOp::Negate, Float(f)) => Float(-f),
+        self.stack.push(match (op, value.kind(&self.shared.heap)) {
+            (UnaryOp::Not, _) => Value::Bool(!value.boolean()?),
+            (UnaryOp::Negate, Int(i)) => self.int(i.checked_neg().ok_or("integer overflow")?),
+            (UnaryOp::Negate, Float(f)) => Value::Float(-f),
             _ => return Err("expected a number".into()),
         });
         Ok(())
@@ -62,16 +62,23 @@ impl WorkerVm<'_, '_> {
         }
         let right = self.pop();
         let left = self.pop();
-        match (op, left, right) {
+        let l = left.kind(&self.shared.heap);
+        let r = right.kind(&self.shared.heap);
+        match (op, l, r) {
             (Concat, List(a), List(b)) => {
                 let mut items = self.list_items(a).to_vec();
                 items.extend_from_slice(self.list_items(b));
                 self.push_list(items);
             }
             (Update, Set(a), Set(b)) => {
-                let mut attrs = self.set_attrs(a).clone();
-                attrs.extend(self.set_attrs(b).clone());
-                self.push_set(attrs);
+                let (a, b) = (self.set_attrs(a), self.set_attrs(b));
+                if a.len() == 0 {
+                    self.stack.push(right);
+                } else if b.len() == 0 {
+                    self.stack.push(left);
+                } else {
+                    self.push_frozen(a.merge(b));
+                }
             }
             (Add, String(_), _) => {
                 self.stack.extend([left, right]);
@@ -80,8 +87,10 @@ impl WorkerVm<'_, '_> {
             }
             (Add, Set(_), _) => {
                 self.work.push(Task::Join(2, ""));
-                self.work.push(Task::Stringify(right, CoerceMode::INTERPOLATE));
-                self.work.push(Task::Stringify(left, CoerceMode::INTERPOLATE));
+                self.work
+                    .push(Task::Stringify(right, CoerceMode::INTERPOLATE));
+                self.work
+                    .push(Task::Stringify(left, CoerceMode::INTERPOLATE));
             }
             (Add, Path(a), Path(b)) => {
                 let joined = format!(
@@ -109,25 +118,25 @@ impl WorkerVm<'_, '_> {
                 let lb = self.list_items(b);
                 let mut pending = Vec::with_capacity(la.len().min(lb.len()) + 1);
                 pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
-                for (&x, &y) in la.iter().zip(lb).rev() {
+                for (&x, &y) in la.iter().zip(lb.iter()).rev() {
                     pending.push(OrderStep::Pair(x, y));
                 }
                 self.order_comparisons.push(OrderCompare { op, pending });
                 self.advance_order_compare()?;
             }
             (Less | LessEqual | Greater | GreaterEqual, _, _) => {
-                let order = match (left, right) {
+                let order = match (l, r) {
                     (String(a), String(b)) => {
                         self.string_entry(a).text.cmp(&self.string_entry(b).text)
                     }
                     (Path(a), Path(b)) => self.path_entry(a).cmp(self.path_entry(b)),
                     (Int(a), Int(b)) => a.cmp(&b),
-                    _ => left
+                    _ => l
                         .float()?
-                        .partial_cmp(&right.float()?)
+                        .partial_cmp(&r.float()?)
                         .ok_or("unordered numbers")?,
                 };
-                self.stack.push(Bool(apply_ordering(op, order)));
+                self.stack.push(Value::Bool(apply_ordering(op, order)));
             }
             (Divide, _, Int(0) | Float(0.0)) => return Err("division by zero".into()),
             (_, Int(a), Int(b)) => {
@@ -138,11 +147,11 @@ impl WorkerVm<'_, '_> {
                     Divide => a.checked_div(b),
                     _ => return Err("invalid operands".into()),
                 };
-                self.stack.push(Int(value.ok_or("integer overflow")?));
+                self.stack.push(self.int(value.ok_or("integer overflow")?));
             }
             _ => {
-                let (a, b) = (left.float()?, right.float()?);
-                self.stack.push(Float(match op {
+                let (a, b) = (l.float()?, r.float()?);
+                self.stack.push(Value::Float(match op {
                     Add => a + b,
                     Subtract => a - b,
                     Multiply => a * b,
@@ -162,47 +171,83 @@ impl WorkerVm<'_, '_> {
         let b = self.pop();
         let a = self.pop();
         let test = self.comparisons.last_mut().unwrap();
-        let equal = match (a, b) {
+        let ka = a.kind(&self.shared.heap);
+        let kb = b.kind(&self.shared.heap);
+        let equal = match (ka, kb) {
             // Nested values are forced before taking the identity shortcut.
             // At the root Nix always inspects the fields, even for s == s.
-            _ if !test.active.is_empty() && a == b => true,
+            _ if !test.active.is_empty() && ka == kb => true,
             (String(i), String(j)) => {
                 self.shared.heap.strings.get(i).text == self.shared.heap.strings.get(j).text
             }
             (Path(i), Path(j)) => self.shared.heap.paths.get(i) == self.shared.heap.paths.get(j),
-            (Int(_), Float(_)) | (Float(_), Int(_)) => a.float()? == b.float()?,
+            (Int(_), Float(_)) | (Float(_), Int(_)) => ka.float()? == kb.float()?,
             (List(i), List(j))
                 if self.shared.heap.lists.get(i).len() == self.shared.heap.lists.get(j).len() =>
             {
                 test.enter(false, i, j)?;
                 let li = self.shared.heap.lists.get(i);
                 let lj = self.shared.heap.lists.get(j);
-                for (&x, &y) in li.iter().zip(lj).rev() {
+                for (&x, &y) in li.iter().zip(lj.iter()).rev() {
                     test.pending.push(Pair::Visit(x, y));
                 }
                 true
             }
-            (Set(i), Set(j))
-                if self
-                    .shared
-                    .heap
-                    .sets
-                    .get(i)
-                    .as_ref()
-                    .keys()
-                    .eq(self.shared.heap.sets.get(j).as_ref().keys()) =>
-            {
-                test.enter(true, i, j)?;
-                let si = self.shared.heap.sets.get(i).as_ref();
-                let sj = self.shared.heap.sets.get(j).as_ref();
-                for (&x, &y) in si.values().zip(sj.values()).rev() {
-                    test.pending.push(Pair::Visit(x, y));
+            (Set(i), Set(j)) => {
+                if let Some(&ty) = self.shared.heap.attrs(i).get("type") {
+                    self.stack.push(ty);
+                    self.work.push(Task::CompareSetType(i, j, false));
+                    return Ok(());
                 }
-                true
+                return self.compare_sets(i, j, false);
             }
             (Closure(_) | Builtin(_) | Partial(..), _) => false,
-            _ => a == b,
+            _ => ka == kb,
         };
+        self.finish_comparison(equal)
+    }
+
+    // Derivations compare by output path. Force the type fields in order,
+    // leaving unrelated metadata (including recursive passthru fields) lazy.
+    pub(super) fn compare_set_type(&mut self, a: ArenaId, b: ArenaId, right: bool) -> Result<()> {
+        let ty = self.pop();
+        let drv = matches!(ty.kind(&self.shared.heap), String(id) if &*self.string_entry(id).text == "derivation");
+        if drv && !right {
+            if let Some(&ty) = self.set_attrs(b).get("type") {
+                self.stack.push(ty);
+                self.work.push(Task::CompareSetType(a, b, true));
+                return Ok(());
+            }
+        }
+        self.compare_sets(a, b, drv && right)
+    }
+
+    fn compare_sets(&mut self, i: ArenaId, j: ArenaId, derivations: bool) -> Result<()> {
+        let si = self.set_attrs(i);
+        let sj = self.set_attrs(j);
+        let test = self.comparisons.last_mut().unwrap();
+        if let (true, Some(&x), Some(&y)) = (derivations, si.get("outPath"), sj.get("outPath")) {
+            test.enter(true, i, j)?;
+            test.pending.push(Pair::Visit(x, y));
+        } else {
+            if !si
+                .entries
+                .iter()
+                .map(|x| x.0)
+                .eq(sj.entries.iter().map(|x| x.0))
+            {
+                return self.finish_comparison(false);
+            }
+            test.enter(true, i, j)?;
+            for (&x, &y) in si.values().zip(sj.values()).rev() {
+                test.pending.push(Pair::Visit(x, y));
+            }
+        }
+        self.finish_comparison(true)
+    }
+
+    fn finish_comparison(&mut self, equal: bool) -> Result<()> {
+        let test = self.comparisons.last_mut().unwrap();
         if equal {
             while let Some(step) = test.pending.pop() {
                 match step {
@@ -217,7 +262,7 @@ impl WorkerVm<'_, '_> {
                 }
             }
         }
-        self.stack.push(Bool(equal != test.negate));
+        self.stack.push(Value::Bool(equal != test.negate));
         self.comparisons.pop();
         Ok(())
     }
@@ -229,13 +274,15 @@ impl WorkerVm<'_, '_> {
         }
         let right = self.pop();
         let left = self.pop();
-        let ord = match (left, right) {
+        let l = left.kind(&self.shared.heap);
+        let r = right.kind(&self.shared.heap);
+        let ord = match (l, r) {
             (List(a), List(b)) => {
                 let la = self.shared.heap.lists.get(a);
                 let lb = self.shared.heap.lists.get(b);
                 let cmp = self.order_comparisons.last_mut().unwrap();
                 cmp.pending.push(OrderStep::LenCmp(la.len().cmp(&lb.len())));
-                for (&x, &y) in la.iter().zip(lb).rev() {
+                for (&x, &y) in la.iter().zip(lb.iter()).rev() {
                     cmp.pending.push(OrderStep::Pair(x, y));
                 }
                 return self.advance_order_compare();
@@ -243,14 +290,14 @@ impl WorkerVm<'_, '_> {
             (String(a), String(b)) => self.string_entry(a).text.cmp(&self.string_entry(b).text),
             (Path(a), Path(b)) => self.path_entry(a).cmp(self.path_entry(b)),
             (Int(a), Int(b)) => a.cmp(&b),
-            _ => left
+            _ => l
                 .float()?
-                .partial_cmp(&right.float()?)
+                .partial_cmp(&r.float()?)
                 .ok_or("unordered numbers")?,
         };
         if ord != Ordering::Equal {
             let cmp = self.order_comparisons.pop().unwrap();
-            self.stack.push(Bool(apply_ordering(cmp.op, ord)));
+            self.stack.push(Value::Bool(apply_ordering(cmp.op, ord)));
             return Ok(());
         }
         self.advance_order_compare()
@@ -262,13 +309,14 @@ impl WorkerVm<'_, '_> {
             match next {
                 None => {
                     let cmp = self.order_comparisons.pop().unwrap();
-                    self.stack.push(Bool(apply_ordering(cmp.op, Ordering::Equal)));
+                    self.stack
+                        .push(Value::Bool(apply_ordering(cmp.op, Ordering::Equal)));
                     return Ok(());
                 }
                 Some(OrderStep::LenCmp(Ordering::Equal)) => continue,
                 Some(OrderStep::LenCmp(ord)) => {
                     let cmp = self.order_comparisons.pop().unwrap();
-                    self.stack.push(Bool(apply_ordering(cmp.op, ord)));
+                    self.stack.push(Value::Bool(apply_ordering(cmp.op, ord)));
                     return Ok(());
                 }
                 Some(OrderStep::Pair(a, b)) => {
@@ -292,7 +340,7 @@ fn apply_ordering(op: BinaryOp, order: Ordering) -> bool {
     }
 }
 
-impl Value {
+impl Kind {
     fn float(self) -> Result<f64> {
         match self {
             Int(i) => Ok(i as f64),

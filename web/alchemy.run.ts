@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
+import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 
 export default Alchemy.Stack(
@@ -9,10 +10,13 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    yield* Cloudflare.Website.StaticSite("Website", {
+    const site = yield* Cloudflare.Website.StaticSite("Website", {
       name: "nix-rs",
       main: "./src/worker.ts",
-      routes: [{ pattern: "osbyrne.me/nix-rs*", zoneName: "osbyrne.me" }],
+      routes: [
+        { pattern: "https://osbyrne.me/nix-rs", zoneName: "osbyrne.me" },
+        { pattern: "https://osbyrne.me/nix-rs/*", zoneName: "osbyrne.me" },
+      ],
       command: "bun run build",
       outdir: "dist",
       memo: {
@@ -30,6 +34,7 @@ export default Alchemy.Stack(
 
     return {
       url: "https://osbyrne.me/nix-rs",
+      routes: Output.map(site.routes, (routes) => routes.map(({ pattern }) => pattern)),
     };
   }),
 );

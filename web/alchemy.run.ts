@@ -23,10 +23,8 @@ export default Alchemy.Stack(
           : [],
       command: "bun run build",
       outdir: "dist",
-      memo: {
-        include: ["src/**", "public/**", "index.html", "package.json", "vite.config.ts"],
-        lockfile: true,
-      },
+      // Rebuild and read the asset manifest on every deploy so it reflects the mounted paths.
+      memo: false,
       dev: {
         command: "bun run dev",
       },

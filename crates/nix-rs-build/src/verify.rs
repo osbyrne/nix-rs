@@ -428,7 +428,7 @@ fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Never fall back to a check-then-rename that can overwrite a concurrent winner.
-fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<bool> {
+pub fn publish_atomic(staged: &Path, dest: &Path) -> BuildResult<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};

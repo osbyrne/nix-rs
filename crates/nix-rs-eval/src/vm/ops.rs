@@ -71,10 +71,14 @@ impl WorkerVm<'_, '_> {
                 self.push_list(items);
             }
             (Update, Set(a), Set(b)) => {
-                let (a,b) = (self.set_attrs(a), self.set_attrs(b));
-                if a.len() == 0 { self.stack.push(right); }
-                else if b.len() == 0 { self.stack.push(left); }
-                else { self.push_frozen(a.merge(b)); }
+                let (a, b) = (self.set_attrs(a), self.set_attrs(b));
+                if a.len() == 0 {
+                    self.stack.push(right);
+                } else if b.len() == 0 {
+                    self.stack.push(left);
+                } else {
+                    self.push_frozen(a.merge(b));
+                }
             }
             (Add, String(_), _) => {
                 self.stack.extend([left, right]);
@@ -192,7 +196,7 @@ impl WorkerVm<'_, '_> {
             (Set(i), Set(j)) => {
                 if let Some(&ty) = self.shared.heap.attrs(i).get("type") {
                     self.stack.push(ty);
-                    self.work.push(Task::CompareSetType(i,j,false));
+                    self.work.push(Task::CompareSetType(i, j, false));
                     return Ok(());
                 }
                 return self.compare_sets(i, j, false);
@@ -211,11 +215,11 @@ impl WorkerVm<'_, '_> {
         if drv && !right {
             if let Some(&ty) = self.set_attrs(b).get("type") {
                 self.stack.push(ty);
-                self.work.push(Task::CompareSetType(a,b,true));
+                self.work.push(Task::CompareSetType(a, b, true));
                 return Ok(());
             }
         }
-        self.compare_sets(a,b,drv && right)
+        self.compare_sets(a, b, drv && right)
     }
 
     fn compare_sets(&mut self, i: ArenaId, j: ArenaId, derivations: bool) -> Result<()> {
@@ -223,10 +227,15 @@ impl WorkerVm<'_, '_> {
         let sj = self.set_attrs(j);
         let test = self.comparisons.last_mut().unwrap();
         if let (true, Some(&x), Some(&y)) = (derivations, si.get("outPath"), sj.get("outPath")) {
-            test.enter(true,i,j)?;
-            test.pending.push(Pair::Visit(x,y));
+            test.enter(true, i, j)?;
+            test.pending.push(Pair::Visit(x, y));
         } else {
-            if !si.entries.iter().map(|x| x.0).eq(sj.entries.iter().map(|x| x.0)) {
+            if !si
+                .entries
+                .iter()
+                .map(|x| x.0)
+                .eq(sj.entries.iter().map(|x| x.0))
+            {
                 return self.finish_comparison(false);
             }
             test.enter(true, i, j)?;

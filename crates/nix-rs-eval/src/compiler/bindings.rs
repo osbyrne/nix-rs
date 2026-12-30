@@ -51,7 +51,8 @@ impl<'a> Fields<'a> {
                     self.named.iter().position(|x| x.0 == name)
                 } else {
                     if self.index.is_empty() {
-                        self.index.extend(self.named.iter().enumerate().map(|(i,x)| (x.0,i)));
+                        self.index
+                            .extend(self.named.iter().enumerate().map(|(i, x)| (x.0, i)));
                     }
                     self.index.get(&name).copied()
                 };
@@ -64,7 +65,9 @@ impl<'a> Fields<'a> {
                     };
                     first.parts.extend(next.parts);
                 } else {
-                    if !self.index.is_empty() { self.index.insert(name, self.named.len()); }
+                    if !self.index.is_empty() {
+                        self.index.insert(name, self.named.len());
+                    }
                     self.named.push((name, span, value));
                 }
             }
@@ -117,9 +120,7 @@ impl<'a> Compiler<'a> {
             };
             for &binding in bindings {
                 match binding {
-                    Binding::Assign { path, value } => {
-                        self.assign(&mut fields, &ast[path], value)
-                    }
+                    Binding::Assign { path, value } => self.assign(&mut fields, &ast[path], value),
                     Binding::Inherit { from, names } => {
                         // One shared lazy source, evaluated in the new scope.
                         let source = from.map(|id| {

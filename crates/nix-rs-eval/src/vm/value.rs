@@ -60,7 +60,8 @@ impl Value {
         Self::tagged(0x7ff5, (1 << 47) | sym.string().0)
     }
     pub(super) fn as_symbol(self) -> Option<super::SymId> {
-        (self.0 >> 47 == (0x7ff5 << 1 | 1)).then(|| super::SymId::new(ArenaId(self.0 & (MASK >> 1))))
+        (self.0 >> 47 == (0x7ff5 << 1 | 1))
+            .then(|| super::SymId::new(ArenaId(self.0 & (MASK >> 1))))
     }
     pub(super) fn Path(id: ArenaId) -> Self {
         Self::tagged(0x7ff6, id.0)
@@ -76,6 +77,10 @@ impl Value {
     }
     pub(super) fn Thunk(id: ArenaId) -> Self {
         Self::tagged(0x7ffa, id.0)
+    }
+    #[inline]
+    pub(super) fn as_thunk(self) -> Option<ArenaId> {
+        (self.0 >> 48 == 0x7ffa).then_some(ArenaId(self.0 & MASK))
     }
     pub(super) fn With(id: ArenaId) -> Self {
         Self::tagged(0x7ffb, id.0)

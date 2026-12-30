@@ -265,16 +265,23 @@ impl WorkerVm<'_, '_> {
                 let val = self.pop();
                 let key = self.states[id].drv_builds().pending_key.take().unwrap();
                 if val != Value::Null {
-                    self.states[id].drv_builds().structured_filtered.insert(key, val);
+                    self.states[id]
+                        .drv_builds()
+                        .structured_filtered
+                        .insert(key, val);
                 }
                 self.drv_next_structured_filter(id);
             }
             DrvPhase::GotStructuredJson => {
                 let rendered = self.renders.pop().unwrap();
-                self.states[id].drv_builds()
+                self.states[id]
+                    .drv_builds()
                     .env
                     .insert(b"__json".to_vec(), rendered.text.into_bytes());
-                self.states[id].drv_builds().context.extend_from(&rendered.context);
+                self.states[id]
+                    .drv_builds()
+                    .context
+                    .extend_from(&rendered.context);
                 self.drv_finalize(id)?;
             }
             DrvPhase::EnvCheckNull => {
@@ -293,7 +300,8 @@ impl WorkerVm<'_, '_> {
                 let val = self.pop();
                 let s = self.nix_string(val)?.clone();
                 let key = self.states[id].drv_builds().pending_key.take().unwrap();
-                self.states[id].drv_builds()
+                self.states[id]
+                    .drv_builds()
                     .env
                     .insert(key.as_bytes().to_vec(), s.text.as_bytes().to_vec());
                 self.states[id].drv_builds().context.extend_from(&s.context);
@@ -433,7 +441,8 @@ impl WorkerVm<'_, '_> {
                 .set_attrs(attrs)
                 .iter()
                 .filter(|(k, _)| {
-                    !matches!(k.as_ref(), "args" | "__structuredAttrs" | "__ignoreNulls")
+                    // Explicit false is an ordinary empty environment entry.
+                    !matches!(k.as_ref(), "args" | "__ignoreNulls")
                 })
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
@@ -477,7 +486,10 @@ impl WorkerVm<'_, '_> {
         Ok(())
     }
 
-    fn load_drv(heap: &super::SharedHeap, path: &StorePath) -> std::result::Result<Derivation, String> {
+    fn load_drv(
+        heap: &super::SharedHeap,
+        path: &StorePath,
+    ) -> std::result::Result<Derivation, String> {
         if let Some(drv) = heap.derivations.read().unwrap().get(path) {
             return Ok(drv.clone());
         }
@@ -487,7 +499,9 @@ impl WorkerVm<'_, '_> {
     }
 
     fn drv_finalize(&mut self, id: usize) -> Result<()> {
-        let super::BuiltinFrame::DrvBuild(build) = &self.states[id] else { unreachable!() };
+        let super::BuiltinFrame::DrvBuild(build) = &self.states[id] else {
+            unreachable!()
+        };
         let mut drv = Derivation {
             outputs: BTreeMap::new(),
             input_drvs: BTreeMap::new(),
@@ -558,9 +572,8 @@ impl WorkerVm<'_, '_> {
                 None => None,
             };
             let hash = Hash::parse_nix(algo_hint, output_hash_str)?;
-            let out_path =
-                make_fixed_output_path(DEFAULT_STORE_DIR, &name, ingestion, &hash)
-                    .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
+            let out_path = make_fixed_output_path(DEFAULT_STORE_DIR, &name, ingestion, &hash)
+                .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
             drv.outputs.insert(
                 "out".into(),
                 DrvOutput::fixed(
@@ -577,7 +590,9 @@ impl WorkerVm<'_, '_> {
                 drv.outputs.insert(o.clone(), DrvOutput::Deferred);
                 drv.env.insert(o.as_bytes().to_vec(), Vec::new());
             }
-            let modulo = drv.hash_modulo_with_cache(true, &mut self.drv_hashes, |p| Self::load_drv(&self.shared.heap, p))?;
+            let modulo = drv.hash_modulo_with_cache(true, &mut self.drv_hashes, |p| {
+                Self::load_drv(&self.shared.heap, p)
+            })?;
             let HashModulo::Regular(hash) = modulo else {
                 return Err("cannot compute output paths for deferred derivation".into());
             };
@@ -587,13 +602,9 @@ impl WorkerVm<'_, '_> {
                 } else {
                     format!("{name}-{o}")
                 };
-                let out_path = make_store_path(
-                    DEFAULT_STORE_DIR,
-                    &format!("output:{o}"),
-                    &hash,
-                    &out_name,
-                )
-                .map_err(|e| format!("invalid derivation output path '{out_name}': {e}"))?;
+                let out_path =
+                    make_store_path(DEFAULT_STORE_DIR, &format!("output:{o}"), &hash, &out_name)
+                        .map_err(|e| format!("invalid derivation output path '{out_name}': {e}"))?;
                 drv.outputs
                     .insert(o.clone(), DrvOutput::InputAddressed(out_path.clone()));
                 drv.env
@@ -609,9 +620,8 @@ impl WorkerVm<'_, '_> {
             .chain(drv.input_drvs.keys())
             .cloned()
             .collect();
-        let drv_path =
-            make_text_path(DEFAULT_STORE_DIR, &format!("{name}.drv"), &aterm, &refs)
-                .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
+        let drv_path = make_text_path(DEFAULT_STORE_DIR, &format!("{name}.drv"), &aterm, &refs)
+            .map_err(|e| format!("invalid derivation name '{name}': {e}"))?;
 
         self.shared
             .heap
@@ -643,11 +653,12 @@ impl WorkerVm<'_, '_> {
     pub(super) fn start_derivation_wrapper(&mut self, drv_attrs: ArenaId) -> Result<()> {
         if let Some(&outputs_val) = self.set_attrs(drv_attrs).get("outputs") {
             let id = self.states.len();
-            self.states.push(super::BuiltinFrame::DrvWrapperState(DrvWrapperState {
-                drv_attrs,
-                list: None,
-                outputs: Vec::new(),
-            }));
+            self.states
+                .push(super::BuiltinFrame::DrvWrapperState(DrvWrapperState {
+                    drv_attrs,
+                    list: None,
+                    outputs: Vec::new(),
+                }));
             self.work.push(Task::EndBuiltin);
             self.stack.push(outputs_val);
             self.work.push(Task::DrvWrapperOutputs(id));
@@ -701,39 +712,41 @@ impl WorkerVm<'_, '_> {
         let drv_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, drv_path_key));
         let type_str = self.alloc_string(NixString::plain("derivation"));
 
-        let set_ids = self.shared.heap.sets.push_n_cyclic(
-            self.worker_id,
-            outputs.len(),
-            |set_ids| {
-                let all_values: Vec<Value> = set_ids.iter().map(|&sid| Value::Set(sid)).collect();
-                let all_list = Value::List(self.alloc_list(all_values));
+        let set_ids =
+            self.shared
+                .heap
+                .sets
+                .push_n_cyclic(self.worker_id, outputs.len(), |set_ids| {
+                    let all_values: Vec<Value> =
+                        set_ids.iter().map(|&sid| Value::Set(sid)).collect();
+                    let all_list = Value::List(self.alloc_list(all_values));
 
-                let mut common = self.set_attrs(drv_attrs).to_builder();
-                // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
-                let mut seen = BTreeSet::new();
-                for (out_name, &sid) in outputs.iter().zip(set_ids) {
-                    if seen.insert(out_name.as_str()) {
-                        common.insert(out_name.clone().into(), Value::Set(sid));
+                    let mut common = self.set_attrs(drv_attrs).to_builder();
+                    // Match Nix's `listToAttrs outputsList`: first occurrence wins if duplicate.
+                    let mut seen = BTreeSet::new();
+                    for (out_name, &sid) in outputs.iter().zip(set_ids) {
+                        if seen.insert(out_name.as_str()) {
+                            common.insert(out_name.clone().into(), Value::Set(sid));
+                        }
                     }
-                }
-                common.insert("all".into(), all_list);
-                common.insert("drvAttrs".into(), Value::Set(drv_attrs));
+                    common.insert("all".into(), all_list);
+                    common.insert("drvAttrs".into(), Value::Set(drv_attrs));
 
-                outputs
-                    .iter()
-                    .map(|out_name| {
-                        let mut set = common.clone();
-                        let out_key = self.alloc_string(NixString::plain(out_name.as_str()));
-                        let out_path_thunk = self.thunk(ThunkExpr::Select(strict_thunk, out_key));
-                        set.insert("outPath".into(), out_path_thunk);
-                        set.insert("drvPath".into(), drv_path_thunk);
-                        set.insert("type".into(), Value::String(type_str));
-                        set.insert("outputName".into(), Value::String(out_key));
-                        self.shared.heap.freeze(self.worker_id, set)
-                    })
-                    .collect()
-            },
-        );
+                    outputs
+                        .iter()
+                        .map(|out_name| {
+                            let mut set = common.clone();
+                            let out_key = self.alloc_string(NixString::plain(out_name.as_str()));
+                            let out_path_thunk =
+                                self.thunk(ThunkExpr::Select(strict_thunk, out_key));
+                            set.insert("outPath".into(), out_path_thunk);
+                            set.insert("drvPath".into(), drv_path_thunk);
+                            set.insert("type".into(), Value::String(type_str));
+                            set.insert("outputName".into(), Value::String(out_key));
+                            self.shared.heap.freeze(self.worker_id, set)
+                        })
+                        .collect()
+                });
         self.stack.push(Value::Set(set_ids[0]));
         Ok(())
     }

@@ -11,10 +11,11 @@ use super::{
     context::{clean_path, NixString, StringContext},
     heap::{ArenaId, ThunkExpr},
     regex::{CompiledRegex, SplitPart},
+    resolve_path_constants,
     search_path::{find_file, SearchPathEntry},
     toml::{parse_toml, TomlValue},
-    resolve_path_constants, AttrBuilder, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result,
-    Task, Value, WorkerVm,
+    AttrBuilder, Closure, CoerceMode, EvalError, Module, ProgramStorage, Result, Task, Value,
+    WorkerVm,
 };
 use crate::{compile, parser::parse_file};
 use nix_rs_core::{hash::HashAlgorithm, Hash};
@@ -180,10 +181,17 @@ pub(super) struct ToXmlState {
 impl WorkerVm<'_, '_> {
     // Per-worker capture buffers require no synchronization and are reused
     // for every subsequent invocation of the same pattern and mode.
-    pub(super) fn compile_regex(&mut self, pattern: &str, anchored: bool) -> Result<&mut CompiledRegex> {
+    pub(super) fn compile_regex(
+        &mut self,
+        pattern: &str,
+        anchored: bool,
+    ) -> Result<&mut CompiledRegex> {
         let cache = &mut self.regex_cache[anchored as usize];
         if !cache.contains_key(pattern) {
-            cache.insert(pattern.to_owned(), CompiledRegex::compile(pattern, anchored)?);
+            cache.insert(
+                pattern.to_owned(),
+                CompiledRegex::compile(pattern, anchored)?,
+            );
         }
         Ok(cache.get_mut(pattern).unwrap())
     }
@@ -220,10 +228,15 @@ impl WorkerVm<'_, '_> {
         let program_id = match program_id {
             Some(id) => id,
             None => {
-                let source = self.read_source(&canon)
-                    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other)).map_err(|e| {
-                    EvalError::fatal(format!("cannot read imported file '{}': {e}", canon.display()))
-                })?;
+                let source = self
+                    .read_source(&canon)
+                    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+                    .map_err(|e| {
+                        EvalError::fatal(format!(
+                            "cannot read imported file '{}': {e}",
+                            canon.display()
+                        ))
+                    })?;
                 let ast = parse_file(&source).map_err(|e| {
                     EvalError::fatal(format!("syntax error in '{}': {e}", canon.display()))
                 })?;
@@ -233,13 +246,17 @@ impl WorkerVm<'_, '_> {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("/"));
                 let source_name: Arc<str> = canon.to_string_lossy().into_owned().into();
-                let string_ids = program.strings.iter().map(|s| self.shared.heap.intern_with(self.worker_id,s,||s.clone())).collect();
-                let path_constants = resolve_path_constants(
-                    &self.shared.heap,
-                    self.worker_id,
-                    &base_dir,
-                    &program,
-                );
+                let string_ids = program
+                    .strings
+                    .iter()
+                    .map(|s| {
+                        self.shared
+                            .heap
+                            .intern_with(self.worker_id, s, || s.clone())
+                    })
+                    .collect();
+                let path_constants =
+                    resolve_path_constants(&self.shared.heap, self.worker_id, &base_dir, &program);
                 let module = Module {
                     program: ProgramStorage::Owned(program),
                     base_dir,
@@ -267,7 +284,7 @@ impl WorkerVm<'_, '_> {
                 program: program_id,
                 chunk: 0,
                 captures: ArenaId::from_shard0(0),
-                scope: std::num::NonZeroU64::new(scope_set.0+1),
+                scope: std::num::NonZeroU64::new(scope_set.0 + 1),
             };
             self.enter(closure);
         } else {
@@ -435,7 +452,8 @@ impl WorkerVm<'_, '_> {
             let list = self.states[id].group_bys().list;
             let idx = self.states[id].group_bys().index;
             let elem = self.list_items(list)[idx];
-            self.states[id].group_bys()
+            self.states[id]
+                .group_bys()
                 .groups
                 .entry(key)
                 .or_default()
@@ -505,7 +523,8 @@ impl WorkerVm<'_, '_> {
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
             for (k, v) in entries {
-                self.states[id].zip_attrs()
+                self.states[id]
+                    .zip_attrs()
                     .grouped
                     .entry(k)
                     .or_default()
@@ -605,7 +624,8 @@ impl WorkerVm<'_, '_> {
                 if from.len() >= 8 && s.len() >= 256 && from.iter().all(|p| !p.is_empty()) {
                     if let Ok(ac) = aho_corasick::AhoCorasick::builder()
                         .match_kind(aho_corasick::MatchKind::LeftmostFirst)
-                        .build(from.iter().map(|p| p.as_bytes())) {
+                        .build(from.iter().map(|p| p.as_bytes()))
+                    {
                         let mut start = 0;
                         for m in ac.find_iter(bytes) {
                             out.push_str(&s[start..m.start()]);
@@ -615,23 +635,30 @@ impl WorkerVm<'_, '_> {
                             start = m.end();
                         }
                         out.push_str(&s[start..]);
-                        self.push_nix_string(NixString::with_context(out,ctx));
+                        self.push_nix_string(NixString::with_context(out, ctx));
                         return Ok(());
                     }
                 }
                 let mut starts = [false; 256];
                 let mut empty = false;
                 for pat in &from {
-                    if let Some(&b) = pat.as_bytes().first() { starts[b as usize] = true; }
-                    else { empty = true; }
+                    if let Some(&b) = pat.as_bytes().first() {
+                        starts[b as usize] = true;
+                    } else {
+                        empty = true;
+                    }
                 }
                 let mut p = 0usize;
                 while p <= bytes.len() {
                     if !empty {
                         let first = p;
-                        while p < bytes.len() && !starts[bytes[p] as usize] { p += 1; }
+                        while p < bytes.len() && !starts[bytes[p] as usize] {
+                            p += 1;
+                        }
                         out.push_str(&s[first..p]);
-                        if p == bytes.len() { break; }
+                        if p == bytes.len() {
+                            break;
+                        }
                     }
                     let matched = from.iter().position(|pat| s[p..].starts_with(pat.as_ref()));
                     if let Some(idx) = matched {
@@ -845,9 +872,7 @@ impl WorkerVm<'_, '_> {
                         return Ok(());
                     }
                     let Kind::List(list_id) = self.pop().kind(&self.shared.heap) else {
-                        return Err(
-                            "operator of builtins.genericClosure must return a list".into(),
-                        );
+                        return Err("operator of builtins.genericClosure must return a list".into());
                     };
                     let next_items = self.list_items(list_id).to_vec();
                     self.states[id].generic_closures().queue.extend(next_items);
@@ -891,14 +916,23 @@ impl WorkerVm<'_, '_> {
                 let path_str = match val.kind(&self.shared.heap) {
                     Kind::String(sid) => self.string_entry(sid).text.to_string(),
                     Kind::Path(pid) => self.path_entry(pid).to_string_lossy().into_owned(),
-                    _ => return Err("attribute 'path' in builtins.findFile must be a string or path".into()),
+                    _ => {
+                        return Err(
+                            "attribute 'path' in builtins.findFile must be a string or path".into(),
+                        )
+                    }
                 };
                 let entry = SearchPathEntry {
                     prefix: std::mem::take(&mut self.states[id].find_files().current_prefix),
                     path: path_str,
                 };
                 let lookup = self.states[id].find_files().lookup.clone();
-                if let Ok(found) = find_file(&self.shared.registry, &[entry], &self.shared.root_base_dir, &lookup) {
+                if let Ok(found) = find_file(
+                    &self.shared.registry,
+                    &[entry],
+                    &self.shared.root_base_dir,
+                    &lookup,
+                ) {
                     self.push_path(found);
                     return Ok(());
                 }
@@ -970,10 +1004,10 @@ impl WorkerVm<'_, '_> {
                     "nix32" | "base32" => parsed.to_base32(),
                     "base64" => parsed.to_base64(),
                     other => {
-                        return Err(
-                            format!("unsupported hash format '{other}' in builtins.convertHash")
-                                .into(),
+                        return Err(format!(
+                            "unsupported hash format '{other}' in builtins.convertHash"
                         )
+                        .into())
                     }
                 };
                 self.push_string(rendered);
@@ -1193,8 +1227,9 @@ impl WorkerVm<'_, '_> {
                     let mut gvals = Vec::with_capacity(groups.len());
                     for g in groups {
                         match g {
-                            Some(s) => gvals
-                                .push(Value::String(self.alloc_string(NixString::plain(s)))),
+                            Some(s) => {
+                                gvals.push(Value::String(self.alloc_string(NixString::plain(s))))
+                            }
                             None => gvals.push(Value::Null),
                         }
                     }

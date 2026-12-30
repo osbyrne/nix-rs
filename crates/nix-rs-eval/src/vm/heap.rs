@@ -32,8 +32,8 @@ const INDEX_MASK: u64 = (1u64 << INDEX_BITS) - 1;
 
 /// Compact handle into a [ShardedArena]: top bits store the owning shard,
 /// bottom 34 bits store the monotonic per-shard index.
-/// Shard 0 indices equal their raw integer value, preserving direct lookup
-/// for pre-loaded `Program::strings` symbols.
+/// Six shard bits leave a 40-bit handle, so partial applications can
+/// carry an additional eight-bit builtin discriminant inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ArenaId(pub(super) u64);
 

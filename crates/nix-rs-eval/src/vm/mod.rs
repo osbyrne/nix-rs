@@ -354,6 +354,7 @@ enum Task {
     Builtin(Builtin),
     Coerce(CoerceMode),
     CoercePath,
+    AddPath(bool),
     DiscardContext,
     Stringify(Value, CoerceMode),
     Throw,
@@ -459,7 +460,7 @@ struct SharedState<'env> {
     globals: ArenaId,
     name_key: SymId,
     value_key: SymId,
-    file_types: [Value;4],
+    file_types: [Value; 4],
     pool: WorkStealingPool,
 }
 
@@ -529,9 +530,10 @@ impl<'env> SharedState<'env> {
             root_base_dir,
             impure: config.impure,
             nix_path: config.nix_path.clone(),
-            name_key: heap.intern(0,"name"),
-            value_key: heap.intern(0,"value"),
-            file_types: ["regular","directory","symlink","unknown"].map(|s| Value::symbol(heap.intern(0,s))),
+            name_key: heap.intern(0, "name"),
+            value_key: heap.intern(0, "value"),
+            file_types: ["regular", "directory", "symlink", "unknown"]
+                .map(|s| Value::symbol(heap.intern(0, s))),
             heap,
             globals,
             pool: WorkStealingPool::new(num_workers),
@@ -1082,10 +1084,15 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
 
     // Suspend the consumer if needed. The thunk's result goes above all
     // existing operands, even when the requested slot isn't the top one.
+    #[inline]
     fn ready(&mut self, slot: usize, resume: Task) -> Result<bool> {
-        let Kind::Thunk(id) = self.stack[slot].kind(&self.shared.heap) else {
+        let Some(id) = self.stack[slot].as_thunk() else {
             return Ok(true);
         };
+        self.force_slot(slot, id, resume)
+    }
+
+    fn force_slot(&mut self, slot: usize, id: ArenaId, resume: Task) -> Result<bool> {
         match self.shared.heap.thunks.get(id).try_claim(self.worker_id) {
             ClaimResult::Evaluated(value) => {
                 self.stack[slot] = value;
@@ -1150,7 +1157,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
     /// Any error fails ONLY thunks claimed during this sub-execution and restores
     /// all worker state stacks cleanly.
     pub(super) fn eval_value_to_whnf(&mut self, value: Value) -> Result<Value> {
-        let Kind::Thunk(id) = value.kind(&self.shared.heap) else {
+        let Some(id) = value.as_thunk() else {
             return Ok(value);
         };
         if let Some(done) = self.shared.heap.thunks.get(id).try_read_finished() {
@@ -1313,6 +1320,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                 self.deep_seen.pop();
             }
             Task::Call => return self.call(),
+            Task::AddPath(named) => return self.add_path(named),
             Task::Apply(arg) => {
                 self.stack.push(arg);
                 self.work.push(Task::Call);
@@ -1394,7 +1402,7 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
             Task::ToXmlStep(id) => return self.to_xml_step(id),
             Task::ToXmlValue(id) => return self.to_xml_value(id),
             _ if !self.ready(self.stack.len() - 1, task)? => {}
-            Task::CompareSetType(a,b,right) => return self.compare_set_type(a,b,right),
+            Task::CompareSetType(a, b, right) => return self.compare_set_type(a, b, right),
             Task::Memoize(id, slot) => {
                 // Force through chains of aliases before clearing a blackhole.
                 let result = self.pop();
@@ -1606,7 +1614,8 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     });
                 }
                 Text => {
-                    self.stack.push(Value::symbol(module.string_ids[op.arg() as usize]));
+                    self.stack
+                        .push(Value::symbol(module.string_ids[op.arg() as usize]));
                 }
                 Bool => self.stack.push(Value::Bool(op.arg() != 0)),
                 CurrentPosition => {
@@ -1677,7 +1686,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     };
                     let name_id = module.string_ids[op.arg() as usize];
                     let mark = self.work.len();
-                    self.lookup(name_id, frame.closure.scope.map(|id| ArenaId(id.get()-1)), chain)?;
+                    self.lookup(
+                        name_id,
+                        frame.closure.scope.map(|id| ArenaId(id.get() - 1)),
+                        chain,
+                    )?;
                     if self.work.len() > mark {
                         self.work.insert(mark, Task::Run(frame));
                         return Ok(());
@@ -1781,7 +1794,11 @@ impl<'scope, 'env> WorkerVm<'scope, 'env> {
                     let base = self.pop();
                     let name = self.string_no_context(key)?;
                     let found = match base.kind(&self.shared.heap) {
-                        Kind::Set(id) => self.set_attrs(id).get(name).copied(),
+                        Kind::Set(id) => match key.as_symbol() {
+                            Some(k) => self.set_attrs(id).get_sym(k),
+                            None => self.set_attrs(id).get(name),
+                        }
+                        .copied(),
                         _ => None,
                     };
                     match op.opcode() {

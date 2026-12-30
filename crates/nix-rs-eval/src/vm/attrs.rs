@@ -88,7 +88,8 @@ impl SharedHeap {
         &self.strings.get(sym.string()).text
     }
     pub(super) fn freeze(&self, worker: usize, set: AttrBuilder) -> Attrs {
-        let mut entries: Vec<_> = set.into_iter()
+        let mut entries: Vec<_> = set
+            .into_iter()
             .map(|(name, v)| (self.intern_with(worker, &name, || name.clone()), v))
             .collect();
         entries.sort_unstable_by_key(|x| x.0);
@@ -99,8 +100,10 @@ impl SharedHeap {
         let bucket = &table.buckets[table.hash.hash_one(name) as usize & (table.buckets.len() - 1)];
         let mut cur = bucket.load(Memory::Acquire);
         while cur != 0 {
-            let &(sym,next) = table.links.get(ArenaId(cur-1));
-            if &**self.name(sym) == name { return Some(sym); }
+            let &(sym, next) = table.links.get(ArenaId(cur - 1));
+            if &**self.name(sym) == name {
+                return Some(sym);
+            }
             cur = next;
         }
         None
@@ -127,7 +130,11 @@ impl<'a> AttrView<'a> {
     }
     pub(super) fn get(self, name: &str) -> Option<&'a Value> {
         if self.len() <= 4 {
-            return self.entries.iter().find(|x| &**self.heap.name(x.0) == name).map(|x| &x.1);
+            return self
+                .entries
+                .iter()
+                .find(|x| &**self.heap.name(x.0) == name)
+                .map(|x| &x.1);
         }
         self.get_sym(self.heap.find(name)?)
     }
@@ -144,13 +151,15 @@ impl<'a> AttrView<'a> {
     }
     pub(super) fn lexical(self) -> Vec<&'a (SymId, Value)> {
         let mut out: Vec<_> = self.entries.iter().collect();
-        out.sort_unstable_by(|a,b| self.heap.name(a.0).cmp(self.heap.name(b.0)));
+        out.sort_unstable_by(|a, b| self.heap.name(a.0).cmp(self.heap.name(b.0)));
         out
     }
     pub(super) fn iter(
         self,
     ) -> impl DoubleEndedIterator<Item = (&'a Arc<str>, &'a Value)> + ExactSizeIterator {
-        self.lexical().into_iter().map(move |(k, v)| (self.heap.name(*k), v))
+        self.lexical()
+            .into_iter()
+            .map(move |(k, v)| (self.heap.name(*k), v))
     }
     pub(super) fn keys(self) -> impl DoubleEndedIterator<Item = &'a Arc<str>> {
         self.iter().map(|(k, _)| k)

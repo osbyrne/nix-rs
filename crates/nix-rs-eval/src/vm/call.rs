@@ -132,6 +132,7 @@ pub(super) enum Builtin {
     StorePath,
     ToXml,
     FlakeSource,
+    AddPath,
 }
 
 use Builtin::*;
@@ -238,6 +239,7 @@ pub(super) const BUILTINS: &[(Builtin, &str, usize, bool)] = &[
     (StorePath, "storePath", 1, false),
     (ToXml, "toXML", 1, false),
     (FlakeSource, "flakeSource", 1, false),
+    (AddPath, "path", 1, false),
 ];
 
 impl Builtin {
@@ -266,9 +268,7 @@ pub(super) fn build_globals(
     let nix_version = heap.strings.push(0, NixString::plain("2.36.1"));
     let mut nix_path_items = Vec::with_capacity(nix_path.len());
     for entry in nix_path {
-        let p_id = heap
-            .strings
-            .push(0, NixString::plain(entry.path.as_str()));
+        let p_id = heap.strings.push(0, NixString::plain(entry.path.as_str()));
         let pref_id = heap
             .strings
             .push(0, NixString::plain(entry.prefix.as_str()));
@@ -403,7 +403,9 @@ impl WorkerVm<'_, '_> {
                     let mut matched = 0;
                     for (i, formal) in formals.iter().enumerate() {
                         let name = module.program().string(formal.name());
-                        if let Some(value) = attrs.get_sym(module.string_ids[formal.name().0 as usize]) {
+                        if let Some(value) =
+                            attrs.get_sym(module.string_ids[formal.name().0 as usize])
+                        {
                             self.locals[base + 1 + i] = *value;
                             matched += 1;
                         } else if !formal.optional() {
@@ -475,6 +477,28 @@ impl WorkerVm<'_, '_> {
                     self.flake_source(&request)?;
                 }
             }
+            AddPath => {
+                if !self.ready(n - 1, Task::Builtin(b))? {
+                    return Ok(());
+                }
+                let set = self.pop().set()?;
+                let attrs = self.set_attrs(set);
+                for key in attrs.keys() {
+                    if !matches!(&**key, "name" | "path" | "recursive") {
+                        return Err(format!("unsupported builtins.path argument '{key}'").into());
+                    }
+                }
+                let path = *attrs.get("path").ok_or("missing path in builtins.path")?;
+                let name = attrs.get("name");
+                if let Some(&v) = name {
+                    self.stack.push(v);
+                }
+                self.stack
+                    .push(attrs.get("recursive").copied().unwrap_or(Value::Bool(true)));
+                self.stack.push(path);
+                self.work.push(Task::AddPath(name.is_some()));
+                self.work.push(Task::CoercePath);
+            }
             // === Arity 1 ===
             ToString | Throw | Abort => {
                 if !self.ready(n - 1, Task::Builtin(b))? {
@@ -513,7 +537,8 @@ impl WorkerVm<'_, '_> {
                     Tail => {
                         let lists = &self.shared.heap.lists;
                         let tail = lists.get(id).tail().ok_or("tail of empty list")?;
-                        self.stack.push(Value::List(lists.push(self.worker_id, tail)));
+                        self.stack
+                            .push(Value::List(lists.push(self.worker_id, tail)));
                     }
                     _ => unreachable!(),
                 }
@@ -523,7 +548,12 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let set = self.pop().set()?;
-                let items = self.set_attrs(set).lexical().into_iter().map(|(k,_)| Value::symbol(*k)).collect();
+                let items = self
+                    .set_attrs(set)
+                    .lexical()
+                    .into_iter()
+                    .map(|(k, _)| Value::symbol(*k))
+                    .collect();
                 self.push_list(items);
             }
             AttrValues => {
@@ -544,11 +574,12 @@ impl WorkerVm<'_, '_> {
                 let items = self.list_items(list);
                 self.pre_force_parallel_values(items, 64, BatchKind::ForceListToAttrs);
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
-                    list,
-                    index: 0,
-                    attrs: Vec::with_capacity(items.len()),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ListToAttrsState(ListToAttrsState {
+                        list,
+                        index: 0,
+                        attrs: Vec::with_capacity(items.len()),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ListToAttrsElem(id));
             }
@@ -562,11 +593,12 @@ impl WorkerVm<'_, '_> {
                 let items = self.list_items(list).to_vec();
                 self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ConcatListsState(ConcatListsState {
-                    list,
-                    index: 0,
-                    items: Vec::new(),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ConcatListsState(ConcatListsState {
+                        list,
+                        index: 0,
+                        items: Vec::new(),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ConcatListsStep(id));
             }
@@ -597,12 +629,13 @@ impl WorkerVm<'_, '_> {
             ToXml => {
                 let value = self.pop();
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ToXmlState(ToXmlState {
-                    out: "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n".to_owned(),
-                    context: StringContext::default(),
-                    pending: vec![XmlEvent::Value(value)],
-                    seen: HashSet::new(),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ToXmlState(ToXmlState {
+                        out: "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n".to_owned(),
+                        context: StringContext::default(),
+                        pending: vec![XmlEvent::Value(value)],
+                        seen: HashSet::new(),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ToXmlStep(id));
             }
@@ -657,16 +690,24 @@ impl WorkerVm<'_, '_> {
                                         format!("error reading '{}': {e}", path.display())
                                     })?;
                                     let name = entry.file_name().into_string().map_err(|_| {
-                                        format!(
-                                            "non-UTF-8 directory entry in '{}'",
-                                            path.display()
-                                        )
+                                        format!("non-UTF-8 directory entry in '{}'", path.display())
                                     })?;
                                     let ft = entry
                                         .file_type()
                                         .map_err(|e| format!("cannot stat '{name}': {e}"))?;
-                                    let kind = if ft.is_file() {0} else if ft.is_dir() {1} else if ft.is_symlink() {2} else {3};
-                                    attrs.push((self.shared.heap.intern(self.worker_id, &name), self.shared.file_types[kind]));
+                                    let kind = if ft.is_file() {
+                                        0
+                                    } else if ft.is_dir() {
+                                        1
+                                    } else if ft.is_symlink() {
+                                        2
+                                    } else {
+                                        3
+                                    };
+                                    attrs.push((
+                                        self.shared.heap.intern(self.worker_id, &name),
+                                        self.shared.file_types[kind],
+                                    ));
                                 }
                                 attrs.sort_unstable_by_key(|x| x.0);
                                 self.push_frozen(attrs.into_boxed_slice());
@@ -849,7 +890,9 @@ impl WorkerVm<'_, '_> {
                     IsPath => matches!(v.kind(&self.shared.heap), Kind::Path(_)),
                     IsList => matches!(v.kind(&self.shared.heap), Kind::List(_)),
                     IsAttrs => matches!(v.kind(&self.shared.heap), Kind::Set(_)),
-                    IsFunction => matches!(v.kind(&self.shared.heap), Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..)
+                    IsFunction => matches!(
+                        v.kind(&self.shared.heap),
+                        Kind::Closure(_) | Kind::Builtin(_) | Kind::Partial(..)
                     ),
                     _ => unreachable!(),
                 };
@@ -962,17 +1005,19 @@ impl WorkerVm<'_, '_> {
                     .get("operator")
                     .ok_or("attribute 'operator' missing in builtins.genericClosure")?;
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::GenericClosureState(GenericClosureState {
-                    operator,
-                    queue: VecDeque::new(),
-                    seen_ints: HashSet::new(),
-                    seen_strings: HashSet::new(),
-                    seen_other: Vec::new(),
-                    out: Vec::new(),
-                    phase: ClosurePhase::GotStartSet,
-                    current_item: Value::Null,
-                    current_key: Value::Null,
-                }));
+                self.states.push(super::BuiltinFrame::GenericClosureState(
+                    GenericClosureState {
+                        operator,
+                        queue: VecDeque::new(),
+                        seen_ints: HashSet::new(),
+                        seen_strings: HashSet::new(),
+                        seen_other: Vec::new(),
+                        out: Vec::new(),
+                        phase: ClosurePhase::GotStartSet,
+                        current_item: Value::Null,
+                        current_key: Value::Null,
+                    },
+                ));
                 self.work.push(Task::EndBuiltin);
                 self.stack.push(start_set);
                 self.work.push(Task::GenericClosureStep(id));
@@ -1020,12 +1065,13 @@ impl WorkerVm<'_, '_> {
                     .get("hash")
                     .ok_or("attribute 'hash' missing in builtins.convertHash")?;
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ConvertHashState(ConvertHashState {
-                    attrs: set,
-                    phase: ConvertHashPhase::GotHash,
-                    hash_str: String::new(),
-                    algo: None,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ConvertHashState(ConvertHashState {
+                        attrs: set,
+                        phase: ConvertHashPhase::GotHash,
+                        hash_str: String::new(),
+                        algo: None,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.stack.push(hash_val);
                 self.work.push(Task::ConvertHashStep(id));
@@ -1075,14 +1121,15 @@ impl WorkerVm<'_, '_> {
                 }
                 let first = self.list_items(list)[0];
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::FindFileState(FindFileState {
-                    list,
-                    index: 0,
-                    lookup,
-                    phase: FindFilePhase::EntrySet,
-                    current_set: ArenaId::from_shard0(0),
-                    current_prefix: String::new(),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::FindFileState(FindFileState {
+                        list,
+                        index: 0,
+                        lookup,
+                        phase: FindFilePhase::EntrySet,
+                        current_set: ArenaId::from_shard0(0),
+                        current_prefix: String::new(),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.stack.push(first);
                 self.work.push(Task::FindFileStep(id));
@@ -1195,13 +1242,14 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ConcatMapState(ConcatMapState {
-                    f,
-                    list,
-                    index: 0,
-                    out: Vec::new(),
-                    awaiting_list: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ConcatMapState(ConcatMapState {
+                        f,
+                        list,
+                        index: 0,
+                        out: Vec::new(),
+                        awaiting_list: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ConcatMapStep(id));
             }
@@ -1220,13 +1268,14 @@ impl WorkerVm<'_, '_> {
                     return Ok(());
                 }
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::AllAnyState(AllAnyState {
-                    pred,
-                    list,
-                    index: 0,
-                    is_all,
-                    checking: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::AllAnyState(AllAnyState {
+                        pred,
+                        list,
+                        index: 0,
+                        is_all,
+                        checking: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::AllAnyStep(id));
             }
@@ -1240,14 +1289,15 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list in builtins.partition".into());
                 };
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::PartitionState(PartitionState {
-                    pred,
-                    list,
-                    index: 0,
-                    right: Vec::new(),
-                    wrong: Vec::new(),
-                    checking: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::PartitionState(PartitionState {
+                        pred,
+                        list,
+                        index: 0,
+                        right: Vec::new(),
+                        wrong: Vec::new(),
+                        checking: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::PartitionStep(id));
             }
@@ -1291,11 +1341,19 @@ impl WorkerVm<'_, '_> {
                 let set = set_val.set()?;
                 let entries = self.set_attrs(set).entries;
                 let mut src = entries.iter();
-                let base = self.shared.heap.thunks.push_n(self.worker_id, entries.len(), || {
-                    let &(k,v) = src.next().unwrap();
-                    AtomicThunk::new(ThunkExpr::Apply2(f,Value::symbol(k),v))
-                });
-                let out = entries.iter().enumerate().map(|(i,&(k,_))| (k,Value::Thunk(base.offset(i)))).collect();
+                let base = self
+                    .shared
+                    .heap
+                    .thunks
+                    .push_n(self.worker_id, entries.len(), || {
+                        let &(k, v) = src.next().unwrap();
+                        AtomicThunk::new(ThunkExpr::Apply2(f, Value::symbol(k), v))
+                    });
+                let out = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(k, _))| (k, Value::Thunk(base.offset(i))))
+                    .collect();
                 self.push_frozen(out);
             }
             IntersectAttrs => {
@@ -1306,21 +1364,19 @@ impl WorkerVm<'_, '_> {
                 let s1 = self.pop().set()?;
                 let a1 = self.set_attrs(s1);
                 let a2 = self.set_attrs(s2);
-                let mut out = AttrBuilder::new();
-                if a1.len() <= a2.len() {
-                    for k in a1.keys() {
-                        if let Some(&v) = a2.get(k) {
-                            out.insert(k.clone(), v);
-                        }
-                    }
+                let out = if a1.len() <= a2.len() {
+                    a1.entries
+                        .iter()
+                        .filter_map(|&(k, _)| a2.get_sym(k).map(|&v| (k, v)))
+                        .collect()
                 } else {
-                    for (k, &v) in a2.iter() {
-                        if a1.contains_key(k) {
-                            out.insert(k.clone(), v);
-                        }
-                    }
-                }
-                self.push_set(out);
+                    a2.entries
+                        .iter()
+                        .copied()
+                        .filter(|x| a1.get_sym(x.0).is_some())
+                        .collect()
+                };
+                self.push_frozen(out);
             }
             CatAttrs => {
                 if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
@@ -1333,13 +1389,14 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list in builtins.catAttrs".into());
                 };
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::CatAttrsState(CatAttrsState {
-                    key,
-                    list,
-                    index: 0,
-                    out: Vec::new(),
-                    awaiting_set: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::CatAttrsState(CatAttrsState {
+                        key,
+                        list,
+                        index: 0,
+                        out: Vec::new(),
+                        awaiting_set: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::CatAttrsStep(id));
             }
@@ -1353,13 +1410,14 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list in builtins.groupBy".into());
                 };
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::GroupByState(GroupByState {
-                    f,
-                    list,
-                    index: 0,
-                    groups: BTreeMap::new(),
-                    awaiting_key: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::GroupByState(GroupByState {
+                        f,
+                        list,
+                        index: 0,
+                        groups: BTreeMap::new(),
+                        awaiting_key: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::GroupByStep(id));
             }
@@ -1373,13 +1431,14 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list in builtins.zipAttrsWith".into());
                 };
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::ZipAttrsState(ZipAttrsState {
-                    f,
-                    list,
-                    index: 0,
-                    grouped: BTreeMap::new(),
-                    awaiting_set: false,
-                }));
+                self.states
+                    .push(super::BuiltinFrame::ZipAttrsState(ZipAttrsState {
+                        f,
+                        list,
+                        index: 0,
+                        grouped: BTreeMap::new(),
+                        awaiting_set: false,
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::ZipAttrsStep(id));
             }
@@ -1533,8 +1592,7 @@ impl WorkerVm<'_, '_> {
                 if !self.ready(n - 1, Task::Builtin(b))? {
                     return Ok(());
                 }
-                let empty =
-                    matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::List(i) if self.list_items(i).is_empty());
+                let empty = matches!(self.stack[n - 1].kind(&self.shared.heap), Kind::List(i) if self.list_items(i).is_empty());
                 if !empty && !self.ready(n - 2, Task::Builtin(b))? {
                     return Ok(());
                 }
@@ -1548,10 +1606,16 @@ impl WorkerVm<'_, '_> {
                 }
                 let src = self.list_items(id);
                 let mut values = src.iter();
-                let base = self.shared.heap.thunks.push_n(self.worker_id, src.len(), || {
-                    AtomicThunk::new(ThunkExpr::Apply(f, *values.next().unwrap()))
-                });
-                let items = (0..src.len()).map(|i| Value::Thunk(base.offset(i))).collect();
+                let base = self
+                    .shared
+                    .heap
+                    .thunks
+                    .push_n(self.worker_id, src.len(), || {
+                        AtomicThunk::new(ThunkExpr::Apply(f, *values.next().unwrap()))
+                    });
+                let items = (0..src.len())
+                    .map(|i| Value::Thunk(base.offset(i)))
+                    .collect();
                 self.push_list(items);
             }
             GenList => {
@@ -1601,23 +1665,26 @@ impl WorkerVm<'_, '_> {
                         .pool
                         .submit_and_wait(self, checks.clone(), BatchKind::ForceWhnf);
                     let id = self.states.len();
-                    self.states.push(super::BuiltinFrame::ParallelFilterState(ParallelFilterState {
-                        list,
-                        checks,
-                        index: 0,
-                        kept: Vec::new(),
-                    }));
+                    self.states.push(super::BuiltinFrame::ParallelFilterState(
+                        ParallelFilterState {
+                            list,
+                            checks,
+                            index: 0,
+                            kept: Vec::new(),
+                        },
+                    ));
                     self.work.push(Task::EndBuiltin);
                     self.work.push(Task::ParallelFilterCollect(id));
                     return Ok(());
                 }
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::FilterState(FilterState {
-                    pred,
-                    list,
-                    index: 0,
-                    kept: Vec::new(),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::FilterState(FilterState {
+                        pred,
+                        list,
+                        index: 0,
+                        kept: Vec::new(),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::FilterNext(id));
             }
@@ -1648,9 +1715,7 @@ impl WorkerVm<'_, '_> {
                 let meta = fs::metadata(&path)
                     .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
                 if !meta.is_file() {
-                    return Err(
-                        format!("file '{}' is not a regular file", path.display()).into(),
-                    );
+                    return Err(format!("file '{}' is not a regular file", path.display()).into());
                 }
                 let mut file = File::open(&path)
                     .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
@@ -1666,17 +1731,17 @@ impl WorkerVm<'_, '_> {
                 }
                 let set_val = self.pop();
                 let key_val = self.pop();
-                let key = self.string_no_context(key_val)?.to_string();
-                let set = set_val.set()?;
+                let key = self.string_no_context(key_val)?;
+                let attrs = self.set_attrs(set_val.set()?);
+                let found = match key_val.as_symbol() {
+                    Some(sym) => attrs.get_sym(sym),
+                    None => attrs.get(key),
+                };
                 if b == HasAttr {
-                    let has = self.set_attrs(set).contains_key(key.as_str());
-                    self.stack.push(Value::Bool(has));
+                    self.stack.push(Value::Bool(found.is_some()));
                 } else {
-                    let val = *self
-                        .set_attrs(set)
-                        .get(key.as_str())
-                        .ok_or_else(|| format!("attribute '{key}' missing"))?;
-                    self.stack.push(val);
+                    self.stack
+                        .push(*found.ok_or_else(|| format!("attribute '{key}' missing"))?);
                 }
             }
             RemoveAttrs => {
@@ -1690,12 +1755,13 @@ impl WorkerVm<'_, '_> {
                     return Err("expected a list in builtins.removeAttrs".into());
                 };
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::RemoveAttrsState(RemoveAttrsState {
-                    set,
-                    list,
-                    index: 0,
-                    remove: Vec::new(),
-                }));
+                self.states
+                    .push(super::BuiltinFrame::RemoveAttrsState(RemoveAttrsState {
+                        set,
+                        list,
+                        index: 0,
+                        remove: Vec::new(),
+                    }));
                 self.work.push(Task::EndBuiltin);
                 self.work.push(Task::RemoveAttrsStep(id));
             }
@@ -1718,8 +1784,12 @@ impl WorkerVm<'_, '_> {
                 }
                 self.pre_force_parallel_values(&items, 32, BatchKind::ForceWhnf);
                 self.work.push(Task::JoinSep(items.len(), sep_id));
-                self.work
-                    .extend(items.into_iter().rev().map(|v| Task::Stringify(v, CoerceMode::INTERPOLATE)));
+                self.work.extend(
+                    items
+                        .into_iter()
+                        .rev()
+                        .map(|v| Task::Stringify(v, CoerceMode::INTERPOLATE)),
+                );
             }
             ToFile => {
                 if !self.ready(n - 2, Task::Builtin(b))? || !self.ready(n - 1, Task::Builtin(b))? {
@@ -1773,15 +1843,17 @@ impl WorkerVm<'_, '_> {
                 entries.reverse();
                 let existing = self.string_entry(base_str).context.clone();
                 let id = self.states.len();
-                self.states.push(super::BuiltinFrame::AppendContextState(AppendContextState {
-                    base_str,
-                    entries,
-                    current_path: None,
-                    current_attrs: None,
-                    sub_phase: AppendSubPhase::EntrySet,
-                    outputs_list: None,
-                    context: existing,
-                }));
+                self.states.push(super::BuiltinFrame::AppendContextState(
+                    AppendContextState {
+                        base_str,
+                        entries,
+                        current_path: None,
+                        current_attrs: None,
+                        sub_phase: AppendSubPhase::EntrySet,
+                        outputs_list: None,
+                        context: existing,
+                    },
+                ));
                 self.work.push(Task::EndBuiltin);
                 self.append_context_next_entry(id);
             }
@@ -1846,10 +1918,14 @@ impl WorkerVm<'_, '_> {
                 let to_val = self.pop();
                 let from_val = self.pop();
                 let Kind::List(from_list) = from_val.kind(&self.shared.heap) else {
-                    return Err("expected a list as first argument to builtins.replaceStrings".into());
+                    return Err(
+                        "expected a list as first argument to builtins.replaceStrings".into(),
+                    );
                 };
                 let Kind::List(to_list) = to_val.kind(&self.shared.heap) else {
-                    return Err("expected a list as second argument to builtins.replaceStrings".into());
+                    return Err(
+                        "expected a list as second argument to builtins.replaceStrings".into(),
+                    );
                 };
                 let from_len = self.list_items(from_list).len();
                 let to_len = self.list_items(to_list).len();
@@ -1865,15 +1941,17 @@ impl WorkerVm<'_, '_> {
                 } else {
                     (ReplacePhase::Target, target)
                 };
-                self.states.push(super::BuiltinFrame::ReplaceStringsState(ReplaceStringsState {
-                    from_list,
-                    to_list,
-                    target,
-                    phase,
-                    index: 0,
-                    from: Vec::with_capacity(from_len),
-                    to: Vec::with_capacity(to_len),
-                }));
+                self.states.push(super::BuiltinFrame::ReplaceStringsState(
+                    ReplaceStringsState {
+                        from_list,
+                        to_list,
+                        target,
+                        phase,
+                        index: 0,
+                        from: Vec::with_capacity(from_len),
+                        to: Vec::with_capacity(to_len),
+                    },
+                ));
                 self.work.push(Task::EndBuiltin);
                 self.stack.push(first_val);
                 self.work.push(Task::ReplaceStringsStep(id));
@@ -1891,14 +1969,43 @@ impl WorkerVm<'_, '_> {
                 };
                 self.stack.push(nul);
                 if !self.list_items(list).is_empty() {
-                    self.work.push(Task::FoldlStep {
-                        op,
-                        list,
-                        index: 0,
-                    });
+                    self.work.push(Task::FoldlStep { op, list, index: 0 });
                 }
             }
         }
+        Ok(())
+    }
+
+    // Use the same recursive NAR ingestion and artifact tracking as path
+    // interpolation, with the caller's store name when supplied.
+    pub(super) fn add_path(&mut self, named: bool) -> Result<()> {
+        let n = self.stack.len();
+        if !self.ready(n - 2, Task::AddPath(named))?
+            || (named && !self.ready(n - 3, Task::AddPath(named))?)
+        {
+            return Ok(());
+        }
+        let path = self.pop();
+        let source = self.value_to_fs_path(path)?;
+        if !self.pop().boolean()? {
+            return Err("builtins.path with recursive = false is unsupported".into());
+        }
+        let ns = if named {
+            let name = self.pop();
+            super::context::named_store_string(&source, self.string_no_context(name)?)?
+        } else {
+            super::context::path_to_store_string(&source)?
+        };
+        if let Some(ContextElement::Plain(sp)) = ns.context.iter().next() {
+            self.shared
+                .heap
+                .copied_paths
+                .write()
+                .unwrap()
+                .entry(sp.clone())
+                .or_insert(source);
+        }
+        self.push_nix_string(ns);
         Ok(())
     }
 
@@ -2048,9 +2155,12 @@ impl WorkerVm<'_, '_> {
         let key_val = self.pop();
         let key = match key_val.as_symbol() {
             Some(key) => key,
-            None => self.shared.heap.intern(self.worker_id,self.string_no_context(key_val)?),
+            None => self
+                .shared
+                .heap
+                .intern(self.worker_id, self.string_no_context(key_val)?),
         };
-        self.states[id].list_to_attrs().attrs.push((key,value));
+        self.states[id].list_to_attrs().attrs.push((key, value));
         self.work.push(Task::ListToAttrsElem(id));
         Ok(())
     }
@@ -2093,14 +2203,22 @@ impl WorkerVm<'_, '_> {
                 return Ok(());
             }
             let val = self.pop();
-            if let Some(key) = self.shared.heap.find(self.string_no_context(val)?) { self.states[id].remove_attrs().remove.push(key); }
+            if let Some(key) = self.shared.heap.find(self.string_no_context(val)?) {
+                self.states[id].remove_attrs().remove.push(key);
+            }
         }
         let index = self.states[id].remove_attrs().index;
         if index >= self.list_items(list).len() {
             let set = self.states[id].remove_attrs().set;
             let mut remove = std::mem::take(&mut self.states[id].remove_attrs().remove);
             remove.sort_unstable();
-            let kept = self.set_attrs(set).entries.iter().copied().filter(|x| remove.binary_search(&x.0).is_err()).collect();
+            let kept = self
+                .set_attrs(set)
+                .entries
+                .iter()
+                .copied()
+                .filter(|x| remove.binary_search(&x.0).is_err())
+                .collect();
             self.push_frozen(kept);
             return Ok(());
         }
@@ -2145,8 +2263,13 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckPath => {
                 if val.boolean()? {
-                    let p = self.states[id].append_contexts().current_path.clone().unwrap();
-                    self.states[id].append_contexts()
+                    let p = self.states[id]
+                        .append_contexts()
+                        .current_path
+                        .clone()
+                        .unwrap();
+                    self.states[id]
+                        .append_contexts()
                         .context
                         .insert(ContextElement::Plain(p));
                 }
@@ -2154,8 +2277,13 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::CheckAllOutputs => {
                 if val.boolean()? {
-                    let p = self.states[id].append_contexts().current_path.clone().unwrap();
-                    self.states[id].append_contexts()
+                    let p = self.states[id]
+                        .append_contexts()
+                        .current_path
+                        .clone()
+                        .unwrap();
+                    self.states[id]
+                        .append_contexts()
                         .context
                         .insert(ContextElement::DrvDeep(p));
                 }
@@ -2170,8 +2298,13 @@ impl WorkerVm<'_, '_> {
             }
             AppendSubPhase::OutputItem => {
                 let out = self.string_no_context(val)?.to_string();
-                let p = self.states[id].append_contexts().current_path.clone().unwrap();
-                self.states[id].append_contexts()
+                let p = self.states[id]
+                    .append_contexts()
+                    .current_path
+                    .clone()
+                    .unwrap();
+                self.states[id]
+                    .append_contexts()
                     .context
                     .insert(ContextElement::Built {
                         drv_path: p,

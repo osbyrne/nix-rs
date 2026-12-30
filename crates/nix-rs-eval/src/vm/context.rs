@@ -136,6 +136,10 @@ pub(super) fn path_to_store_string(path: &Path) -> Result<NixString, String> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid path name '{}'", path.display()))?;
+    named_store_string(path, name)
+}
+
+pub(super) fn named_store_string(path: &Path, name: &str) -> Result<NixString, String> {
     let hash = HashAlgorithm::Sha256
         .hash_with(|sink| nar::encode(path, sink))
         .map_err(|e| format!("cannot hash path '{}': {e}", path.display()))?;

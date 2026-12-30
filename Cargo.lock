@@ -597,6 +597,7 @@ dependencies = [
  "nix-rs-core",
  "nix-rs-store",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 

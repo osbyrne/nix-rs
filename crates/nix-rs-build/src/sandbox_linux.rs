@@ -14,18 +14,16 @@
 //! async-signal-safe syscalls after `fork()`. This guarantees 100% safety under
 //! multi-threaded parallel DAG execution.
 
+use super::{monitor, nonblocking, FORK_LOCK};
 use crate::error::{BuildError, BuildResult};
 use crate::sandbox::{
     prepare_build_env, resolve_extra_sandbox_mounts, write_sandbox_etc, SandboxConfig,
     SandboxOutcome, SandboxRequest, SandboxTempDir,
 };
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::fs::{fcntl_getfl, fcntl_setfl, statvfs, OFlags, StatVfsMountFlags};
+use rustix::fs::{statvfs, StatVfsMountFlags};
 use rustix::io::Errno;
 use rustix::pipe::{pipe_with, PipeFlags};
-use rustix::process::{
-    getegid, geteuid, kill_process, kill_process_group, waitpid, Pid, Signal, WaitOptions,
-};
+use rustix::process::{getegid, geteuid, Pid};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -34,8 +32,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Standard unprivileged build UID/GID inside the sandbox user namespace (matching Nix).
 const SANDBOX_UID: u32 = 1000;
@@ -60,6 +57,8 @@ const STAGE_CHDIR_BUILD: u32 = 15;
 const STAGE_STDIO: u32 = 16;
 const STAGE_NO_NEW_PRIVS: u32 = 17;
 const STAGE_EXECVE: u32 = 18;
+const STAGE_SANITIZE: u32 = 19;
+const STAGE_WAIT: u32 = 20;
 
 struct PreparedBindMount {
     source: CString,
@@ -89,7 +88,17 @@ struct PreparedSandbox {
 }
 
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)
+    let (read, write) = pipe_with(PipeFlags::CLOEXEC)?;
+    // Reserve 0..=5 for stdio and the helper's three private writers. This
+    // also handles callers which entered the scheduler with closed stdio.
+    let lift = |fd: OwnedFd| -> io::Result<OwnedFd> {
+        if fd.as_raw_fd() <= 5 {
+            Ok(rustix::io::fcntl_dupfd_cloexec(fd, 6)?)
+        } else {
+            Ok(fd)
+        }
+    };
+    Ok((lift(read)?, lift(write)?))
 }
 
 fn path_to_cstring(p: &Path) -> Result<CString, String> {
@@ -157,12 +166,33 @@ pub(super) fn run_in_linux_sandbox(
     req: &SandboxRequest<'_>,
 ) -> BuildResult<SandboxOutcome> {
     let start = Instant::now();
+    for path in [
+        Path::new(&config.sandbox_build_dir),
+        Path::new(req.store.store_dir()),
+    ]
+    .into_iter()
+    .chain(config.sandbox_paths.iter().map(|m| m.target.as_path()))
+    {
+        if !path.is_absolute()
+            || path.parent().is_none()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(BuildError::SandboxSetup {
+                drv_path: req.drv_path.clone(),
+                reason: format!(
+                    "expected absolute sandbox path without '..': '{}'",
+                    path.display()
+                ),
+            });
+        }
+    }
     let mut temp = SandboxTempDir::create(config.work_dir.as_deref(), req.drv_path.name())?;
 
     let chroot_root = temp.path().join("root");
     let host_build_dir = temp.path().join("build");
-    fs::create_dir_all(&chroot_root)
-        .map_err(|e| BuildError::io("creating sandbox root", e))?;
+    fs::create_dir_all(&chroot_root).map_err(|e| BuildError::io("creating sandbox root", e))?;
     fs::create_dir_all(&host_build_dir)
         .map_err(|e| BuildError::io("creating sandbox build dir", e))?;
 
@@ -192,23 +222,22 @@ pub(super) fn run_in_linux_sandbox(
         &chroot_build_dir,
         &chroot_store_dir,
     ] {
-        fs::create_dir_all(d).map_err(|e| {
-            BuildError::io(format!("creating sandbox dir '{}'", d.display()), e)
-        })?;
+        fs::create_dir_all(d)
+            .map_err(|e| BuildError::io(format!("creating sandbox dir '{}'", d.display()), e))?;
     }
     let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777));
     write_sandbox_etc(&etc_dir, SANDBOX_UID, SANDBOX_GID)?;
 
     // Standard /dev symlinks.
     for (link_name, target) in [
+        ("ptmx", "pts/ptmx"),
         ("fd", "/proc/self/fd"),
         ("stdin", "/proc/self/fd/0"),
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        symlink(target, dev_dir.join(link_name)).map_err(|e| {
-            BuildError::io(format!("creating /dev/{link_name} symlink"), e)
-        })?;
+        symlink(target, dev_dir.join(link_name))
+            .map_err(|e| BuildError::io(format!("creating /dev/{link_name} symlink"), e))?;
     }
 
     let mut bind_mounts: Vec<PreparedBindMount> = Vec::new();
@@ -231,7 +260,6 @@ pub(super) fn run_in_linux_sandbox(
         ("random", false),
         ("urandom", false),
         ("tty", true),
-        ("ptmx", true),
     ] {
         let host_dev = Path::new("/dev").join(dev_name);
         if fs::symlink_metadata(&host_dev).is_err() {
@@ -244,9 +272,8 @@ pub(super) fn run_in_linux_sandbox(
             });
         }
         let target_dev = dev_dir.join(dev_name);
-        File::create(&target_dev).map_err(|e| {
-            BuildError::io(format!("creating /dev/{dev_name} mountpoint"), e)
-        })?;
+        File::create(&target_dev)
+            .map_err(|e| BuildError::io(format!("creating /dev/{dev_name} mountpoint"), e))?;
         bind_mounts.push(
             prepare_bind_mount(&host_dev, &target_dev, false, optional).map_err(|reason| {
                 BuildError::SandboxSetup {
@@ -258,7 +285,29 @@ pub(super) fn run_in_linux_sandbox(
     }
 
     // 3. Collect extra sandbox paths (such as `/bin/sh`) and their store closure.
-    let (extra_mappings, extra_store_mounts) = resolve_extra_sandbox_mounts(config, req.store);
+    let (mut extra_mappings, extra_store_mounts) = resolve_extra_sandbox_mounts(config, req.store)?;
+    let isolate_net = !(req.is_fixed_output
+        && !req.drv.outputs.is_empty()
+        && config.allow_network_for_fixed_output);
+    if !isolate_net {
+        // Mount the files individually so host symlinks resolve before pivot_root.
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ] {
+            let path = Path::new(path);
+            if path.is_file() && !extra_mappings.iter().any(|m| m.target == path) {
+                extra_mappings.push(super::SandboxPathMapping {
+                    source: path.to_owned(),
+                    target: path.to_owned(),
+                    read_only: true,
+                });
+            }
+        }
+    }
 
     // 4. Bind-mount every input store path (plus any sandbox-path store closure) READ-ONLY.
     let mut mounted_store_paths: BTreeSet<String> = BTreeSet::new();
@@ -279,11 +328,17 @@ pub(super) fn run_in_linux_sandbox(
                 BuildError::io(format!("reading input symlink '{}'", phys.display()), e)
             })?;
             symlink(&link_target, &target).map_err(|e| {
-                BuildError::io(format!("recreating store symlink '{}'", target.display()), e)
+                BuildError::io(
+                    format!("recreating store symlink '{}'", target.display()),
+                    e,
+                )
             })?;
         } else if ft.is_dir() {
             fs::create_dir(&target).map_err(|e| {
-                BuildError::io(format!("creating store mountpoint '{}'", target.display()), e)
+                BuildError::io(
+                    format!("creating store mountpoint '{}'", target.display()),
+                    e,
+                )
             })?;
             bind_mounts.push(
                 prepare_bind_mount(phys, &target, true, false).map_err(|reason| {
@@ -294,8 +349,11 @@ pub(super) fn run_in_linux_sandbox(
                 })?,
             );
         } else {
-            File::create(&target).map_err(|e| {
-                BuildError::io(format!("creating store file mountpoint '{}'", target.display()), e)
+            File::create_new(&target).map_err(|e| {
+                BuildError::io(
+                    format!("creating store file mountpoint '{}'", target.display()),
+                    e,
+                )
             })?;
             bind_mounts.push(
                 prepare_bind_mount(phys, &target, true, false).map_err(|reason| {
@@ -311,31 +369,50 @@ pub(super) fn run_in_linux_sandbox(
     // 5. Bind-mount explicit/discovered sandbox paths (e.g. `/bin/sh`).
     for mapping in &extra_mappings {
         let rel = mapping.target.strip_prefix("/").unwrap_or(&mapping.target);
-        let target = chroot_root.join(rel);
+        let mut target = chroot_root.clone();
+        for part in rel.components() {
+            target.push(part);
+            if target.is_symlink() {
+                return Err(BuildError::SandboxSetup {
+                    drv_path: req.drv_path.clone(),
+                    reason: format!(
+                        "sandbox mount target traverses a symlink: '{}'",
+                        mapping.target.display()
+                    ),
+                });
+            }
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 BuildError::io(
-                    format!("creating parent dir for sandbox path '{}'", target.display()),
+                    format!(
+                        "creating parent dir for sandbox path '{}'",
+                        target.display()
+                    ),
                     e,
                 )
             })?;
         }
-        let meta = fs::metadata(&mapping.source).map_err(|e| {
-            BuildError::SandboxSetup {
-                drv_path: req.drv_path.clone(),
-                reason: format!(
-                    "sandbox path source '{}' unavailable: {e}",
-                    mapping.source.display()
-                ),
-            }
+        let meta = fs::metadata(&mapping.source).map_err(|e| BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: format!(
+                "sandbox path source '{}' unavailable: {e}",
+                mapping.source.display()
+            ),
         })?;
         if meta.file_type().is_dir() {
             fs::create_dir_all(&target).map_err(|e| {
-                BuildError::io(format!("creating sandbox dir mountpoint '{}'", target.display()), e)
+                BuildError::io(
+                    format!("creating sandbox dir mountpoint '{}'", target.display()),
+                    e,
+                )
             })?;
         } else {
-            File::create(&target).map_err(|e| {
-                BuildError::io(format!("creating sandbox file mountpoint '{}'", target.display()), e)
+            File::create_new(&target).map_err(|e| {
+                BuildError::io(
+                    format!("creating sandbox file mountpoint '{}'", target.display()),
+                    e,
+                )
             })?;
         }
         bind_mounts.push(
@@ -349,24 +426,18 @@ pub(super) fn run_in_linux_sandbox(
     }
 
     // 6. Prepare clean derivation environment (writing passAsFile / .attrs.json into host_build_dir).
-    let env_pairs = prepare_build_env(
-        req.drv_path,
-        req.drv,
-        req.store.store_dir(),
-        &host_build_dir,
-        &config.sandbox_build_dir,
-        req.allocated_cores,
-    )?;
+    let env = prepare_build_env(req, &host_build_dir, &config.sandbox_build_dir, None)?;
 
     // 7. Pre-allocate all CStrings and pointer arrays BEFORE fork().
-    let builder_c = CString::new(req.drv.builder.clone()).map_err(|_| BuildError::SandboxSetup {
-        drv_path: req.drv_path.clone(),
-        reason: "builder path contains NUL byte".into(),
-    })?;
+    let builder_c =
+        CString::new(req.drv.builder.clone()).map_err(|_| BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: "builder path contains NUL byte".into(),
+        })?;
     let mut argv_storage = Vec::with_capacity(1 + req.drv.args.len());
     argv_storage.push(builder_c.clone());
-    for arg in &req.drv.args {
-        argv_storage.push(CString::new(arg.clone()).map_err(|_| BuildError::SandboxSetup {
+    for arg in env.args {
+        argv_storage.push(CString::new(arg).map_err(|_| BuildError::SandboxSetup {
             drv_path: req.drv_path.clone(),
             reason: "builder argument contains NUL byte".into(),
         })?);
@@ -374,8 +445,8 @@ pub(super) fn run_in_linux_sandbox(
     let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
 
-    let mut envp_storage = Vec::with_capacity(env_pairs.len());
-    for (k, v) in env_pairs {
+    let mut envp_storage = Vec::with_capacity(env.vars.len());
+    for (k, v) in env.vars {
         let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
         entry.extend_from_slice(&k);
         entry.push(b'=');
@@ -393,9 +464,11 @@ pub(super) fn run_in_linux_sandbox(
     let uid_map = format!("{SANDBOX_UID} {host_uid} 1\n").into_bytes();
     let gid_map = format!("{SANDBOX_GID} {host_gid} 1\n").into_bytes();
 
-    let isolate_net = !(req.is_fixed_output && config.allow_network_for_fixed_output);
-    let mut unshare_flags =
-        libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+    let mut unshare_flags = libc::CLONE_NEWUSER
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC;
     if isolate_net {
         unshare_flags |= libc::CLONE_NEWNET;
     }
@@ -439,15 +512,18 @@ pub(super) fn run_in_linux_sandbox(
         envp_ptrs,
     };
 
+    let fork_guard = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 8. Create pipes: log_pipe (builder stdout+stderr), err_pipe (sandbox setup errors),
     //    and status_pipe (raw 4-byte waitpid status of PID 1 builder).
-    let (log_r, log_w) = create_cloexec_pipe().map_err(|e| BuildError::io("creating log pipe", e))?;
-    let (err_r, err_w) = create_cloexec_pipe().map_err(|e| BuildError::io("creating err pipe", e))?;
-    let (st_r, st_w) = create_cloexec_pipe().map_err(|e| BuildError::io("creating status pipe", e))?;
+    let (log_r, log_w) =
+        create_cloexec_pipe().map_err(|e| BuildError::io("creating log pipe", e))?;
+    let (err_r, err_w) =
+        create_cloexec_pipe().map_err(|e| BuildError::io("creating err pipe", e))?;
+    let (st_r, st_w) =
+        create_cloexec_pipe().map_err(|e| BuildError::io("creating status pipe", e))?;
 
-    // Make log_r non-blocking for timeout + cancellation polling.
-    if let Ok(flags) = fcntl_getfl(&log_r) {
-        let _ = fcntl_setfl(&log_r, flags | OFlags::NONBLOCK);
+    for pipe in [&log_r, &err_r, &st_r] {
+        nonblocking(pipe)?;
     }
 
     // 9. Fork sandbox helper process (which performs ONLY async-signal-safe syscalls).
@@ -485,132 +561,14 @@ pub(super) fn run_in_linux_sandbox(
     drop(err_w);
     drop(st_w);
 
-    // 10. Poll log pipe, check timeouts & cancellation, and reap helper_pid.
-    let mut log_bytes: Vec<u8> = Vec::new();
-    let mut line_acc: Vec<u8> = Vec::new();
-    let mut last_activity = Instant::now();
-    let mut helper_status: libc::c_int = 0;
-    let mut helper_exited = false;
-    let mut log_eof = false;
+    drop(fork_guard);
 
-    let mut read_buf = [0u8; 4096];
-
-    loop {
-        // Drain available log bytes.
-        if !log_eof {
-            loop {
-                match rustix::io::read(&log_r, &mut read_buf) {
-                    Ok(0) => {
-                        log_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let slice = &read_buf[..n];
-                        last_activity = Instant::now();
-                        let rem = config.max_log_bytes.saturating_sub(log_bytes.len());
-                        if rem > 0 {
-                            log_bytes.extend_from_slice(&slice[..slice.len().min(rem)]);
-                        }
-                        if let Some(ref hook) = req.on_log_line {
-                            for &b in slice {
-                                if b == b'\n' {
-                                    hook(req.drv_path, &String::from_utf8_lossy(&line_acc));
-                                    line_acc.clear();
-                                } else {
-                                    line_acc.push(b);
-                                }
-                            }
-                        }
-                    }
-                    Err(Errno::WOULDBLOCK) => break,
-                    Err(Errno::INTR) => continue,
-                    Err(_) => {
-                        log_eof = true;
-                        break;
-                    }
-                }
+    let (helper_status, log) = monitor(req, config, start, helper_pid, log_r.as_fd(), false)
+        .inspect_err(|_| {
+            if config.keep_failed {
+                temp.keep();
             }
-        }
-
-        // Check if helper has exited.
-        if !helper_exited {
-            match waitpid(Some(helper_pid), WaitOptions::NOHANG) {
-                Ok(Some((_, status))) => {
-                    helper_status = status.as_raw();
-                    helper_exited = true;
-                }
-                Ok(None) => {}
-                Err(Errno::INTR) => {}
-                Err(_) => {
-                    helper_exited = true;
-                }
-            }
-        }
-
-        if helper_exited && log_eof {
-            break;
-        }
-
-        // Enforce cancellation.
-        if req.cancel.load(Ordering::Relaxed) {
-            kill_and_reap(helper_pid);
-            return Err(BuildError::Cancelled {
-                drv_path: req.drv_path.clone(),
-            });
-        }
-
-        // Enforce wall-clock timeout.
-        if let Some(limit) = req.timeout {
-            if start.elapsed() >= limit {
-                kill_and_reap(helper_pid);
-                drain_nonblocking(log_r.as_fd(), &mut log_bytes, config.max_log_bytes);
-                if config.keep_failed {
-                    temp.keep();
-                }
-                return Err(BuildError::TimedOut {
-                    drv_path: req.drv_path.clone(),
-                    timeout: limit,
-                    silent: false,
-                    log: String::from_utf8_lossy(&log_bytes).into_owned(),
-                });
-            }
-        }
-
-        // Enforce silence timeout.
-        if let Some(silent_limit) = req.max_silent_time {
-            if last_activity.elapsed() >= silent_limit {
-                kill_and_reap(helper_pid);
-                drain_nonblocking(log_r.as_fd(), &mut log_bytes, config.max_log_bytes);
-                if config.keep_failed {
-                    temp.keep();
-                }
-                return Err(BuildError::TimedOut {
-                    drv_path: req.drv_path.clone(),
-                    timeout: silent_limit,
-                    silent: true,
-                    log: String::from_utf8_lossy(&log_bytes).into_owned(),
-                });
-            }
-        }
-
-        // Sleep briefly or wake immediately when log data arrives.
-        if !log_eof {
-            let mut pfds = [PollFd::new(&log_r, PollFlags::IN)];
-            let timeout = Timespec {
-                tv_sec: 0,
-                tv_nsec: 20_000_000,
-            };
-            let _ = poll(&mut pfds, Some(&timeout));
-        } else {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    if let Some(ref hook) = req.on_log_line {
-        if !line_acc.is_empty() {
-            hook(req.drv_path, &String::from_utf8_lossy(&line_acc));
-        }
-    }
+        })?;
 
     // 11. Check err_pipe for sandbox setup / execve errors.
     let mut err_payload = [0u8; 8];
@@ -630,15 +588,21 @@ pub(super) fn run_in_linux_sandbox(
         });
     }
 
-    // 12. Decode builder PID 1 wait status from status_pipe (or fallback to helper_status).
+    // A successful helper must always return an explicit builder status.
     let mut st_payload = [0u8; 4];
-    let builder_wstatus = if read_exact_raw(st_r.as_fd(), &mut st_payload) == 4 {
-        i32::from_ne_bytes(st_payload)
-    } else {
-        helper_status
-    };
-
-    let log = String::from_utf8_lossy(&log_bytes).into_owned();
+    if helper_status.exit_status() != Some(0) || read_exact_raw(st_r.as_fd(), &mut st_payload) != 4
+    {
+        if config.keep_failed {
+            temp.keep();
+        }
+        return Err(BuildError::SandboxSetup {
+            drv_path: req.drv_path.clone(),
+            reason: format!(
+                "sandbox helper failed or supplied no builder status ({helper_status:?})"
+            ),
+        });
+    }
+    let builder_wstatus = i32::from_ne_bytes(st_payload);
     if libc::WIFEXITED(builder_wstatus) {
         let code = libc::WEXITSTATUS(builder_wstatus);
         if code != 0 {
@@ -683,34 +647,6 @@ pub(super) fn run_in_linux_sandbox(
     })
 }
 
-fn kill_and_reap(helper_pid: Pid) {
-    // Kill the entire process group (helper + PID-1 builder + any children).
-    let _ = kill_process_group(helper_pid, Signal::KILL);
-    let _ = kill_process(helper_pid, Signal::KILL);
-    loop {
-        match waitpid(Some(helper_pid), WaitOptions::empty()) {
-            Ok(_) => break,
-            Err(Errno::INTR) => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-fn drain_nonblocking(fd: BorrowedFd<'_>, out: &mut Vec<u8>, max_bytes: usize) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match rustix::io::read(fd, &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let rem = max_bytes.saturating_sub(out.len());
-                if rem > 0 {
-                    out.extend_from_slice(&buf[..n.min(rem)]);
-                }
-            }
-        }
-    }
-}
-
 fn read_exact_raw(fd: BorrowedFd<'_>, dst: &mut [u8]) -> usize {
     let mut offset = 0;
     while offset < dst.len() {
@@ -743,6 +679,8 @@ fn describe_stage(stage: u32) -> &'static str {
         STAGE_CHDIR_BUILD => "chdir into sandbox build directory",
         STAGE_STDIO => "redirecting sandbox stdin/stdout/stderr",
         STAGE_NO_NEW_PRIVS => "prctl(PR_SET_NO_NEW_PRIVS)",
+        STAGE_SANITIZE => "sanitizing inherited descriptors and signals",
+        STAGE_WAIT => "waiting for PID 1",
         STAGE_EXECVE => "execve builder binary",
         _ => "unknown sandbox stage",
     }
@@ -764,7 +702,9 @@ unsafe fn fail_child(err_fd: libc::c_int, stage: u32) -> ! {
     let mut payload = [0u8; 8];
     payload[0..4].copy_from_slice(&stage.to_ne_bytes());
     payload[4..8].copy_from_slice(&errno.to_ne_bytes());
-    let _ = libc::write(err_fd, payload.as_ptr() as *const libc::c_void, 8);
+    while libc::write(err_fd, payload.as_ptr().cast(), 8) < 0
+        && *libc::__errno_location() == libc::EINTR
+    {}
     libc::_exit(126);
 }
 
@@ -775,7 +715,12 @@ unsafe fn fail_child(err_fd: libc::c_int, stage: u32) -> ! {
 /// the duration of the call.
 unsafe fn write_proc_file(path: *const libc::c_char, data: &[u8]) -> libc::c_int {
     // SAFETY: Caller guarantees `path` is NUL-terminated; `data` is a valid slice.
-    let fd = libc::open(path, libc::O_WRONLY | libc::O_CLOEXEC);
+    let fd = loop {
+        let fd = libc::open(path, libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 || *libc::__errno_location() != libc::EINTR {
+            break fd;
+        }
+    };
     if fd < 0 {
         return -1;
     }
@@ -786,8 +731,15 @@ unsafe fn write_proc_file(path: *const libc::c_char, data: &[u8]) -> libc::c_int
             data[written..].as_ptr() as *const libc::c_void,
             data.len() - written,
         );
-        if n < 0 {
-            let saved = *libc::__errno_location();
+        if n <= 0 {
+            let saved = if n == 0 {
+                libc::EIO
+            } else {
+                *libc::__errno_location()
+            };
+            if saved == libc::EINTR {
+                continue;
+            }
             libc::close(fd);
             *libc::__errno_location() = saved;
             return -1;
@@ -850,8 +802,31 @@ unsafe fn sandbox_helper_main(
     // SAFETY: Every pointer passed to Linux namespace/mount/exec syscalls below
     // comes from static `CStr` literals or pre-allocated `CString`/NULL-terminated
     // pointer tables owned by `prep` for the entire lifetime of this process.
-    // Isolate process group so timeout/cancel kills the entire sandbox tree.
-    libc::setpgid(0, 0);
+    // SAFETY: All writers are >= 6. dup3 cannot overwrite a source, and
+    // close_range acts only on this child's private descriptor table. Keep
+    // CLOEXEC on 3..=5 so even the error channel disappears at exec.
+    if libc::dup3(log_w, 3, libc::O_CLOEXEC) < 0
+        || libc::dup3(err_w, 4, libc::O_CLOEXEC) < 0
+        || libc::dup3(st_w, 5, libc::O_CLOEXEC) < 0
+    {
+        fail_child(err_w, STAGE_SANITIZE);
+    }
+    let (log_w, err_w, st_w) = (3, 4, 5);
+    if libc::syscall(libc::SYS_close_range, 6u32, u32::MAX, 0u32) != 0 || libc::setpgid(0, 0) != 0 {
+        fail_child(err_w, STAGE_SANITIZE);
+    }
+
+    // SAFETY: sigaction is a C POD, with an initialized empty mask and
+    // SIG_DFL handler. Clear inherited blocked signals before the nested fork.
+    let mut action: libc::sigaction = std::mem::zeroed();
+    action.sa_sigaction = libc::SIG_DFL;
+    if libc::sigemptyset(&mut action.sa_mask) != 0
+        || libc::sigaction(libc::SIGPIPE, &action, std::ptr::null_mut()) != 0
+        || libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) != 0
+        || libc::sigprocmask(libc::SIG_SETMASK, &action.sa_mask, std::ptr::null_mut()) != 0
+    {
+        fail_child(err_w, STAGE_SANITIZE);
+    }
 
     // 1. Unshare user, mount, PID, network (for pure builds), UTS, and IPC namespaces.
     if libc::unshare(prep.unshare_flags) != 0 {
@@ -986,12 +961,7 @@ unsafe fn sandbox_helper_main(
         if libc::chdir(prep.chroot_root.as_ptr()) != 0 {
             fail_child(err_w, STAGE_PIVOT_ROOT);
         }
-        if libc::syscall(
-            libc::SYS_pivot_root,
-            c".".as_ptr(),
-            c".oldroot".as_ptr(),
-        ) != 0
-        {
+        if libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".oldroot".as_ptr()) != 0 {
             fail_child(err_w, STAGE_PIVOT_ROOT);
         }
         if libc::chdir(c"/".as_ptr()) != 0 {
@@ -1037,9 +1007,8 @@ unsafe fn sandbox_helper_main(
         fail_child(err_w, STAGE_EXECVE);
     }
 
-    // Helper process: close log_w and err_w so parent sees EOF cleanly when builder finishes.
+    // Keep the setup error channel until waitpid succeeds.
     libc::close(log_w);
-    libc::close(err_w);
 
     let mut wstatus: libc::c_int = 0;
     loop {
@@ -1048,12 +1017,20 @@ unsafe fn sandbox_helper_main(
             break;
         }
         if rc < 0 && *libc::__errno_location() != libc::EINTR {
-            break;
+            fail_child(err_w, STAGE_WAIT);
         }
     }
 
     let bytes = wstatus.to_ne_bytes();
-    let _ = libc::write(st_w, bytes.as_ptr() as *const libc::c_void, 4);
+    loop {
+        let rc = libc::write(st_w, bytes.as_ptr().cast(), 4);
+        if rc == 4 {
+            break;
+        }
+        if rc >= 0 || *libc::__errno_location() != libc::EINTR {
+            fail_child(err_w, STAGE_WAIT);
+        }
+    }
     libc::close(st_w);
     libc::_exit(0);
 }

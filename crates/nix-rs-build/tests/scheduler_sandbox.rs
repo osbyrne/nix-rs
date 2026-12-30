@@ -1114,3 +1114,150 @@ fn invalid_policy_and_fixed_output_references_fail_closed_without_leaks() {
     assert_eq!(dir_entry_count(store.physical_store_dir()), before);
     assert!(fs::read_dir(store.physical_store_dir()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".nix-rs-stage-")));
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sixteen_parallel_sandboxes_reap_pipelines_and_background_children() {
+    let dir = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap().with_host_backing_store().unwrap());
+    let Some(tools) = find_host_coreutils_store_path() else {
+        eprintln!("requires a NixOS coreutils closure");
+        return;
+    };
+    let script = format!(r#"
+        test -L /dev/ptmx
+        test -c /dev/ptmx
+        test ! -e /etc/resolv.conf
+        {tools}/bin/yes | {tools}/bin/head -n1 > "$out"
+        if test -n "${{BASH_VERSION:-}}"; then
+            {tools}/bin/yes | {tools}/bin/head -n1 > /dev/null
+            test "${{PIPESTATUS[0]}}" = 141
+        fi
+        ( {tools}/bin/sleep 30; echo late ) &
+        printf 'done'
+    "#);
+    let targets: Vec<_> = (0..16).map(|i| {
+        let (drv, _, _) = make_pure_drv(&store, &format!("parallel-{i}"), &["out"], &[], std::slice::from_ref(&tools), &script, &[]);
+        BuildTarget::all_outputs(drv)
+    }).collect();
+    let barrier = std::sync::Barrier::new(16);
+    let mut config = BuildConfig::default();
+    config.max_jobs = 16;
+    config.timeout = Some(Duration::from_secs(10));
+    config.max_silent_time = Some(Duration::from_secs(8));
+    config.sandbox.work_dir = Some(work.path().to_owned());
+    config.event_hook = Some(Arc::new(move |event| {
+        if matches!(event, BuildEvent::Started { .. }) { barrier.wait(); }
+    }));
+    let report = BuildScheduler::new(store.clone(), config).build(&targets).unwrap();
+    assert_eq!(report.max_concurrency_observed, 16);
+    assert_eq!(report.built.len(), 16);
+    for built in report.built.values() {
+        assert_eq!(built.log, "done");
+        assert_eq!(fs::read(store.local_physical_path(&built.outputs["out"].path)).unwrap(), b"y\n");
+    }
+    assert_eq!(dir_entry_count(work.path()), 0);
+}
+
+#[test]
+fn staged_exit_does_not_wait_for_background_writer() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, _, _) = make_pure_drv(&store, "staged-exit", &["out"], &[], &[],
+        "( while :; do :; done ) & echo ok > \"$out\"; printf 'last line'", &[]);
+    let mut cfg = BuildConfig::default();
+    cfg.sandbox.mode = SandboxMode::Disabled;
+    cfg.timeout = Some(std::time::Duration::from_secs(2));
+    let before = std::time::Instant::now();
+    let report = BuildScheduler::new(store, cfg).build(&[BuildTarget::all_outputs(path.clone())]).unwrap();
+    assert!(before.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(report.built[&path].log, "last line");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reject_sandbox_target_traversal_before_setup() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let (path, _, _) = make_pure_drv(&store, "traversal", &["out"], &[], &[], "exit 42", &[]);
+    for build_dir in [false, true] {
+        let mut config = BuildConfig::default();
+        if build_dir {
+            config.sandbox.sandbox_build_dir = "/../escape".into();
+        } else {
+            config.sandbox.sandbox_paths.push(nix_rs_build::SandboxPathMapping {
+                source: "/dev/null".into(), target: "/a/../../escape".into(), read_only: true,
+            });
+        }
+        let err = BuildScheduler::new(store.clone(), config).build(&[BuildTarget::all_outputs(path.clone())]).unwrap_err();
+        assert!(matches!(err, BuildError::SandboxSetup { reason, .. } if reason.contains("without '..'")));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn staged_attrs_and_pass_as_file_use_final_paths_and_environment() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap());
+    let script = r#"
+        test "$NIX_STORE" = /nix/store
+        test "$NIX_BUILD_CORES" = 3
+        test "$NIX_LOG_FD" = 2
+        test "$NIX_BUILD_TOP" = "$PWD"
+        test "$TMPDIR" = "$PWD"
+        test "$PATH" = /custom
+        test "$NIX_ATTRS_SH_FILE" = "$PWD/.attrs.sh"
+        test "$NIX_ATTRS_JSON_FILE" = "$PWD/.attrs.json"
+        test -z "${payload:-}"
+        test "$( < "$payloadPath")" = "$out"
+        . "$NIX_ATTRS_SH_FILE"
+        test "${outputs[out]}" = "$out"
+        test "${items[0]}" = "$out"
+        test "${items[1]}" = "quote ' and \$HOME"
+        test "${meta[flag]}" = 1
+        test "$1" = "$out"
+        printf '%s\n' "$out" > "$out"
+        printf '%s' "$( < "$NIX_ATTRS_JSON_FILE")" >> "$out"
+    "#;
+    let (path, mut drv, outs) = make_pure_drv(&store, "staged-files", &["out"], &[], &[], script,
+        &[("NIX_STORE","override"), ("NIX_BUILD_CORES","0"), ("NIX_LOG_FD","1"),
+          ("NIX_BUILD_TOP","/x"), ("TMPDIR","/tmp"), ("NIX_ATTRS_JSON_FILE","/x"),
+          ("NIX_ATTRS_SH_FILE","/x"), ("PATH","/custom"), ("passAsFile","payload"), ("payloadPath","/x")]);
+    let bash = fs::canonicalize("/bin/sh").unwrap();
+    if !bash.ends_with("bash") { return; }
+    drv.builder = bash.as_os_str().as_encoded_bytes().to_vec();
+    let logical = outs["out"].as_str();
+    drv.args.push(b"bash".to_vec());
+    drv.args.push(logical.as_bytes().to_vec());
+    drv.env.insert(b"payload".to_vec(), logical.as_bytes().to_vec());
+    drv.env.insert(b"__json".to_vec(), serde_json::json!({
+        "outputs": ["out"], "items": [logical, "quote ' and $HOME"],
+        "ph": nix_rs_core::placeholder("out"), "meta": {"flag": true}
+    }).to_string().into_bytes());
+    store.insert_derivation(path.clone(), drv);
+    let mut config = BuildConfig::default();
+    config.sandbox.mode = SandboxMode::Disabled;
+    config.cores_per_job = 3;
+    BuildScheduler::new(store.clone(), config).build(&[BuildTarget::all_outputs(path)]).unwrap();
+    let text = fs::read_to_string(store.local_physical_path(&outs["out"])).unwrap();
+    let (staged, raw) = text.split_once('\n').unwrap();
+    assert_ne!(staged, logical);
+    let attrs: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(attrs["outputs"]["out"], staged);
+    assert_eq!(attrs["items"][0], staged);
+    assert_eq!(attrs["ph"], staged);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn network_enabled_fixed_output_gets_resolver_and_ca_bundle() {
+    if !Path::new("/etc/ssl/certs/ca-certificates.crt").is_file() { return; }
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalBuildStore::open_local_root(dir.path()).unwrap().with_host_backing_store().unwrap());
+    let (path, _) = make_fod_drv(&store, "network-files", FileIngestionMethod::Flat, Hash::sha256(b"ok"),
+        r#"test -s /etc/resolv.conf && test -s /etc/ssl/certs/ca-certificates.crt && printf ok > "$out""#);
+    let mut config = BuildConfig::default();
+    config.sandbox.allow_network_for_fixed_output = true;
+    BuildScheduler::new(store, config).build(&[BuildTarget::all_outputs(path)]).unwrap();
+}

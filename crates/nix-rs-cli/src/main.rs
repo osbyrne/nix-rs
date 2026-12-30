@@ -2,12 +2,13 @@
 
 mod build;
 mod copy;
-mod daemon;
 mod derivation;
 mod dev;
 mod eval;
+mod flags;
 mod flake;
 mod gc;
+mod installable;
 mod metadata;
 mod native;
 mod path_info;
@@ -68,7 +69,9 @@ impl RouterConfig {
         // A shadow comparison also executes upstream Nix. Standalone mode
         // takes precedence over both per-subsystem overrides.
         if no_bootstrap() {
-            modes.values_mut().for_each(|mode| *mode = DispatchMode::Native);
+            modes
+                .values_mut()
+                .for_each(|mode| *mode = DispatchMode::Native);
         }
 
         let telemetry = matches!(
@@ -89,74 +92,6 @@ impl RouterConfig {
             .get(&sub)
             .copied()
             .unwrap_or(DispatchMode::Passthrough)
-    }
-}
-
-// These global Nix options do not affect local file or archive bytes.
-fn global_arity(arg: &str) -> Option<usize> {
-    match arg {
-        "--option" => Some(2),
-        "--extra-experimental-features"
-        | "--experimental-features"
-        | "--store"
-        | "--eval-store"
-        | "--log-format"
-        | "-I"
-        | "--include"
-        | "--tarball-ttl"
-        | "--substituters"
-        | "--extra-substituters"
-        | "--trusted-public-keys"
-        | "--extra-trusted-public-keys" => Some(1),
-        "--offline"
-        | "--refresh"
-        | "--quiet"
-        | "--verbose"
-        | "-v"
-        | "--debug"
-        | "-L"
-        | "--print-build-logs"
-        | "--no-warn-dirty"
-        | "--warn-dirty"
-        | "--show-trace"
-        | "--accept-flake-config"
-        | "--no-accept-flake-config"
-        | "--no-eval-cache"
-        | "--eval-cache" => Some(0),
-        _ => None,
-    }
-}
-
-fn command_index(args: &[OsString]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].to_str()?;
-        if arg == "--" {
-            return None;
-        }
-        if !arg.starts_with('-') {
-            return Some(i);
-        }
-        i += 1 + global_arity(arg).unwrap_or(0);
-    }
-    None
-}
-
-fn first_subcommand(args: &[OsString]) -> Option<&str> {
-    args[command_index(args)?].to_str()
-}
-
-fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
-    let first_cmd = first_subcommand(args)?;
-    match first_cmd {
-        "hash" => Some(Subsystem::Hash),
-        "nar" => Some(Subsystem::Nar),
-        "derivation" => Some(Subsystem::Derivation),
-        "flake" => Some(Subsystem::Fetcher),
-        "daemon" | "path-info" | "store" | "copy" => Some(Subsystem::Store),
-        "eval" | "search" | "print-dev-env" | "develop" => Some(Subsystem::Eval),
-        "build" | "shell" | "run" => Some(Subsystem::Build),
-        _ => None,
     }
 }
 
@@ -217,138 +152,38 @@ fn bootstrap_nix_version(nix_path: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn handle_internal(args: &[OsString], cfg: &RouterConfig) -> ExitCode {
-    let sub = args.first().and_then(|s| s.to_str()).unwrap_or("status");
-    let as_json = args.iter().any(|a| a == "--json");
-
-    match sub {
-        "version" => {
-            println!("nix-rs {VERSION}");
-            ExitCode::SUCCESS
-        }
-        "status" => {
-            let nix_res = resolve_bootstrap_nix();
-            let (nix_path_str, nix_ver) = match &nix_res {
-                Ok(p) => (p.display().to_string(), bootstrap_nix_version(p)),
-                Err(_) if no_bootstrap() => ("disabled".into(), "disabled".into()),
-                Err(e) => (format!("ERROR: {e}"), "missing".to_string()),
-            };
-
-            if as_json {
-                let mut subs_json = Vec::new();
-                for s in Subsystem::ALL {
-                    subs_json.push(format!(
-                        "\"{}\":\"{}\"",
-                        s.as_str(),
-                        cfg.mode_for(s).as_str()
-                    ));
-                }
-                println!(
-                    "{{\"version\":\"{}\",\"bootstrap_nix\":\"{}\",\"bootstrap_version\":\"{}\",\"subsystems\":{{{}}}}}",
-                    json_escape(VERSION),
-                    json_escape(&nix_path_str),
-                    json_escape(&nix_ver),
-                    subs_json.join(",")
-                );
-            } else {
-                println!("nix-rs {VERSION}");
-                println!("bootstrap_nix:     {nix_path_str}");
-                println!("bootstrap_version: {nix_ver}");
-                println!("subsystems:");
-                for s in Subsystem::ALL {
-                    println!("  {:<12} {}", s.as_str(), cfg.mode_for(s).as_str());
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        "serve" => handle_internal_serve(&args[1..]),
-        other => {
-            eprintln!(
-                "nix-rs internal: unknown subcommand '{other}' (expected: status, version, serve)"
-            );
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn handle_internal_serve(args: &[OsString]) -> ExitCode {
-    let mut store_spec: Option<String> = None;
-    let mut allow_write = false;
-    let mut i = 0;
-    while i < args.len() {
-        let Some(s) = args[i].to_str() else {
-            eprintln!("nix-rs internal serve: invalid UTF-8 argument");
-            return ExitCode::from(2);
-        };
-        match s {
-            "--write" => allow_write = true,
-            "--store" => {
-                i += 1;
-                let Some(val) = args.get(i).and_then(|v| v.to_str()) else {
-                    eprintln!("nix-rs internal serve: missing value for --store");
-                    return ExitCode::from(2);
-                };
-                store_spec = Some(val.to_owned());
-            }
-            "--serve" => {}
-            other => {
-                eprintln!("nix-rs internal serve: unknown flag '{other}'");
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let default_store_dir = env::var("NIX_STORE_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| nix_rs_core::DEFAULT_STORE_DIR.to_owned());
-
-    let (root, store_dir) = match store_spec.as_deref() {
-        None | Some("" | "auto" | "local") => (None, default_store_dir),
-        Some(spec) => match nix_rs_store::StoreEndpoint::parse(spec, &default_store_dir) {
-            Ok(nix_rs_store::StoreEndpoint::Local { root, store_dir }) => (root, store_dir),
-            Ok(_) => {
-                eprintln!("nix-rs internal serve: --store must be a local store");
-                return ExitCode::from(2);
-            }
-            Err(e) => {
-                eprintln!("nix-rs internal serve: {e}");
-                return ExitCode::from(2);
-            }
-        },
+fn internal_status(as_json: bool, cfg: &RouterConfig) -> ExitCode {
+    let nix_res = resolve_bootstrap_nix();
+    let (nix_path_str, nix_ver) = match &nix_res {
+        Ok(p) => (p.display().to_string(), bootstrap_nix_version(p)),
+        Err(_) if no_bootstrap() => ("disabled".into(), "disabled".into()),
+        Err(e) => (format!("ERROR: {e}"), "missing".to_string()),
     };
 
-    let mut reader = io::BufReader::new(io::stdin().lock());
-    let mut writer = io::BufWriter::new(io::stdout().lock());
-    match nix_rs_store::serve_local_store(
-        root.as_deref(),
-        &store_dir,
-        allow_write,
-        &mut reader,
-        &mut writer,
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("nix-rs internal serve error: {e}");
-            ExitCode::FAILURE
+    if as_json {
+        let subs: serde_json::Map<_, _> = Subsystem::ALL
+            .into_iter()
+            .map(|s| {
+                (
+                    s.as_str().to_owned(),
+                    serde_json::json!(cfg.mode_for(s).as_str()),
+                )
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({"version":VERSION,"bootstrap_nix":nix_path_str,"bootstrap_version":nix_ver,"subsystems":subs})
+        );
+    } else {
+        println!("nix-rs {VERSION}");
+        println!("bootstrap_nix:     {nix_path_str}");
+        println!("bootstrap_version: {nix_ver}");
+        println!("subsystems:");
+        for s in Subsystem::ALL {
+            println!("  {:<12} {}", s.as_str(), cfg.mode_for(s).as_str());
         }
     }
-}
-
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
+    ExitCode::SUCCESS
 }
 
 fn emit_telemetry(
@@ -362,21 +197,15 @@ fn emit_telemetry(
     if !cfg.telemetry {
         return;
     }
-    let resources = if mode == DispatchMode::ShadowVerify {
-        shadow::resource_fields().unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let line = format!(
-        "{{\"tool\":\"nix-rs\",\"version\":\"{}\",\"subcommand\":\"{}\",\"subsystem\":\"{}\",\"mode\":\"{}\",\"duration_ms\":{},\"exit_code\":{}{resources}}}\n",
-        json_escape(VERSION),
-        json_escape(subcommand),
-        subsystem.map(Subsystem::as_str).unwrap_or("other"),
-        mode.as_str(),
-        duration_ms,
-        exit_code
-    );
-
+    let mut record = serde_json::json!({"tool":"nix-rs","version":VERSION,"subcommand":subcommand,"subsystem":subsystem.map(Subsystem::as_str).unwrap_or("other"),"mode":mode.as_str(),"duration_ms":duration_ms,"exit_code":exit_code});
+    if mode == DispatchMode::ShadowVerify {
+        if let Some((native, bootstrap)) = nix_rs_build::rusage::self_and_children_usage() {
+            record["cpu_delta_us"] = serde_json::json!(native.cpu_us - bootstrap.cpu_us);
+            record["peak_rss_delta_kib"] =
+                serde_json::json!(native.peak_rss_kib - bootstrap.peak_rss_kib);
+        }
+    }
+    let line = format!("{record}\n");
     if let Some(path) = &cfg.telemetry_log {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = f.write_all(line.as_bytes());
@@ -393,73 +222,90 @@ fn run_passthrough(nix_path: &Path, args: &[OsString]) -> Result<i32, String> {
             nix_path.display()
         )
     })?;
-    Ok(status.code().unwrap_or(1))
+    Ok(exit_status(status))
 }
 
 fn atomic_symlink(target: &Path, link: &Path) -> Result<(), String> {
-    let parent = link.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dir = tempfile::Builder::new().prefix(".nix-rs-link-").tempdir_in(parent).map_err(|e| e.to_string())?;
+    let parent = link
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = tempfile::Builder::new()
+        .prefix(".nix-rs-link-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
     let temp = dir.path().join("link");
-    std::os::unix::fs::symlink(target,&temp).and_then(|_| std::fs::rename(&temp, link))
-        .map_err(|e| format!("updating symlink '{}': {e}",link.display()))
+    std::os::unix::fs::symlink(target, &temp)
+        .and_then(|_| std::fs::rename(&temp, link))
+        .map_err(|e| format!("updating symlink '{}': {e}", link.display()))
+}
+
+fn exit_status(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+fn run_child(cmd: &mut Command, capture: Option<&mut dyn Write>) -> Result<i32, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let run = || -> io::Result<i32> {
+        if let Some(out) = capture {
+            let mut child = cmd.stdout(std::process::Stdio::piped()).spawn()?;
+            let mut stdout = child.stdout.take().unwrap();
+            let copied = io::copy(&mut stdout, out);
+            drop(stdout);
+            if copied.is_err() {
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            copied?;
+            Ok(exit_status(status))
+        } else {
+            cmd.status().map(exit_status)
+        }
+    };
+    run().map_err(|e| format!("executing '{program}': {e}"))
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let cfg = RouterConfig::from_env();
 
-    if args.first().and_then(|s| s.to_str()) == Some("internal") {
-        return handle_internal(&args[1..], &cfg);
-    }
-
-    if no_bootstrap() && args.len() == 1 && args[0] == "--version" {
-        println!("nix-rs {VERSION}");
-        return ExitCode::SUCCESS;
-    }
-
-    let subsystem = classify_subcommand(&args);
+    use native::DispatchDecision::*;
     let start = Instant::now();
-    // A long-running listener cannot be shadowed against a second daemon.
-    let requested = if first_subcommand(&args) == Some("daemon") {
-        DispatchMode::Native
-    } else {
-        subsystem.map_or(DispatchMode::Passthrough, |sub| cfg.mode_for(sub))
-    };
-    let native = native::Command::identify(&args, requested);
-    // Unimplemented operations (e.g. hash convert, nar ls) remain passthrough.
-    let mode = if native.is_some() {
-        requested
-    } else {
-        DispatchMode::Passthrough
-    };
-    let subcommand = first_subcommand(&args).unwrap_or("none");
-    let result = match (native, mode) {
-        (Some(native::Command::Develop), DispatchMode::Native | DispatchMode::ShadowVerify) => {
-            // Interactive/scripted `develop` inherits stdio directly and returns
-            // the child process's exact exit code without holding stdout's lock.
-            dev::run_develop(&args)
+    let mut route = native::Route::default();
+    let decision = route.parse(&args, &cfg, io::stdout().is_terminal());
+    let subsystem = route.subsystem();
+    let subcommand = route.name;
+    let mut mode = route.mode(&cfg);
+    let result = match decision {
+        Err(err) if subcommand == "internal" => {
+            eprintln!("nix-rs internal: {err}");
+            return ExitCode::from(2);
         }
-        (Some(native::Command::Shell), DispatchMode::Native | DispatchMode::ShadowVerify) => {
-            shell::run_shell(&args)
-        }
-        (Some(native::Command::Run), DispatchMode::Native | DispatchMode::ShadowVerify) => {
-            run::run_app(&args)
-        }
-        (Some(cmd), DispatchMode::Native | DispatchMode::ShadowVerify) => {
-            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
-            let result = if mode == DispatchMode::Native {
-                cmd.run(&args, &mut out, io::stdout().is_terminal(), None)
-            } else {
-                resolve_bootstrap_nix().and_then(|nix| shadow::verify(cmd, &nix, &args, &mut out))
-            };
-            result
-                .and(out.flush().map_err(|e| e.to_string()))
-                .map(|_| 0)
-        }
-        _ if no_bootstrap() => Err(format!(
-            "unsupported native invocation for '{subcommand}': NIX_RS_NO_BOOTSTRAP=1 forbids fallback to bootstrap Nix"
+        Err(err) if no_bootstrap() => Err(format!(
+            "{err}. Run nix-rs {subcommand} --help for native options (NIX_RS_NO_BOOTSTRAP=1)."
         )),
-        _ => resolve_bootstrap_nix().and_then(|nix| run_passthrough(&nix, &args)),
+        Err(err) => Err(err),
+        Ok(EarlyExit(code)) => return code,
+        Ok(Passthrough(reason)) => {
+            mode = DispatchMode::Passthrough;
+            if no_bootstrap() {
+                Err(format!("{reason}. NIX_RS_NO_BOOTSTRAP=1 forbids fallback. Use nix-rs --help or unset NIX_RS_NO_BOOTSTRAP to permit bootstrap Nix."))
+            } else {
+                resolve_bootstrap_nix().and_then(|nix| run_passthrough(&nix, &args))
+            }
+        }
+        Ok(Native(cmd)) => {
+            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout());
+            let result = if mode == DispatchMode::ShadowVerify {
+                resolve_bootstrap_nix().and_then(|nix| shadow::verify(cmd, &nix, &args, &mut out))
+            } else {
+                cmd.run(&mut out, false, None)
+            };
+            result.and_then(|code| out.flush().map(|_| code).map_err(|e| e.to_string()))
+        }
     };
     let exit_code = match result {
         Ok(code) => code,
@@ -485,6 +331,11 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn classify_subcommand(args: &[OsString]) -> Option<Subsystem> {
+        let mut route = native::Route::default();
+        let _ = route.parse(args, &RouterConfig::from_env(), false);
+        route.subsystem()
+    }
     #[test]
     fn classifies_known_subcommands() {
         assert_eq!(
@@ -519,6 +370,9 @@ mod tests {
 
     #[test]
     fn escapes_json_strings() {
-        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(
+            serde_json::json!("a\"b\\c\nd").to_string(),
+            r#""a\"b\\c\nd""#
+        );
     }
 }

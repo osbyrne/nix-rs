@@ -4,25 +4,25 @@
 use nix_rs_core::StorePath;
 use nix_rs_store::daemon::{self, PathQuery};
 use nix_rs_store::{
-    compute_closure_sizes, follow_links_to_store_path, topo_sort_paths, LocalStoreReader,
-    StoreConfig, ValidPathInfo,
+    compute_closure_sizes, topo_sort_paths, LocalStoreReader, StoreEndpoint, ValidPathInfo,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+
+use std::io::Write;
+use std::path::Path;
 use std::process::ChildStdin;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum JsonFormat {
+#[derive(Clone, Copy, Eq, PartialEq, Default)]
+pub enum JsonFormat {
+    #[default]
     V1 = 1,
     V2 = 2,
     V3 = 3,
 }
 
 impl JsonFormat {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "1" => Ok(Self::V1),
             "2" => Ok(Self::V2),
@@ -34,211 +34,32 @@ impl JsonFormat {
     }
 }
 
-struct Options {
-    json: bool,
-    json_format: JsonFormat,
-    pretty: bool,
-    recursive: bool,
-    show_size: bool,
-    show_closure_size: bool,
-    show_sigs: bool,
-    human_readable: bool,
-    all: bool,
-    stdin: bool,
-    store_spec: Option<String>,
-    paths: Vec<String>,
-}
-
-fn parse_store_config(spec: Option<&str>) -> Result<StoreConfig, String> {
-    let Some(spec) = spec else {
-        return Ok(StoreConfig::from_env());
-    };
-    match spec {
-        "" | "auto" | "local" => Ok(StoreConfig::from_env()),
-        other => {
-            if let Some(query) = other.strip_prefix("local?") {
-                let mut root: Option<PathBuf> = None;
-                let mut store_dir: Option<String> = None;
-                for pair in query.split('&') {
-                    if pair.is_empty() {
-                        continue;
-                    }
-                    let (k, v) = pair
-                        .split_once('=')
-                        .ok_or_else(|| format!("invalid store parameter '{pair}'"))?;
-                    match k {
-                        "root" => root = Some(PathBuf::from(v)),
-                        "store" => store_dir = Some(v.to_owned()),
-                        "read-only" => {}
-                        _ => {
-                            return Err(format!(
-                                "unsupported store query parameter '{k}' in '{other}'"
-                            ));
-                        }
-                    }
-                }
-                let mut cfg = match root {
-                    Some(r) => StoreConfig::with_root(&r, store_dir),
-                    None => {
-                        let mut c = StoreConfig::from_env();
-                        if let Some(dir) = store_dir {
-                            c.store_dir = dir;
-                        }
-                        c
-                    }
-                };
-                if cfg.store_dir.is_empty() {
-                    cfg.store_dir = nix_rs_core::DEFAULT_STORE_DIR.to_owned();
-                }
-                Ok(cfg)
-            } else if other.starts_with('/') {
-                Ok(StoreConfig::with_root(Path::new(other), None))
-            } else {
-                Err(format!(
-                    "unsupported --store '{other}' for native local path-info"
-                ))
-            }
-        }
-    }
-}
-
-fn parse_options(args: &[OsString], terminal: bool) -> Result<Option<Options>, String> {
-    let mut json = false;
-    let mut json_format = JsonFormat::V1;
-    let mut pretty = terminal;
-    let mut recursive = false;
-    let mut show_size = false;
-    let mut show_closure_size = false;
-    let mut show_sigs = false;
-    let mut human_readable = false;
-    let mut all = false;
-    let mut stdin = false;
-    let mut store_spec: Option<String> = None;
-    let mut paths = Vec::new();
-
-    let mut seen_cmd = false;
-    let mut after_double_dash = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
-        if after_double_dash {
-            paths.push(s.to_owned());
-            continue;
-        }
-        if s == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if !s.starts_with('-') {
-            if !seen_cmd {
-                seen_cmd = true; // "path-info" itself
-            } else {
-                paths.push(s.to_owned());
-            }
-            continue;
-        }
-
-        let mut next_val = |flag: &str| {
-            iter.next()
-                .and_then(|v| v.to_str())
-                .ok_or_else(|| format!("missing value for {flag}"))
-        };
-
-        match s {
-            "--help" => return Ok(None),
-            "--version" => {
-                // Handled specially by caller via empty sentinel? Return via Err?
-                // Instead handle in run() directly by checking version flag below.
-                return Err("__VERSION__".into());
-            }
-            "--json" => json = true,
-            "--json-format" => json_format = JsonFormat::parse(next_val(s)?)?,
-            "--pretty" => pretty = true,
-            "--no-pretty" => pretty = false,
-            "-r" | "--recursive" => recursive = true,
-            "-s" | "--size" => show_size = true,
-            "-S" | "--closure-size" => show_closure_size = true,
-            "-h" | "--human-readable" => human_readable = true,
-            "--sigs" => show_sigs = true,
-            "--all" => all = true,
-            "--stdin" => stdin = true,
-            "--store" => store_spec = Some(next_val(s)?.to_owned()),
-            "--eval-store" => {
-                let _ = next_val(s)?;
-            }
-            // Handle bundled short flags like `-rS`, `-sSh`, `-rsSh`.
-            short if short.len() > 2 && short.starts_with('-') && !short.starts_with("--") => {
-                for ch in short[1..].chars() {
-                    match ch {
-                        'r' => recursive = true,
-                        's' => show_size = true,
-                        'S' => show_closure_size = true,
-                        'h' => human_readable = true,
-                        'v' | 'L' => {}
-                        _ => return Err(format!("unrecognised flag '-{ch}' in '{short}'")),
-                    }
-                }
-            }
-            _ => {
-                let count = crate::global_arity(s)
-                    .ok_or_else(|| format!("unsupported path-info flag '{s}'"))?;
-                for _ in 0..count {
-                    next_val(s)?;
-                }
-            }
-        }
-    }
-
-    Ok(Some(Options {
-        json,
-        json_format,
-        pretty,
-        recursive,
-        show_size,
-        show_closure_size,
-        show_sigs,
-        human_readable,
-        all,
-        stdin,
-        store_spec,
-        paths,
-    }))
+#[derive(Default)]
+pub struct Options {
+    pub json: bool,
+    pub json_format: JsonFormat,
+    pub pretty: bool,
+    pub recursive: bool,
+    pub show_size: bool,
+    pub show_closure_size: bool,
+    pub show_sigs: bool,
+    pub human_readable: bool,
+    pub all: bool,
+    pub stdin: bool,
+    pub store: Option<StoreEndpoint>,
+    pub paths: Vec<String>,
 }
 
 pub fn run(
-    args: &[OsString],
+    mut opts: Options,
     out: &mut dyn Write,
-    terminal: bool,
     shadow_stdin: Option<ChildStdin>,
 ) -> Result<(), String> {
-    let mut opts = match parse_options(args, terminal) {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            return writeln!(
-                out,
-                "Usage: nix-rs path-info [--json] [--json-format 1|2|3] [--pretty|--no-pretty] \
-                 [-r|--recursive] [-s|--size] [-S|--closure-size] [-h|--human-readable] \
-                 [--sigs] [--all] [--stdin] [--store STORE] [paths...]"
-            )
-            .map_err(|e| e.to_string());
-        }
-        Err(ref s) if s == "__VERSION__" => {
-            return writeln!(out, "nix-rs {}", crate::VERSION).map_err(|e| e.to_string());
-        }
-        Err(e) => return Err(e),
-    };
-
     if opts.stdin {
-        let text = io::read_to_string(io::stdin()).map_err(|e| e.to_string())?;
-        if let Some(mut pipe) = shadow_stdin {
-            pipe.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        opts.paths
-            .extend(text.split_whitespace().map(str::to_owned));
+        opts.paths.extend(crate::native::read_paths(shadow_stdin)?);
     } else {
         drop(shadow_stdin);
     }
-
     if opts.all && !opts.paths.is_empty() {
         return Err("--all cannot be combined with explicit store paths".into());
     }
@@ -249,15 +70,22 @@ pub fn run(
         );
     }
 
-    let spec = opts.store_spec.as_deref();
     enum Source {
         Local(LocalStoreReader),
         Daemon(daemon::Client),
     }
-    let mut source = match crate::daemon::path_info_socket(spec) {
-        Some(socket) => Source::Daemon(daemon::connect(&socket)?),
-        None => Source::Local(
-            LocalStoreReader::open(parse_store_config(spec)?).map_err(|e| e.to_string())?,
+    let endpoint = opts
+        .store
+        .take()
+        .or_else(|| daemon::configured_socket().map(StoreEndpoint::Unix))
+        .unwrap_or(crate::flags::endpoint("local")?);
+    let layout = crate::flags::layout(&endpoint).ok();
+    let mut source = match &endpoint {
+        StoreEndpoint::Unix(socket) => Source::Daemon(daemon::connect(socket)?),
+        other => Source::Local(
+            crate::flags::layout(other)?
+                .open_reader()
+                .map_err(|e| e.to_string())?,
         ),
     };
     let store_dir = match &mut source {
@@ -269,7 +97,11 @@ pub fn run(
     let mut requested = Vec::with_capacity(opts.paths.len());
     let mut seen_req = BTreeSet::new();
     for raw in &opts.paths {
-        let sp = resolve_arg(&store_dir, raw)?;
+        let sp = resolve_arg(
+            &store_dir,
+            raw,
+            layout.as_ref().map(|l| l.physical_store_dir.as_path()),
+        )?;
         if seen_req.insert(sp.clone()) {
             requested.push(sp);
         }
@@ -330,16 +162,14 @@ pub fn run(
     }
 }
 
-fn resolve_arg(store_dir: &str, raw: &str) -> Result<StorePath, String> {
+fn resolve_arg(store_dir: &str, raw: &str, physical: Option<&Path>) -> Result<StorePath, String> {
     if raw.contains('#') {
         return Err(format!(
             "flake installable '{raw}' is unsupported by native path-info; pass a store path"
         ));
     }
-    if let Ok(sp) = StorePath::parse_in(store_dir, raw) {
-        return Ok(sp);
-    }
-    follow_links_to_store_path(store_dir, Path::new(raw))
+    crate::installable::direct_path(raw, store_dir, physical)
+        .ok_or_else(|| format!("invalid store path '{raw}'"))
 }
 
 fn write_plain(

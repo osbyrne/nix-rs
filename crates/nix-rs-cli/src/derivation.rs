@@ -1,7 +1,7 @@
 //! Local .drv files to the Nix 2.35 derivation-show JSON schema.
 use nix_rs_core::{
     derivation::{Derivation, Input, Output},
-    StorePath, DEFAULT_STORE_DIR,
+    StorePath,
 };
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -89,6 +89,7 @@ pub fn show(
     mut paths: Vec<PathBuf>,
     recursive: bool,
     pretty: bool,
+    layout: &nix_rs_store::StoreLayout,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let mut drvs = Map::new();
@@ -96,6 +97,12 @@ pub fn show(
         // Explicit output selectors still show the complete derivation.
         if let Some((drv, _)) = path.to_str().and_then(|s| s.split_once(".drv^")) {
             path = PathBuf::from(format!("{drv}.drv"));
+        }
+        if let Some(sp) = path
+            .to_str()
+            .and_then(|s| StorePath::parse_in(&layout.store_dir, s).ok())
+        {
+            path = layout.physical_path(&sp);
         }
         let path = path
             .canonicalize()
@@ -111,13 +118,15 @@ pub fn show(
             continue;
         }
         // Keep the upstream name when inspecting a copy outside the store.
-        let store_path = StorePath::parse(&format!("{DEFAULT_STORE_DIR}/{base}")).ok();
+        let store_path =
+            StorePath::parse_in(&layout.store_dir, &format!("{}/{base}", layout.store_dir)).ok();
         let name = store_path
             .as_ref()
             .and_then(|p| p.name().strip_suffix(".drv"))
             .unwrap_or(stem);
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let drv = Derivation::parse(&bytes).map_err(|e| format!("{base}: {e}"))?;
+        let drv =
+            Derivation::parse_in(&layout.store_dir, &bytes).map_err(|e| format!("{base}: {e}"))?;
         if recursive {
             paths.extend(drv.input_drvs.keys().map(|p| PathBuf::from(p.as_str())));
         }

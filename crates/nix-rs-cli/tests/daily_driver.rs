@@ -893,7 +893,11 @@ fn native_store_gc_cli_protects_live_roots_and_closures_and_sweeps_garbage() {
     );
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["dryRun"], true);
-    assert_eq!(dry_json["deletedPaths"].as_array().unwrap().len(), 2);
+    // Every evaluation also publishes its .drv files. GC sees these four
+    // unregistered files in addition to the two unreachable build outputs.
+    let dry_deleted = dry_json["deletedPaths"].as_array().unwrap();
+    assert_eq!(dry_deleted.len(), 6);
+    assert_eq!(dry_deleted.iter().filter(|p| p.as_str().unwrap().ends_with(".drv")).count(), 4);
     assert_eq!(dry_json["livePathCount"], 2);
 
     // Real GC run (default Native dispatch under `Subsystem::Store`!)
@@ -914,7 +918,9 @@ fn native_store_gc_cli_protects_live_roots_and_closures_and_sweeps_garbage() {
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(deleted.len(), 2);
+    assert_eq!(deleted.len(), 6);
+    assert_eq!(deleted.iter().filter(|p| !p.ends_with(".drv")).count(), 2);
+    assert!(dry_deleted.iter().all(|p| deleted.iter().any(|d| p == d)));
     assert!(deleted.contains(&dead_sp));
     assert!(!deleted.contains(&live_sp));
 

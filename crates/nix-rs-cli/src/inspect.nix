@@ -24,7 +24,7 @@ let
       common = {
         inherit what;
         forSystems = [ system ];
-        shortDescription = v.meta.description or "";
+        shortDescription = let d = builtins.tryEval (v.meta.description or ""); in if d.success then d.value else "";
       };
     in if what == "app" then
       if request.check && ((v.type or null) != "app" || !(builtins.isString (v.program or null)))

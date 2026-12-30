@@ -115,6 +115,23 @@ compare native stdout and exit status against bootstrap Nix, including
 derivations. Native mode reports unsupported operations locally without retrying
 bootstrap Nix. Registry installables and `search` remain passthrough.
 
+### Phase 8 expression differences
+
+These separate `eval --json --expr` checks are outside the 12-case benchmark.
+They compare the release binary with bootstrap disabled against Nix 2.36.1.
+See the [migration notes](BREAKING_CHANGES.md) for rewrites. File evaluation
+and imports accept a trailing comma after a named formal.
+
+| Expression | Nix 2.36.1 | Native nix-rs 0.1.13 |
+| --- | --- | --- |
+| `({ x, }: x) { x = 1; }` | `1` | Syntax error |
+| `let ${"k"} = 1; in k` | `1` | Dynamic name rejected |
+| `{ x = 3; } // { inherit ({x=1;}) ${"x"}; }` | `{"x":1}` | Dynamic name rejected |
+| `{ a = rec { x = 1; }; a.y = 2; }` | Merged | Duplicate definition |
+| `{ a = { x=1; }; a = { y=2; }; }` | Merged | Duplicate definition |
+| `(1).${abort "forced"} or 42` | Aborts | `42` |
+| `(1) ? ${abort "forced"}` | Aborts | `false` |
+
 ## Native flakes
 
 ```sh

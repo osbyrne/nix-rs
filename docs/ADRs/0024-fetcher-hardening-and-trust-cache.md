@@ -15,9 +15,18 @@
 
 ### Trust-on-commit flake cache
 
-A newly fetched flake tree is hash-verified in full before publication. The verified tree, `info.json`, and a `verified` sidecar are written into a temporary directory and published with one atomic `rename`. The sidecar records the SHA-256 SRI digest followed by a `nix-rs-tree-manifest-v1` header and metadata records for every tree entry (type, device/inode, mode, mtime, ctime, size, and relative path). Cached opens trust the recorded digest only when the expected `narHash` matches and the manifest metadata still matches the current tree via `lstat`/`symlink_metadata` checks. No file contents are opened or hashed on a trusted hit. Legacy hash-only sidecars remain accepted (trust-on-commit) for compatibility; a missing, truncated, mismatched, or tampered sidecar falls back to full verification. Existing immutable `/nix/store/<hash>-source` directories are trusted directly from their parsed `narHash` digest.
+Compute the tree digest before publishing a fetch. Check it against
+`narHash` when supplied. Publish the tree, `info.json` and a `verified`
+sidecar together by atomic rename. The sidecar stores the SHA-256 SRI
+digest, a `nix-rs-tree-manifest-v1` header and metadata records for the
+tree. On a hit, check recorded entries with `symlink_metadata` and compare
+any expected digest. A missing or invalid marker triggers a content check
+when the caller supplied a hash. Existing immutable store sources are
+trusted by their digest-derived paths.
 
-This keeps the existing mutation-detection behavior for local cache tampering while removing full-tree re-hashing from normal flake evaluation.
+Keep this cache private and trusted. The reader accepts legacy digest-only
+markers and checks only the records present. It cannot establish that the
+manifest is complete or detect every modification by a cache writer.
 
 ### Confined `LazyTree` and singleflight
 
@@ -41,7 +50,7 @@ bytes, as described in [ADR 0005](0005-lazy-tree.md).
 
 - The parallel walker packs directory entry names into a contiguous byte slab with link/node slabs and merges worker batches once, avoiding per-entry `OsString` allocations.
 - Archive streaming hashes through a bounded `mpsc::sync_channel` to a hasher thread, overlapping file reads and NAR encoding with SHA-256. Archive ingestion uses closures so encoding stays pinned to descriptors; publication falls back from hard links to a fresh copy plus atomic rename on filesystems that reject links.
-- `LockFile` is arena-indexed by `NodeId(u32)` with raw/resolved edge maps, preserving the old resolved API and adding direct node/raw-input accessors. Follows resolution iterates in deterministic order, and deduplication hints compare path components instead of slash-joined strings.
+- `LockFile` is arena-indexed by `NodeId(u32)` with raw/resolved edge maps, retaining string-based `resolve` and changing `inputs` to take a node ID. Follows resolution iterates in deterministic order, and deduplication hints compare path components instead of slash-joined strings.
 
 ### Bug fixes
 

@@ -2,11 +2,16 @@
 //! verified checkout in a private cache without registering it in the store.
 use crate::{lock::LockFile, nar_hash, LazyTree, SourceFilter};
 use nix_rs_core::{
-    make_fixed_output_path, FileIngestionMethod, Hash, StorePath, DEFAULT_STORE_DIR,
+    hash::HashAlgorithm, make_fixed_output_path, FileIngestionMethod, Hash, StorePath,
+    DEFAULT_STORE_DIR,
 };
 use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io::{self, Error};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::{env, fs};
@@ -81,13 +86,15 @@ impl Source {
         let lock = LockFile::parse(
             serde_json::from_slice(&bytes).map_err(|e| format!("flake.lock: {e}"))?,
         )?;
-        let mut nodes = lock.nodes().clone();
-        for (id, node) in &mut nodes {
-            node["inputs"] = json!(lock.inputs(id).unwrap());
-            if let Some(parent) = node["parent"].as_array() {
+        let mut nodes = serde_json::Map::new();
+        for id in lock.node_ids() {
+            let mut node = lock.node_value(id).clone();
+            node.insert("inputs".into(), json!(lock.input_names(id)));
+            if let Some(parent) = node.get("parent").and_then(Value::as_array) {
                 let path: Vec<_> = parent.iter().map(|p| p.as_str().unwrap()).collect();
-                node["parent"] = json!(lock.resolve(&path).unwrap());
+                node.insert("parent".into(), json!(lock.resolve(&path).unwrap()));
             }
+            nodes.insert(lock.node_name(id).to_owned(), Value::Object(node));
         }
         Ok(Some(json!({"root":lock.root(), "nodes":nodes})))
     }
@@ -165,13 +172,90 @@ fn revision(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn valid_github_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn valid_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference != "@"
+        && !reference.starts_with(['/', '-'])
+        && !reference.ends_with(['/', '.'])
+        && !reference.ends_with(".lock")
+        && !reference.contains("..")
+        && !reference.contains("//")
+        && !reference.contains("@{")
+        && !reference.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7f
+                || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && reference.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")
+        })
+}
+
+fn validate_reference(reference: &str) -> io::Result<()> {
+    if revision(reference) || valid_ref(reference) {
+        Ok(())
+    } else {
+        Err(Error::other("invalid Git input revision or ref"))
+    }
+}
+
+fn decode_query(raw: &str) -> io::Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(Error::other("invalid URL percent escape"));
+            }
+            let digit = |c: u8| -> io::Result<u8> {
+                match c {
+                    b'0'..=b'9' => Ok(c - b'0'),
+                    b'a'..=b'f' => Ok(c - b'a' + 10),
+                    b'A'..=b'F' => Ok(c - b'A' + 10),
+                    _ => Err(Error::other("invalid URL percent escape")),
+                }
+            };
+            let high = digit(bytes[index + 1])?;
+            let low = digit(bytes[index + 2])?;
+            out.push(high * 16 + low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::other("invalid UTF-8 in flake URL query"))
+}
+
 pub fn parse_url(url: &str) -> io::Result<Value> {
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let mut attrs = if let Some(rest) = base.strip_prefix("github:") {
         let mut parts = rest.splitn(3, '/');
-        let mut attrs = json!({"type":"github","owner":parts.next(),"repo":parts.next()});
+        let owner = parts
+            .next()
+            .filter(|s| valid_github_name(s))
+            .ok_or_else(|| Error::other("invalid GitHub owner or repository"))?;
+        let repo = parts
+            .next()
+            .filter(|s| valid_github_name(s))
+            .ok_or_else(|| Error::other("invalid GitHub owner or repository"))?;
+        let mut attrs = json!({"type":"github","owner":owner,"repo":repo});
         if let Some(reference) = parts.next() {
-            attrs[if revision(reference) { "rev" } else { "ref" }] = json!(reference);
+            validate_reference(reference)?;
+            if revision(reference) {
+                attrs["rev"] = json!(reference.to_ascii_lowercase());
+            } else {
+                attrs["ref"] = json!(reference);
+            }
         }
         attrs
     } else if let Some(path) = base
@@ -189,11 +273,31 @@ pub fn parse_url(url: &str) -> io::Result<Value> {
         return Err(Error::other(format!("unsupported flake URL '{url}'")));
     };
     for part in query.split('&').filter(|s| !s.is_empty()) {
-        let (key, value) = part
+        let (raw_key, raw_value) = part
             .split_once('=')
             .ok_or_else(|| Error::other("invalid flake query"))?;
-        match key {
-            "dir" | "rev" | "ref" | "narHash" => attrs[key] = json!(value),
+        let key = decode_query(raw_key)?;
+        let value = decode_query(raw_value)?;
+        match key.as_str() {
+            "dir" => attrs["dir"] = json!(value),
+            "rev" => {
+                if value.is_empty() || !revision(&value) {
+                    return Err(Error::other("invalid Git revision"));
+                }
+                attrs["rev"] = json!(value.to_ascii_lowercase());
+            }
+            "ref" => {
+                if !valid_ref(&value) {
+                    return Err(Error::other("invalid Git ref"));
+                }
+                attrs["ref"] = json!(value);
+            }
+            "narHash" => {
+                if value.is_empty() || Hash::parse_nix(None, &value).is_err() {
+                    return Err(Error::other("invalid flake narHash"));
+                }
+                attrs["narHash"] = json!(value);
+            }
             _ => {
                 return Err(Error::other(format!(
                     "unsupported flake query option '{key}'"
@@ -206,8 +310,13 @@ pub fn parse_url(url: &str) -> io::Result<Value> {
 
 fn cache_dir() -> io::Result<PathBuf> {
     env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
         .map(|p| p.join("nix-rs/flake-inputs"))
         .ok_or_else(|| Error::other("no cache directory, set XDG_CACHE_HOME"))
 }
@@ -225,12 +334,14 @@ fn run(cmd: &mut Command) -> io::Result<String> {
 }
 
 fn checkout(url: &str, reference: &str, tree: &Path) -> io::Result<Value> {
-    if reference.is_empty()
-        || reference.starts_with('-')
-        || reference.contains([':', '*', ' ', '\n'])
-    {
-        return Err(Error::other("invalid Git input revision or ref"));
-    }
+    let normalized;
+    let reference = if revision(reference) {
+        normalized = reference.to_ascii_lowercase();
+        normalized.as_str()
+    } else {
+        validate_reference(reference)?;
+        reference
+    };
     let git = |args: &[&str]| {
         run(Command::new("git")
             .current_dir(tree)
@@ -262,12 +373,206 @@ fn checkout(url: &str, reference: &str, tree: &Path) -> io::Result<Value> {
     Ok(json!({"rev":rev,"lastModified":modified}))
 }
 
+const MANIFEST_HEADER: &str = "nix-rs-tree-manifest-v1";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push(digit(pair[0])? * 16 + digit(pair[1])?);
+    }
+    Some(out)
+}
+
+fn manifest_record(root: &Path, path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    let kind = if meta.file_type().is_symlink() {
+        "l"
+    } else if meta.file_type().is_dir() {
+        "d"
+    } else if meta.file_type().is_file() {
+        "f"
+    } else {
+        "o"
+    };
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| Error::other("cache manifest path escaped tree"))?;
+    Ok(format!(
+        "{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        meta.dev(),
+        meta.ino(),
+        meta.mode(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.size(),
+        encode_hex(relative.as_os_str().as_bytes())
+    ))
+}
+
+fn write_verified_marker(dir: &Path, tree: &Path, digest: &Hash) -> io::Result<()> {
+    let mut marker = format!("{}\n{MANIFEST_HEADER}\n", digest.to_sri());
+    let mut stack = vec![tree.to_owned()];
+    while let Some(path) = stack.pop() {
+        marker.push_str(&manifest_record(tree, &path)?);
+        marker.push('\n');
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            for entry in fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+        }
+    }
+    fs::write(dir.join("verified"), marker)
+}
+
+fn manifest_line_matches(root: &Path, line: &str) -> bool {
+    let mut fields = line.split('\t');
+    let Some(kind) = fields.next() else {
+        return false;
+    };
+    let Some(dev) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(ino) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(mode) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(mtime) = fields.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(mtime_nsec) = fields.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(ctime) = fields.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(ctime_nsec) = fields.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(size) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(relative) = fields.next().and_then(decode_hex) else {
+        return false;
+    };
+    if fields.next().is_some() {
+        return false;
+    }
+    let relative = OsStr::from_bytes(&relative);
+    let relative_path = Path::new(relative);
+    if !relative_path.components().all(|part| matches!(part, Component::Normal(_))) {
+        return false;
+    }
+    let path = if relative.is_empty() {
+        root.to_owned()
+    } else {
+        root.join(relative)
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let actual_kind = if meta.file_type().is_symlink() {
+        "l"
+    } else if meta.file_type().is_dir() {
+        "d"
+    } else if meta.file_type().is_file() {
+        "f"
+    } else {
+        "o"
+    };
+    actual_kind == kind
+        && meta.dev() == dev
+        && meta.ino() == ino
+        && meta.mode() == mode
+        && meta.mtime() == mtime
+        && meta.mtime_nsec() == mtime_nsec
+        && meta.ctime() == ctime
+        && meta.ctime_nsec() == ctime_nsec
+        && meta.size() == size
+}
+
+fn read_verified_marker(dir: &Path) -> Option<Hash> {
+    let path = dir.join("verified");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let hash = Hash::parse_nix(Some(HashAlgorithm::Sha256), lines.next()?.trim()).ok()?;
+    if let Some(header) = lines.next() {
+        if header != MANIFEST_HEADER {
+            return None;
+        }
+        let root = dir.join("tree");
+        for line in lines {
+            if !manifest_line_matches(&root, line) {
+                return None;
+            }
+        }
+    }
+    Some(hash)
+}
+
+fn github_last_modified(tree: &Path) -> io::Result<u64> {
+    let mut fallback = None;
+    for entry in fs::read_dir(tree)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        let seconds = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(Error::other)?
+            .as_secs();
+        if !meta.file_type().is_symlink() {
+            return Ok(seconds);
+        }
+        if fallback.is_none() {
+            fallback = Some(seconds);
+        }
+    }
+    fallback.ok_or_else(|| Error::other("empty GitHub archive"))
+}
+
 /// Fetch a locked descriptor or a parsed manifest URL. Hashes apply to
 /// the entire tree, before selecting the optional flake subdirectory.
 pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> {
     let kind = required(attrs, "type")?;
     let dir = attrs["dir"].as_str().unwrap_or_default();
-    let open = |path: PathBuf, mut metadata: Value| {
+    let normalized_rev = attrs["rev"].as_str().map(|s| {
+        if revision(s) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_owned()
+        }
+    });
+    let rev = normalized_rev.as_deref();
+    if rev.is_some_and(|s| !revision(s)) {
+        return Err(Error::other("invalid Git revision"));
+    }
+    let open = |path: PathBuf, mut metadata: Value, trusted: Option<Hash>| -> io::Result<Source> {
         if !metadata.is_object() {
             return Err(Error::other("invalid cached flake metadata"));
         }
@@ -278,7 +583,13 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
             metadata["submodules"] = json!(false);
         }
         for key in ["rev", "revCount", "lastModified"] {
-            if let Some(v) = attrs.get(key) {
+            if key == "rev" {
+                if let Some(rev) = rev {
+                    metadata[key] = json!(rev);
+                } else if let Some(v) = attrs.get(key) {
+                    metadata[key] = v.clone();
+                }
+            } else if let Some(v) = attrs.get(key) {
                 metadata[key] = v.clone();
             }
         }
@@ -286,29 +597,22 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
         if kind != "path" {
             source.boundary = Some(source.root.clone());
         }
-        source.verify(attrs)?;
-        Ok::<_, io::Error>(source)
+        if let Some(digest) = trusted {
+            let _ = source.digest.set(digest);
+        } else {
+            source.verify(attrs)?;
+        }
+        Ok(source)
     };
     if kind == "path" {
-        return open(parent.join(required(attrs, "path")?), json!({}));
-    }
-    let rev = attrs["rev"].as_str();
-    if rev.is_some_and(|s| !revision(s)) {
-        return Err(Error::other("invalid Git revision"));
+        return open(parent.join(required(attrs, "path")?), json!({}), None);
     }
     let url = match kind {
         "github" => {
             let owner = required(attrs, "owner")?;
             let repo = required(attrs, "repo")?;
-            for s in [owner, repo] {
-                if s == "."
-                    || s == ".."
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                {
-                    return Err(Error::other("invalid GitHub owner or repository"));
-                }
+            if !valid_github_name(owner) || !valid_github_name(repo) {
+                return Err(Error::other("invalid GitHub owner or repository"));
             }
             format!("https://github.com/{owner}/{repo}")
         }
@@ -334,7 +638,7 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     if let Some(digest) = hash {
         let path = PathBuf::from(store_path(&digest)?.as_str());
         if path.is_dir() {
-            return open(path, json!({}));
+            return open(path, json!({}), Some(digest));
         }
     }
     let cache = cache_dir()?;
@@ -343,12 +647,21 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
     });
     let dest = cache.join(key);
     let pinned = rev.is_some() || hash.is_some();
-    let cached = || {
-        let meta = serde_json::from_slice(&fs::read(dest.join("info.json"))?)?;
-        open(dest.join("tree"), meta)
+    let trusted_marker = |dir: &Path| -> Option<Hash> {
+        let marker = read_verified_marker(dir)?;
+        match hash {
+            Some(expected) if expected == marker => Some(expected),
+            Some(_) => None,
+            None => Some(marker),
+        }
+    };
+    let open_cached = |dir: &Path| -> io::Result<Source> {
+        let meta = serde_json::from_slice(&fs::read(dir.join("info.json"))?)?;
+        let trusted = trusted_marker(dir);
+        open(dir.join("tree"), meta, trusted)
     };
     if pinned && dest.is_dir() {
-        return cached();
+        return open_cached(&dest);
     }
     if offline && !local {
         return Err(Error::other(format!(
@@ -378,37 +691,40 @@ pub fn fetch(attrs: &Value, parent: &Path, offline: bool) -> io::Result<Source> 
             )))?;
         run(Command::new("tar")
             .current_dir(&tree)
-            .args(["--no-same-owner", "--strip-components=1", "-xzf"])
+            .args([
+                "--no-same-owner",
+                "--no-same-permissions",
+                "--strip-components=1",
+                "-xzf",
+            ])
             .arg(&archive))?;
         fs::remove_file(archive)?;
         // GitHub timestamps the archive entries with the commit time.
-        let entry = fs::read_dir(&tree)?
-            .next()
-            .ok_or_else(|| Error::other("empty GitHub archive"))??;
-        let modified = entry
-            .metadata()?
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(Error::other)?;
-        json!({"lastModified":modified.as_secs()})
+        let modified = github_last_modified(&tree)?;
+        json!({"lastModified":modified})
     } else {
         checkout(&url, rev.or(attrs["ref"].as_str()).unwrap_or("HEAD"), &tree)?
     };
-    let source = open(tree, metadata.clone())?;
+    let source = open(tree.clone(), metadata.clone(), None)?;
+    let digest = source.hash()?;
     fs::write(temp.path().join("info.json"), metadata.to_string())?;
+    write_verified_marker(temp.path(), &tree, &digest)?;
     let dest = if pinned {
         dest
     } else {
-        cache.join(source.hash()?.to_hex())
+        cache.join(digest.to_hex())
     };
     match fs::rename(temp.path(), &dest) {
-        Ok(()) => Ok(Source {
-            root: dest.join("tree"),
-            boundary: Some(dest.join("tree")),
-            tree: LazyTree::new(dest.join("tree"))?,
-            ..source
-        }),
-        Err(_) if dest.is_dir() => open(dest.join("tree"), metadata),
+        Ok(()) => {
+            let root = dest.join("tree").canonicalize()?;
+            let tree = LazyTree::new(&root)?;
+            let mut source = source;
+            source.root = root.clone();
+            source.boundary = Some(root);
+            source.tree = tree;
+            Ok(source)
+        }
+        Err(_) if dest.is_dir() => open_cached(&dest),
         Err(e) => Err(e),
     }
 }
@@ -419,4 +735,39 @@ fn utc_dates() {
     assert_eq!(modified_date(951782400).unwrap(), "20000229000000");
     assert_eq!(modified_date(253402300799).unwrap(), "99991231235959");
     assert!(modified_date(u64::MAX).is_err());
+}
+
+#[test]
+fn github_last_modified_handles_dangling_and_host_symlinks() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let external = dir.path().join("external");
+    fs::write(&external, "host")?;
+    {
+        let file = fs::File::options().write(true).open(&external)?;
+        file.set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)),
+        )?;
+    }
+
+    let linked = dir.path().join("linked");
+    fs::create_dir(&linked)?;
+    std::os::unix::fs::symlink(&external, linked.join("link"))?;
+    let expected = fs::symlink_metadata(linked.join("link"))?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(Error::other)?
+        .as_secs();
+    assert_eq!(github_last_modified(&linked)?, expected);
+
+    let dangling = dir.path().join("dangling");
+    fs::create_dir(&dangling)?;
+    std::os::unix::fs::symlink("missing", dangling.join("broken"))?;
+    let expected = fs::symlink_metadata(dangling.join("broken"))?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(Error::other)?
+        .as_secs();
+    assert_eq!(github_last_modified(&dangling)?, expected);
+    Ok(())
 }

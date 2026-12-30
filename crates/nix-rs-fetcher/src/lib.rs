@@ -15,13 +15,14 @@ pub use lazy_tree::{Access, LazyTree};
 
 use ignore::{WalkBuilder, WalkState};
 use nix_rs_core::{hash::HashAlgorithm, nar, Hash};
-use std::collections::{hash_map::Entry, HashMap};
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const STATUS: &str = "passthrough";
+pub const STATUS: &str = "native";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceFilter {
@@ -53,33 +54,104 @@ pub fn encode(path: &Path, filter: SourceFilter, out: &mut dyn Write) -> io::Res
     }
     let mut dirs = walk(&root, filter)?;
     nar::encode_with(&root, out, |dir| {
-        dirs.remove(dir).ok_or_else(|| {
+        dirs.take(dir).ok_or_else(|| {
             io::Error::other(format!("directory changed during walk: {}", dir.display()))
         })
     })
 }
 
-type Directories = HashMap<PathBuf, Vec<OsString>>;
+const NONE: u32 = u32::MAX;
 
-// Each worker publishes its listings once, without locking for each path.
+#[derive(Clone, Copy)]
+struct Link {
+    start: u32,
+    len: u32,
+    next: u32,
+}
+
+struct DirNode {
+    head: u32,
+}
+
+// Directory listings packed into contiguous byte and link slabs. Only the
+// directory paths remain in a map; entry names never allocate individually.
+#[derive(Default)]
+struct DirectoryArena {
+    paths: HashMap<PathBuf, u32>,
+    nodes: Vec<DirNode>,
+    links: Vec<Link>,
+    bytes: Vec<u8>,
+}
+
+impl DirectoryArena {
+    fn ensure_dir(&mut self, path: &Path) -> u32 {
+        if let Some(&id) = self.paths.get(path) {
+            return id;
+        }
+        let id = u32::try_from(self.nodes.len()).expect("directory arena overflow");
+        self.nodes.push(DirNode { head: NONE });
+        self.paths.insert(path.to_owned(), id);
+        id
+    }
+
+    fn copy_span(&mut self, name: &[u8]) -> (u32, u32) {
+        let start = u32::try_from(self.bytes.len()).expect("directory name slab overflow");
+        self.bytes.extend_from_slice(name);
+        let len = u32::try_from(name.len()).expect("directory entry name overflow");
+        (start, len)
+    }
+
+    fn attach_span(&mut self, node: u32, start: u32, len: u32) {
+        let id = u32::try_from(self.links.len()).expect("directory link arena overflow");
+        let head = self.nodes[node as usize].head;
+        self.links.push(Link {
+            start,
+            len,
+            next: head,
+        });
+        self.nodes[node as usize].head = id;
+    }
+
+    fn push_name(&mut self, node: u32, name: &[u8]) {
+        let (start, len) = self.copy_span(name);
+        self.attach_span(node, start, len);
+    }
+
+    fn record(&mut self, entry: ignore::DirEntry) {
+        if entry.file_type().is_some_and(|ty| ty.is_dir()) {
+            self.ensure_dir(entry.path());
+        } else {
+            let parent = entry.path().parent().unwrap();
+            let node = self.ensure_dir(parent);
+            let name = entry.file_name();
+            self.push_name(node, name.as_encoded_bytes());
+        }
+    }
+
+    fn take(&mut self, path: &Path) -> Option<Vec<OsString>> {
+        let id = self.paths.remove(path)?;
+        let mut names = Vec::new();
+        let mut link = self.nodes[id as usize].head;
+        while link != NONE {
+            let entry = self.links[link as usize];
+            let start = entry.start as usize;
+            let end = start + entry.len as usize;
+            names.push(OsStr::from_bytes(&self.bytes[start..end]).to_os_string());
+            link = entry.next;
+        }
+        Some(names)
+    }
+}
+
+// Each worker publishes its local arena once, without locking for each path.
 struct Worker<'a> {
-    local: Directories,
-    batches: &'a Mutex<Vec<Directories>>,
+    local: DirectoryArena,
+    batches: &'a Mutex<Vec<DirectoryArena>>,
 }
 
 impl Worker<'_> {
     fn record(&mut self, entry: ignore::DirEntry) {
-        if entry.file_type().is_some_and(|ty| ty.is_dir()) {
-            self.local.entry(entry.into_path()).or_default();
-        } else {
-            let parent = entry.path().parent().unwrap();
-            let name = entry.file_name().to_owned();
-            if let Some(names) = self.local.get_mut(parent) {
-                names.push(name);
-            } else {
-                self.local.insert(parent.to_owned(), vec![name]);
-            }
-        }
+        self.local.record(entry);
     }
 }
 
@@ -94,28 +166,58 @@ impl Drop for Worker<'_> {
 
 // Link each directory to its parent on first insertion. This also creates
 // intermediate directories for the tracked view, but only for surviving files.
-fn merge(root: &Path, batches: Vec<Directories>) -> Directories {
-    let mut dirs = HashMap::from([(root.to_owned(), Vec::new())]);
-    for (mut dir, mut names) in batches.into_iter().flatten() {
-        loop {
-            match dirs.entry(dir) {
-                Entry::Occupied(mut entry) => {
-                    entry.get_mut().append(&mut names);
+fn merge(root: &Path, batches: Vec<DirectoryArena>) -> DirectoryArena {
+    let mut dirs = DirectoryArena::default();
+    dirs.ensure_dir(root);
+    for batch in batches {
+        for (dir, source_id) in &batch.paths {
+            let source_head = batch.nodes[*source_id as usize].head;
+            let mut cur = dir.clone();
+            let mut carry: Option<(u32, u32)> = None;
+            loop {
+                if let Some(&target) = dirs.paths.get(&cur) {
+                    if let Some((start, len)) = carry {
+                        dirs.attach_span(target, start, len);
+                    } else {
+                        let mut link = source_head;
+                        while link != NONE {
+                            let entry = batch.links[link as usize];
+                            let start = entry.start as usize;
+                            let end = start + entry.len as usize;
+                            dirs.push_name(target, &batch.bytes[start..end]);
+                            link = entry.next;
+                        }
+                    }
                     break;
                 }
-                Entry::Vacant(entry) => {
-                    let name = entry.key().file_name().unwrap().to_owned();
-                    dir = entry.key().parent().unwrap().to_owned();
-                    entry.insert(names);
-                    names = vec![name];
+                let new_id = u32::try_from(dirs.nodes.len()).expect("directory arena overflow");
+                dirs.nodes.push(DirNode { head: NONE });
+                dirs.paths.insert(cur.clone(), new_id);
+                if let Some((start, len)) = carry {
+                    dirs.attach_span(new_id, start, len);
+                } else {
+                    let mut link = source_head;
+                    while link != NONE {
+                        let entry = batch.links[link as usize];
+                        let start = entry.start as usize;
+                        let end = start + entry.len as usize;
+                        dirs.push_name(new_id, &batch.bytes[start..end]);
+                        link = entry.next;
+                    }
                 }
+                let Some(name) = cur.file_name() else {
+                    break;
+                };
+                let (start, len) = dirs.copy_span(name.as_encoded_bytes());
+                cur = cur.parent().unwrap().to_owned();
+                carry = Some((start, len));
             }
         }
     }
     dirs
 }
 
-fn walk(root: &Path, filter: SourceFilter) -> io::Result<Directories> {
+fn walk(root: &Path, filter: SourceFilter) -> io::Result<DirectoryArena> {
     let mut builder = WalkBuilder::new(root);
     builder.standard_filters(false);
     let mut gitlinks = Default::default();
@@ -136,7 +238,7 @@ fn walk(root: &Path, filter: SourceFilter) -> io::Result<Directories> {
     let error = OnceLock::new();
     builder.build_parallel().run(|| {
         let mut worker = Worker {
-            local: Directories::new(),
+            local: DirectoryArena::default(),
             batches: &batches,
         };
         let error = &error;

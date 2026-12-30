@@ -19,9 +19,10 @@ pub const ABSOLUTE_MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// Minimum supported chunk size (64 bytes).
 pub const ABSOLUTE_MIN_CHUNK_SIZE: usize = 64;
 
-/// Warmup window length before `min_size` so the Gear fingerprint is fully
-/// populated on the first candidate cut byte.
-const GEAR_WARMUP_BYTES: usize = 48;
+/// Warmup window length before `min_size` so all 64 bits (including the most
+/// significant masked bits) of the Gear fingerprint are fully mixed before the
+/// first candidate cut byte.
+const GEAR_WARMUP_BYTES: usize = 64;
 
 /// Normalized chunking strength (FastCDC 2020 `NC` parameter).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -107,7 +108,7 @@ impl ChunkingConfig {
         let bits_l = bits.saturating_sub(delta).max(1);
 
         // Place mask bits in the most significant bit positions of the 64-bit
-        // Gear fingerprint so every tested bit depends on a ~40-64 byte window.
+        // Gear fingerprint so every tested bit depends on a full 64-byte window.
         let mask_s = top_bit_mask(bits_s);
         let mask_l = top_bit_mask(bits_l);
 
@@ -155,8 +156,9 @@ impl ChunkingConfig {
         let max_len = len.min(self.max_size);
         let normal_end = max_len.min(self.normal_size);
 
-        // Warm up the Gear rolling hash over the bytes immediately preceding min_size.
-        let warmup_start = self.min_size.saturating_sub(GEAR_WARMUP_BYTES);
+        // Warm up the Gear rolling hash over the 64 bytes immediately preceding
+        // `min_size` so every bit position (up to bit 63) is fully mixed.
+        let warmup_start = self.min_size - GEAR_WARMUP_BYTES;
         let mut fp: u64 = 0;
         for &b in &data[warmup_start..self.min_size] {
             fp = (fp << 1).wrapping_add(GEAR_TABLE[b as usize]);
@@ -164,23 +166,20 @@ impl ChunkingConfig {
 
         // Phase 1: [min_size, normal_end) with tighter mask_s to avoid tiny chunks.
         let mask_s = self.mask_s;
-        let mut i = self.min_size;
-        while i < normal_end {
-            fp = (fp << 1).wrapping_add(GEAR_TABLE[data[i] as usize]);
+        for (offset, &b) in data[self.min_size..normal_end].iter().enumerate() {
+            fp = (fp << 1).wrapping_add(GEAR_TABLE[b as usize]);
             if (fp & mask_s) == 0 {
-                return i + 1;
+                return self.min_size + offset + 1;
             }
-            i += 1;
         }
 
         // Phase 2: [normal_end, max_len) with looser mask_l to avoid oversized chunks.
         let mask_l = self.mask_l;
-        while i < max_len {
-            fp = (fp << 1).wrapping_add(GEAR_TABLE[data[i] as usize]);
+        for (offset, &b) in data[normal_end..max_len].iter().enumerate() {
+            fp = (fp << 1).wrapping_add(GEAR_TABLE[b as usize]);
             if (fp & mask_l) == 0 {
-                return i + 1;
+                return normal_end + offset + 1;
             }
-            i += 1;
         }
 
         max_len
@@ -215,49 +214,72 @@ impl<'a> Iterator for SliceChunker<'a> {
     }
 }
 
-/// Streaming FastCDC chunker operating in bounded `O(max_size)` memory.
+/// Zero-copy streaming FastCDC chunker backed by a `2 * max_size` sliding
+/// window.
 ///
-/// Produces exact chunk boundaries identical to `ChunkingConfig::chunks` on the
-/// full concatenated stream, regardless of how the underlying `Read` segments
-/// reads.
+/// Produces exact chunk boundaries identical to [`ChunkingConfig::chunks`] on
+/// the full concatenated stream regardless of read fragmentation, yielding
+/// borrowed `&[u8]` slices directly from the sliding window without per-chunk
+/// `Vec` copies or per-chunk `copy_within` shifts (compacting at most once per
+/// `>= max_size` consumed bytes).
 pub struct StreamingChunker<R> {
     reader: R,
     config: ChunkingConfig,
     buf: Vec<u8>,
+    pos: usize,
     filled: usize,
     eof: bool,
 }
 
 impl<R: Read> StreamingChunker<R> {
     pub fn new(reader: R, config: ChunkingConfig) -> Self {
-        Self::with_size_hint(reader, config, config.max_size as u64)
+        Self::with_size_hint(reader, config, (config.max_size * 2) as u64)
     }
 
-    /// Create a streaming chunker with an initial buffer sized to
-    /// `size_hint.min(config.max_size)` to avoid oversized allocations for
-    /// small files. If the stream exceeds `size_hint`, the buffer automatically
-    /// grows up to `config.max_size`.
+    /// Create a streaming chunker with an initial sliding-window capacity sized
+    /// for `size_hint` (capped at `2 * config.max_size`) to avoid oversized
+    /// allocations for small files. If the stream exceeds `size_hint`, the
+    /// window automatically grows up to `2 * config.max_size`.
     pub fn with_size_hint(reader: R, config: ChunkingConfig, size_hint: u64) -> Self {
-        let cap = (size_hint.min(config.max_size as u64) as usize).max(1);
+        let window_cap = config.max_size * 2;
+        // Allocate `size_hint + 1` (capped at `window_cap`) so an exact-sized
+        // small stream hits EOF without triggering a buffer resize.
+        let cap = (size_hint.saturating_add(1).min(window_cap as u64) as usize).max(1);
         Self {
             reader,
             config,
             buf: vec![0u8; cap],
+            pos: 0,
             filled: 0,
             eof: false,
         }
     }
 
-    /// Read the next content-defined chunk into `out` (reusing its allocation).
-    /// Returns `Ok(true)` if a non-empty chunk was produced, or `Ok(false)` on EOF.
-    pub fn next_chunk(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
-        out.clear();
+    /// Advance to the next content-defined chunk, returning a zero-copy slice
+    /// into the internal sliding window (`Ok(None)` on EOF).
+    pub fn next_chunk(&mut self) -> io::Result<Option<&[u8]>> {
         let max_size = self.config.max_size;
-        while !self.eof && self.filled < max_size {
-            if self.filled == self.buf.len() {
-                let next_cap = (self.buf.len().saturating_mul(2)).min(max_size);
+        let window_cap = max_size * 2;
+
+        while !self.eof && (self.filled - self.pos) < max_size {
+            if self.pos == self.filled {
+                self.pos = 0;
+                self.filled = 0;
+            } else if self.buf.len() == window_cap && self.pos >= max_size {
+                // Shift remaining `< max_size` unread bytes back to offset 0 so
+                // `read` always gets a large contiguous tail (`>= max_size`).
+                let avail = self.filled - self.pos;
+                self.buf.copy_within(self.pos..self.filled, 0);
+                self.pos = 0;
+                self.filled = avail;
+            } else if self.filled == self.buf.len() {
+                // `self.buf.len() < window_cap` is guaranteed here because when
+                // `self.buf.len() == window_cap` and `self.filled == window_cap`,
+                // `self.filled - self.pos < max_size` implies `self.pos > max_size`.
+                let next_cap = self.buf.len().saturating_mul(2).min(window_cap);
                 self.buf.resize(next_cap, 0);
             }
+
             match self.reader.read(&mut self.buf[self.filled..]) {
                 Ok(0) => {
                     self.eof = true;
@@ -270,15 +292,14 @@ impl<R: Read> StreamingChunker<R> {
             }
         }
 
-        if self.filled == 0 {
-            return Ok(false);
+        if self.pos == self.filled {
+            return Ok(None);
         }
 
-        let cut = self.config.find_cut_point(&self.buf[..self.filled]);
-        out.extend_from_slice(&self.buf[..cut]);
-        self.buf.copy_within(cut..self.filled, 0);
-        self.filled -= cut;
-        Ok(true)
+        let start = self.pos;
+        let cut = self.config.find_cut_point(&self.buf[start..self.filled]);
+        self.pos = start + cut;
+        Ok(Some(&self.buf[start..self.pos]))
     }
 }
 
@@ -371,12 +392,53 @@ mod tests {
         for step in [1, 7, 1023, 8192, 65536] {
             let mut stream = StreamingChunker::new(FragmentedReader { data: &data, step }, config);
             let mut got = Vec::new();
-            let mut buf = Vec::new();
-            while stream.next_chunk(&mut buf).unwrap() {
-                got.push(buf.clone());
+            while let Some(chunk) = stream.next_chunk().unwrap() {
+                got.push(chunk.to_vec());
             }
             assert_eq!(got, expected, "streaming differed for read step={step}");
         }
+
+        // Also test small / underestimated / exact size hints.
+        for hint in [0u64, 17, 4096, 40000, data.len() as u64, u64::MAX] {
+            let mut stream = StreamingChunker::with_size_hint(
+                FragmentedReader {
+                    data: &data,
+                    step: 1337,
+                },
+                config,
+                hint,
+            );
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next_chunk().unwrap() {
+                got.push(chunk.to_vec());
+            }
+            assert_eq!(got, expected, "streaming differed for size_hint={hint}");
+        }
+    }
+
+    #[test]
+    fn warmup_uses_full_64_byte_window_before_min_size() {
+        // Modifying a byte at `min_size - 63` (outside the old 48-byte warmup
+        // window) must affect the top bit of the Gear fingerprint at `min_size`.
+        assert_eq!(GEAR_WARMUP_BYTES, 64);
+        let config =
+            ChunkingConfig::with_normalization(64, 64, 256, Normalization::None).unwrap();
+        let base = pseudo_random_bytes(8192, 0x9E37_79B9);
+
+        let mut saw_difference = false;
+        for start in 0..4096 {
+            let a = &base[start..start + 256];
+            let mut b = a.to_vec();
+            b[1] ^= 0xFF;
+            if config.find_cut_point(a) != config.find_cut_point(&b) {
+                saw_difference = true;
+                break;
+            }
+        }
+        assert!(
+            saw_difference,
+            "expected byte at min_size-63 to influence top-bit Gear mask at min_size"
+        );
     }
 
     #[test]

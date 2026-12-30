@@ -22,8 +22,9 @@ pub(crate) mod util;
 
 pub use cas::{
     blake3_hash, Blake3Digest, Blake3Hasher, ChunkCompression, ChunkRef, ChunkSource, ChunkStore,
-    ChunkStoreConfig, ChunkingConfig, DeltaSyncReport, DirEntry, DirEntryKind, DirectoryNode,
-    FileManifest, FileRef, IngestReport, Normalization, StorageStats, StoreObjectRoot,
+    ChunkStoreConfig, ChunkingConfig, DeltaSyncReport, DirEntry, DirEntryKind, DirectoryEntries,
+    DirectoryNode, FileManifest, FileRef, IngestReport, Normalization, StorageStats,
+    StoreObjectRoot,
 };
 pub use copy::{
     copy_paths, query_all_local_paths, CopyCompression, CopyConfig, CopyReport, StoreEndpoint,

@@ -1,11 +1,14 @@
 use nix_rs_core::{nar, StorePath};
+use nix_rs_store::cas::ABSOLUTE_MAX_CHUNK_SIZE;
 use nix_rs_store::{
-    Blake3Digest, ChunkCompression, ChunkSource, ChunkStore, ChunkStoreConfig, ChunkingConfig,
-    Deduplication,
+    blake3_hash, Blake3Digest, ChunkCompression, ChunkRef, ChunkSource, ChunkStore,
+    ChunkStoreConfig, ChunkingConfig, Deduplication, DirEntryKind, FileManifest, FileRef,
+    StoreObjectRoot,
 };
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -404,11 +407,8 @@ fn detects_chunk_and_node_corruption_without_leaving_partial_store_paths() -> io
     // Flip one byte in the first chunk blob on disk.
     let mut chunk_path = None;
     for shard in fs::read_dir(cas_dir.path().join("chunks"))? {
-        for entry in fs::read_dir(shard?.path())? {
+        if let Some(entry) = fs::read_dir(shard?.path())?.next() {
             chunk_path = Some(entry?.path());
-            break;
-        }
-        if chunk_path.is_some() {
             break;
         }
     }
@@ -567,5 +567,279 @@ fn concurrent_ingests_deduplicate_safely_with_zero_temp_leaks() -> io::Result<()
         cas.reconstruct_nar(*digest, &mut reconstructed)?;
         assert_eq!(reconstructed, encode_nar(dir));
     }
+    Ok(())
+}
+
+#[derive(Default)]
+struct InMemoryChunkSource {
+    roots: HashMap<Blake3Digest, Vec<u8>>,
+    dirs: HashMap<Blake3Digest, Vec<u8>>,
+    manifests: HashMap<Blake3Digest, Vec<u8>>,
+    chunks: HashMap<Blake3Digest, Vec<u8>>,
+}
+
+impl ChunkSource for InMemoryChunkSource {
+    fn fetch_root(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
+        self.roots
+            .get(&digest)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing root"))
+    }
+
+    fn fetch_directory(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
+        self.dirs
+            .get(&digest)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing dir"))
+    }
+
+    fn fetch_manifest(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
+        self.manifests
+            .get(&digest)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing manifest"))
+    }
+
+    fn fetch_chunk(&self, digest: Blake3Digest) -> io::Result<Vec<u8>> {
+        self.chunks
+            .get(&digest)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing chunk"))
+    }
+}
+
+#[test]
+fn delta_sync_rejects_lying_nar_sha256_and_nar_size_without_poisoning_by_nar() -> io::Result<()> {
+    let work = tempdir()?;
+    let victim_file = work.path().join("victim");
+    fs::write(&victim_file, b"legitimate-package-payload")?;
+
+    for verify_on_read in [true, false] {
+        let local_dir = tempdir()?;
+        let local = ChunkStore::open(
+            local_dir.path(),
+            ChunkStoreConfig {
+                verify_on_read,
+                ..ChunkStoreConfig::default()
+            },
+        )?;
+        let victim = local.ingest_path(&victim_file)?;
+
+        // Craft a self-consistent malicious object whose StoreObjectRoot claims
+        // the victim's `nar_sha256` (attempting to poison `by-nar`).
+        let evil_payload = b"evil-poisoned-payload-data".to_vec();
+        let evil_chunk_digest = blake3_hash(&evil_payload);
+        let evil_root = StoreObjectRoot::new(
+            victim.root.nar_sha256,
+            victim.root.nar_size,
+            DirEntryKind::Regular {
+                executable: false,
+                size: evil_payload.len() as u64,
+                file_ref: FileRef::SingleChunk(evil_chunk_digest),
+            },
+        )?;
+        let evil_root_bytes = evil_root.encode();
+        let evil_root_digest = blake3_hash(&evil_root_bytes);
+
+        let mut source = InMemoryChunkSource::default();
+        source.chunks.insert(evil_chunk_digest, evil_payload.clone());
+        source.roots.insert(evil_root_digest, evil_root_bytes);
+
+        let err = local.sync_from(&source, evil_root_digest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!local.has_root(evil_root_digest));
+        // Victim's `by-nar` mapping must remain completely intact.
+        assert_eq!(
+            local.lookup_by_nar_sha256(&victim.root.nar_sha256)?,
+            Some(victim.root_digest)
+        );
+
+        // Also reject a lying `nar_size` for a fresh (unmapped) `nar_sha256`.
+        let fake_sha = [0xAA; 32];
+        let bad_size_root = StoreObjectRoot::new(
+            fake_sha,
+            victim.root.nar_size + 123,
+            DirEntryKind::Regular {
+                executable: false,
+                size: evil_payload.len() as u64,
+                file_ref: FileRef::SingleChunk(evil_chunk_digest),
+            },
+        )?;
+        let bad_size_bytes = bad_size_root.encode();
+        let bad_size_digest = blake3_hash(&bad_size_bytes);
+        source.roots.insert(bad_size_digest, bad_size_bytes);
+
+        let err = local.sync_from(&source, bad_size_digest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!local.has_root(bad_size_digest));
+        assert!(local.lookup_by_nar_sha256(&fake_sha)?.is_none());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn delta_sync_rejects_lying_chunk_sizes_in_manifest_and_single_chunk() -> io::Result<()> {
+    let local_dir = tempdir()?;
+    let local = ChunkStore::open_default(local_dir.path())?;
+
+    // Case 1: Multi-chunk FileManifest where chunk_ref.size disagrees with actual chunk length
+    // even though the chunks match their BLAKE3 digests and sum(chunk_ref.size) == total_size.
+    let c1 = vec![b'A'; 100];
+    let c2 = vec![b'B'; 100];
+    let d1 = blake3_hash(&c1);
+    let d2 = blake3_hash(&c2);
+    let mut full = Vec::new();
+    full.extend_from_slice(&c1);
+    full.extend_from_slice(&c2);
+    let full_digest = blake3_hash(&full);
+
+    let lying_manifest = FileManifest::new(
+        200,
+        full_digest,
+        vec![
+            ChunkRef {
+                digest: d1,
+                size: 150, // actual chunk length is 100
+            },
+            ChunkRef {
+                digest: d2,
+                size: 50, // actual chunk length is 100
+            },
+        ],
+    )?;
+    let manifest_bytes = lying_manifest.encode();
+    let manifest_digest = blake3_hash(&manifest_bytes);
+
+    let root = StoreObjectRoot::new(
+        [0x11; 32],
+        300,
+        DirEntryKind::Regular {
+            executable: false,
+            size: 200,
+            file_ref: FileRef::Chunked(manifest_digest),
+        },
+    )?;
+    let root_bytes = root.encode();
+    let root_digest = blake3_hash(&root_bytes);
+
+    let mut source = InMemoryChunkSource::default();
+    source.chunks.insert(d1, c1.clone());
+    source.chunks.insert(d2, c2.clone());
+    source.manifests.insert(manifest_digest, manifest_bytes);
+    source.roots.insert(root_digest, root_bytes);
+
+    let err = local.sync_from(&source, root_digest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!local.has_root(root_digest));
+    assert!(local.lookup_by_nar_sha256(&[0x11; 32])?.is_none());
+
+    // Case 2: Pre-seed c1 and c2 locally so sync_chunk skips fetching them,
+    // and confirm sync_from STILL rejects the lying manifest before publishing.
+    local.put_chunk(&c1)?;
+    local.put_chunk(&c2)?;
+    let err = local.sync_from(&source, root_digest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!local.has_root(root_digest));
+
+    // Case 3: SingleChunk regular entry claiming wrong file size.
+    let c3 = vec![b'C'; 100];
+    let d3 = blake3_hash(&c3);
+    let bad_single_root = StoreObjectRoot::new(
+        [0x22; 32],
+        200,
+        DirEntryKind::Regular {
+            executable: false,
+            size: 99, // actual chunk length is 100
+            file_ref: FileRef::SingleChunk(d3),
+        },
+    )?;
+    let bad_single_bytes = bad_single_root.encode();
+    let bad_single_digest = blake3_hash(&bad_single_bytes);
+    source.chunks.insert(d3, c3);
+    source.roots.insert(bad_single_digest, bad_single_bytes);
+
+    let err = local.sync_from(&source, bad_single_digest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!local.has_root(bad_single_digest));
+    assert!(!local.has_chunk(d3));
+
+    Ok(())
+}
+
+#[test]
+fn get_chunk_rejects_oversized_zstd_decompression_bomb() -> io::Result<()> {
+    // Build a highly compressible payload strictly larger than ABSOLUTE_MAX_CHUNK_SIZE
+    // (16 MiB + 4 KiB of zeroes compresses to only a few KiB with zstd).
+    let bomb_len = ABSOLUTE_MAX_CHUNK_SIZE + 4096;
+    let mut framed_bomb = Vec::new();
+    framed_bomb.push(0x01); // CHUNK_ENCODING_ZSTD
+    {
+        let mut encoder = zstd::Encoder::new(&mut framed_bomb, 1)?;
+        let zeros = [0u8; 64 * 1024];
+        let mut remaining = bomb_len;
+        while remaining > 0 {
+            let step = remaining.min(zeros.len());
+            encoder.write_all(&zeros[..step])?;
+            remaining -= step;
+        }
+        encoder.finish()?;
+    }
+    assert!(
+        framed_bomb.len() < 64 * 1024,
+        "expected zstd bomb to compress to <64 KiB, got {} B",
+        framed_bomb.len()
+    );
+
+    let fake_digest = Blake3Digest::from_bytes([0xAB; 32]);
+    for verify_on_read in [true, false] {
+        let cas_dir = tempdir()?;
+        let store = ChunkStore::open(
+            cas_dir.path(),
+            ChunkStoreConfig {
+                verify_on_read,
+                ..ChunkStoreConfig::default()
+            },
+        )?;
+        let hex = fake_digest.to_hex();
+        let shard_dir = cas_dir.path().join("chunks").join(&hex[..2]);
+        fs::create_dir_all(&shard_dir)?;
+        fs::write(shard_dir.join(&hex), &framed_bomb)?;
+
+        let err = store.get_chunk(fake_digest).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected zstd bomb rejection with verify_on_read={verify_on_read}, got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn reconstruct_nar_succeeds_with_verify_on_read_disabled() -> io::Result<()> {
+    let work = tempdir()?;
+    let tree = work.path().join("pkg");
+    fs::create_dir_all(tree.join("bin"))?;
+    fs::write(tree.join("bin/big"), pseudo_random(400 * 1024 + 19, 0x4242))?;
+    fs::set_permissions(tree.join("bin/big"), fs::Permissions::from_mode(0o755))?;
+    fs::write(tree.join("small"), b"hello")?;
+    let expected_nar = encode_nar(&tree);
+
+    let cas_dir = tempdir()?;
+    let store = ChunkStore::open(
+        cas_dir.path(),
+        ChunkStoreConfig {
+            chunking: ChunkingConfig::new(8 * 1024, 32 * 1024, 128 * 1024).unwrap(),
+            compression: ChunkCompression::Zstd { level: 3 },
+            verify_on_read: false,
+        },
+    )?;
+
+    let report = store.ingest_path(&tree)?;
+    let mut reconstructed = Vec::new();
+    store.reconstruct_nar(report.root_digest, &mut reconstructed)?;
+    assert_eq!(reconstructed, expected_nar);
     Ok(())
 }

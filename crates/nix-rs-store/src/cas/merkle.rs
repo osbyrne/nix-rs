@@ -7,6 +7,7 @@
 use crate::cas::blake3::{blake3_hash, Blake3Digest, DIGEST_LEN};
 use nix_rs_core::Hash;
 use std::io;
+use std::iter::FusedIterator;
 
 const MAGIC_FILE_MANIFEST: [u8; 8] = *b"NXCF\x00\x01\x00\x00";
 const MAGIC_DIRECTORY_NODE: [u8; 8] = *b"NXCD\x00\x01\x00\x00";
@@ -65,7 +66,8 @@ impl FileManifest {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 8 + DIGEST_LEN + 4 + self.chunks.len() * (DIGEST_LEN + 4));
+        let mut out =
+            Vec::with_capacity(8 + 8 + DIGEST_LEN + 4 + self.chunks.len() * (DIGEST_LEN + 4));
         out.extend_from_slice(&MAGIC_FILE_MANIFEST);
         out.extend_from_slice(&self.total_size.to_le_bytes());
         out.extend_from_slice(self.content_digest.as_bytes());
@@ -242,10 +244,68 @@ pub struct DirEntry {
     pub kind: DirEntryKind,
 }
 
-/// Canonical Merkle directory node with entries sorted strictly by raw Unix name bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
+struct CompactEntry {
+    name_start: u32,
+    name_len: u32,
+    kind: DirEntryKind,
+}
+
+/// Incremental builder for a strictly sorted [`DirectoryNode`] that packs all
+/// entry names into a single contiguous byte buffer.
+#[derive(Default)]
+pub(crate) struct DirectoryNodeBuilder {
+    names: Vec<u8>,
+    entries: Vec<CompactEntry>,
+}
+
+impl DirectoryNodeBuilder {
+    pub(crate) fn with_capacity(entry_count: usize, name_bytes: usize) -> Self {
+        Self {
+            names: Vec::with_capacity(name_bytes),
+            entries: Vec::with_capacity(entry_count),
+        }
+    }
+
+    pub(crate) fn push_sorted(&mut self, name: &[u8], kind: DirEntryKind) -> io::Result<()> {
+        validate_entry_name(name)?;
+        kind.validate()?;
+        if let Some(prev) = self.entries.last() {
+            let prev_name =
+                &self.names[prev.name_start as usize..(prev.name_start + prev.name_len) as usize];
+            if prev_name >= name {
+                return Err(invalid("CAS directory node entries are not strictly sorted"));
+            }
+        }
+        let name_start = u32::try_from(self.names.len())
+            .map_err(|_| invalid("CAS directory node name buffer exceeds 4 GiB"))?;
+        let name_len = u32::try_from(name.len())
+            .map_err(|_| invalid("oversized entry name in CAS directory node"))?;
+        self.names.extend_from_slice(name);
+        self.entries.push(CompactEntry {
+            name_start,
+            name_len,
+            kind,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> DirectoryNode {
+        DirectoryNode {
+            names: self.names,
+            entries: self.entries,
+        }
+    }
+}
+
+/// Canonical Merkle directory node with entries sorted strictly by raw Unix name bytes.
+///
+/// Entry names are stored contiguously in a single packed byte arena so
+/// decoding and iterating a directory incurs zero per-entry heap allocations.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectoryNode {
-    pub entries: Vec<DirEntry>,
+    names: Vec<u8>,
+    entries: Vec<CompactEntry>,
 }
 
 impl DirectoryNode {
@@ -253,24 +313,96 @@ impl DirectoryNode {
     /// NAR lexicographical byte order.
     pub fn from_entries(mut entries: Vec<DirEntry>) -> io::Result<Self> {
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        for (i, entry) in entries.iter().enumerate() {
+        let total_name_bytes: usize = entries.iter().map(|e| e.name.len()).sum();
+        let mut names = Vec::with_capacity(total_name_bytes);
+        let mut compact: Vec<CompactEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
             validate_entry_name(&entry.name)?;
             entry.kind.validate()?;
-            if i > 0 && entries[i - 1].name == entry.name {
-                return Err(invalid("duplicate entry name in CAS directory node"));
+            if let Some(prev) = compact.last() {
+                let prev_name =
+                    &names[prev.name_start as usize..(prev.name_start + prev.name_len) as usize];
+                if prev_name == entry.name.as_slice() {
+                    return Err(invalid("duplicate entry name in CAS directory node"));
+                }
             }
+            let name_start = u32::try_from(names.len())
+                .map_err(|_| invalid("CAS directory node name buffer exceeds 4 GiB"))?;
+            let name_len = u32::try_from(entry.name.len())
+                .map_err(|_| invalid("oversized entry name in CAS directory node"))?;
+            names.extend_from_slice(&entry.name);
+            compact.push(CompactEntry {
+                name_start,
+                name_len,
+                kind: entry.kind,
+            });
         }
-        Ok(Self { entries })
+        Ok(Self {
+            names,
+            entries: compact,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn name_of(&self, entry: &CompactEntry) -> &[u8] {
+        let start = entry.name_start as usize;
+        &self.names[start..start + entry.name_len as usize]
+    }
+
+    /// Borrow the `(name, kind)` pair at `index`.
+    #[inline]
+    pub fn entry(&self, index: usize) -> Option<(&[u8], &DirEntryKind)> {
+        self.entries
+            .get(index)
+            .map(|e| (self.name_of(e), &e.kind))
+    }
+
+    /// Binary-search for a child entry by exact raw Unix name bytes.
+    pub fn get(&self, name: &[u8]) -> Option<&DirEntryKind> {
+        let idx = self
+            .entries
+            .binary_search_by(|e| self.name_of(e).cmp(name))
+            .ok()?;
+        Some(&self.entries[idx].kind)
+    }
+
+    /// Iterate over all `(name, kind)` pairs in canonical sorted NAR order.
+    #[inline]
+    pub fn iter(&self) -> DirectoryEntries<'_> {
+        DirectoryEntries {
+            names: &self.names,
+            entries: self.entries.iter(),
+        }
+    }
+
+    /// Materialize an owned `Vec<DirEntry>` copy of this directory's entries.
+    pub fn to_entries(&self) -> Vec<DirEntry> {
+        self.iter()
+            .map(|(name, kind)| DirEntry {
+                name: name.to_vec(),
+                kind: kind.clone(),
+            })
+            .collect()
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.entries.len() * 48);
+        let mut out = Vec::with_capacity(12 + self.names.len() + self.entries.len() * 48);
         out.extend_from_slice(&MAGIC_DIRECTORY_NODE);
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for entry in &self.entries {
-            out.extend_from_slice(&(entry.name.len() as u32).to_le_bytes());
-            out.extend_from_slice(&entry.name);
-            entry.kind.encode_into(&mut out);
+        for (name, kind) in self.iter() {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name);
+            kind.encode_into(&mut out);
         }
         out
     }
@@ -283,26 +415,75 @@ impl DirectoryNode {
         if count.saturating_mul(6) > cur.remaining() {
             return Err(invalid("truncated directory node entry list"));
         }
-        let mut entries: Vec<DirEntry> = Vec::with_capacity(count);
-        for i in 0..count {
+        let est_name_bytes = count.saturating_mul(16).min(cur.remaining());
+        let mut builder = DirectoryNodeBuilder::with_capacity(count, est_name_bytes);
+        for _ in 0..count {
             let name_len = cur.read_u32()? as usize;
             if name_len > MAX_NAME_LEN {
                 return Err(invalid("oversized entry name in CAS directory node"));
             }
-            let name = cur.read_bytes(name_len)?.to_vec();
-            validate_entry_name(&name)?;
-            if i > 0 && entries[i - 1].name >= name {
-                return Err(invalid("CAS directory node entries are not strictly sorted"));
-            }
+            let name = cur.read_bytes(name_len)?;
             let kind = DirEntryKind::decode_from(&mut cur)?;
-            entries.push(DirEntry { name, kind });
+            builder.push_sorted(name, kind)?;
         }
         cur.expect_eof("directory node")?;
-        Ok(Self { entries })
+        Ok(builder.finish())
     }
 
     pub fn digest(&self) -> Blake3Digest {
         blake3_hash(&self.encode())
+    }
+}
+
+/// Zero-copy iterator over `(&[u8], &DirEntryKind)` entries in a [`DirectoryNode`].
+pub struct DirectoryEntries<'a> {
+    names: &'a [u8],
+    entries: std::slice::Iter<'a, CompactEntry>,
+}
+
+impl<'a> Iterator for DirectoryEntries<'a> {
+    type Item = (&'a [u8], &'a DirEntryKind);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next().map(|e| {
+            let start = e.name_start as usize;
+            (&self.names[start..start + e.name_len as usize], &e.kind)
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl<'a> DoubleEndedIterator for DirectoryEntries<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.entries.next_back().map(|e| {
+            let start = e.name_start as usize;
+            (&self.names[start..start + e.name_len as usize], &e.kind)
+        })
+    }
+}
+
+impl ExactSizeIterator for DirectoryEntries<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl FusedIterator for DirectoryEntries<'_> {}
+
+impl<'a> IntoIterator for &'a DirectoryNode {
+    type Item = (&'a [u8], &'a DirEntryKind);
+    type IntoIter = DirectoryEntries<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -497,8 +678,11 @@ mod tests {
             },
         ])
         .unwrap();
-        assert_eq!(dir.entries[0].name, b"a-empty");
-        assert_eq!(dir.entries[3].name, b"z-link");
+        assert_eq!(dir.len(), 4);
+        assert_eq!(dir.entry(0).unwrap().0, b"a-empty");
+        assert_eq!(dir.entry(3).unwrap().0, b"z-link");
+        assert!(dir.get(b"b-exec").is_some());
+        assert!(dir.get(b"missing").is_none());
         let d_bytes = dir.encode();
         assert_eq!(DirectoryNode::decode(&d_bytes).unwrap(), dir);
 

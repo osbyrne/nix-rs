@@ -9,7 +9,7 @@
     "build": "vite build",
     "render:diagram": "bun scripts/render-architecture.ts",
     "preview": "vite preview --host ::",
-    "deploy": "alchemy deploy",
+    "deploy": "alchemy deploy --stage prod --profile osbyrne",
     "destroy": "alchemy destroy",
     "typecheck": "tsrs --noEmit",
     "lint": "oxlint",

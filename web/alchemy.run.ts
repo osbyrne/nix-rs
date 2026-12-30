@@ -9,9 +9,17 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    yield* Cloudflare.Website.StaticSite("Website", {
-      name: "nix-rs",
-      main: "./src/worker.ts",
+    const stage = yield* Alchemy.Stage;
+    const site = yield* Cloudflare.Website.StaticSite("Website", {
+      name: stage === "prod" ? "nix-rs" : `nix-rs-${stage}`,
+      workersDev: stage !== "prod",
+      routes:
+        stage === "prod"
+          ? [
+              { pattern: "osbyrne.me/nix-rs", zoneId: "0cb5a43c6c2deaef9350d35778c30df4" },
+              { pattern: "osbyrne.me/nix-rs/*", zoneId: "0cb5a43c6c2deaef9350d35778c30df4" },
+            ]
+          : [],
       command: "bun run build",
       outdir: "dist",
       memo: {
@@ -22,13 +30,13 @@ export default Alchemy.Stack(
         command: "bun run dev",
       },
       assets: {
-        htmlHandling: "none",
-        runWorkerFirst: true,
+        htmlHandling: "auto-trailing-slash",
+        notFoundHandling: "none",
       },
     });
 
     return {
-      url: "https://osbyrne.me/nix-rs",
+      url: stage === "prod" ? "https://osbyrne.me/nix-rs/" : site.url,
     };
   }),
 );

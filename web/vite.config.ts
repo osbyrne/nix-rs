@@ -47,6 +47,7 @@ const stylexHtmlPlugin = (): Plugin => {
 
 export default defineConfig({
   base: "/nix-rs/",
+  build: { outDir: "dist/nix-rs" },
   server: {
     allowedHosts: true,
   },

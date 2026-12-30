@@ -8,6 +8,28 @@ Every breaking change must be recorded here before merge.
 
 ## Unreleased
 
+### Hardened `nix-rs-store` types, unified `StoreLayout`/`StoreDbWriter`, and strict cache/serve security
+
+Previously in `nix-rs-store`:
+- `StoreHash` was a heap-allocating wrapper (`algorithm: &'static str`, `bytes: Vec<u8>`) used in `ValidPathInfo`, `NarInfo`, `ContentAddress`, `StoreObjectRoot`, and `ServeClient::dump_store_path_to`.
+- `ContentAddress` stored a heap-allocated `raw: String` alongside `StoreHash` and exposed `ContentAddress::as_raw(&self) -> &str`.
+- `RealizeConfig` did not include a `state_dir` field, and `CopyConfig` did not include a `request_timeout` field.
+- `parse_nix_conf_substituters` fell back to `https://cache.nixos.org` and default keys when `substituters =` or `trusted-public-keys =` was explicitly cleared, and rejected HTTP(S) substituter URLs containing `?priority=...` query parameters.
+- Unsigned `NarInfo.url` values were not validated against path traversal (`..`/absolute/NUL) in `file://` caches or non-same-origin SSRF URLs in HTTP(S) caches, and `ssh_serve` did not enforce cumulative byte/NAR limits or total daemon session timeouts.
+
+New behavior:
+- `StoreHash` has been removed in favor of `nix_rs_core::Hash` (`Copy`, inline storage) across `ValidPathInfo`, `NarInfo`, `ContentAddress`, `StoreObjectRoot`, `compute_fingerprint`, and `ServeClient`.
+- `ContentAddress` is now a zero-allocation `Copy` struct (`nix_rs_core::derivation::ContentIngestionMethod` + `nix_rs_core::Hash`) implementing `Display` and `ContentAddress::to_nix_string()` in place of `as_raw()`.
+- `RealizeConfig` gained `pub state_dir: Option<PathBuf>` (acquiring shared `<state_dir>/gc.lock` and registering substituted paths into SQLite automatically when set), and `CopyConfig` gained `pub request_timeout: Duration` (defaulting to 60s in `CopyConfig::new`).
+- `parse_nix_conf_substituters` now honors explicit empty overrides (`substituters =`, `trusted-public-keys =`) and supports `?priority=N` query URLs (stripping query parameters and stably sorting by priority).
+- `NarInfo::validate_file_cache_url` and `NarInfo::resolve_http_url` reject traversal (`..`, absolute paths, NUL) in `file://` caches and non-same-origin/non-HTTP(S)/credentialed SSRF URLs in HTTP(S) caches; `ssh_serve` enforces `ServeLimits` (`max_string_set_count`, `max_string_set_bytes`, `max_nar_bytes`, `max_nar_depth`, `max_nar_items`, `max_import_paths`); `daemon` enforces total session deadlines (`DaemonConfig::session_timeout`).
+- Added unified `StoreLayout`, `StoreLock` (`<state_dir>/gc.lock`), `StoreDbWriter`, and CSR `StoreGraph` (`PathId(u32)`), shared with `nix-rs-build`.
+
+Migration notes:
+- Replace `nix_rs_store::StoreHash` with `nix_rs_core::Hash` (`Hash::parse_nix(None, s)`, `Hash::sha256(...)`, `Hash::from_bytes(...)`).
+- Replace `ca.as_raw()` with `ca.to_nix_string()` or format `ca` via `Display`.
+- Add `state_dir: None` (or `Some(state_dir)`) to `RealizeConfig` struct literals, and use `CopyConfig::new(...)` or set `request_timeout` on `CopyConfig` literals.
+
 ### Hardened `nix-rs-core` types, strict ATerm/hex codecs, and `xp-dyn-drv` 2-tuples
 
 Previously in `nix-rs-core`:
